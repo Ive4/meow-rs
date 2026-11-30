@@ -249,8 +249,8 @@ jobs:
 
       - name: FlClash application routing (default and reduced protocol features)
         run: |
-          cargo test --locked -p meow-config --test flclash_app_route --test flclash_app_route_boundaries --test independent_review_edges
-          cargo test --locked -p meow-config --no-default-features --features ss,trojan --test flclash_app_route --test flclash_app_route_boundaries --test independent_review_edges
+          cargo test --locked -p meow-config --test flclash_app_route --test flclash_app_route_boundaries --test independent_review_edges --test provider_source_scope
+          cargo test --locked -p meow-config --no-default-features --features ss,trojan --test flclash_app_route --test flclash_app_route_boundaries --test independent_review_edges --test provider_source_scope
           cargo test --locked -p meow-tunnel --lib app_route_
 
       # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's
