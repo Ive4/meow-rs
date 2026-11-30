@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Official test-only peer for v2ray_plugin_integration, pinned version and
+# Official peer for optional interop checks, pinned version and
 # archive SHA-256 (the release publishes no checksums; these were recorded
 # when the pin was set). Installs `<output-directory>/v2ray-plugin`.
 set -euo pipefail

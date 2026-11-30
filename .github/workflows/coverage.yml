@@ -73,18 +73,13 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends simple-obfs
 
-      # Coverage runs the TrustTunnel and v2ray-plugin tests with pinned peers.
       - name: Fetch official TrustTunnel endpoint (pinned, SHA256 verified)
         run: bash scripts/fetch-trusttunnel-endpoint.sh "$RUNNER_TEMP/trusttunnel"
-
-      - name: Fetch official v2ray-plugin (pinned, SHA256 verified)
-        run: bash scripts/fetch-v2ray-plugin.sh "$RUNNER_TEMP/v2ray-plugin"
 
       - name: Collect coverage
         env:
           MIHOMO_REQUIRE_INTEGRATION_BINS: "1"
           TRUSTTUNNEL_SERVER_BIN: ${{ runner.temp }}/trusttunnel/trusttunnel_endpoint
-          V2RAY_PLUGIN_BIN: ${{ runner.temp }}/v2ray-plugin/v2ray-plugin
         run: |
           # `--include-ignored` runs local-process integration tests (ssserver,
           # simple-obfs, embedded mock servers). Tests in

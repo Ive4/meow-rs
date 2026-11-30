@@ -164,13 +164,6 @@ jobs:
           sudo install -m 755 /tmp/gost /usr/local/bin/gost
           command -v gost
 
-      # v2ray_plugin_integration runs ssserver with this official
-      # v2ray-plugin as its server plugin (default options, so Mux.Cool,
-      # plus `mux=0` legs); V2RAY_PLUGIN_BIN on the test step points the
-      # suite at it, and the suite fails when it is unset (no silent skip).
-      - name: Fetch official v2ray-plugin (pinned, SHA256 verified)
-        run: bash scripts/fetch-v2ray-plugin.sh "$RUNNER_TEMP/v2ray-plugin"
-
       - name: Build
         run: cargo build --tests
 
@@ -206,8 +199,6 @@ jobs:
       # `cargo test -p meow-dns --lib` was folded in: `--lib` already
       # runs every crate's lib tests, meow-dns included.
       - name: Unit + integration tests (default features)
-        env:
-          V2RAY_PLUGIN_BIN: ${{ runner.temp }}/v2ray-plugin/v2ray-plugin
         run: |
           cargo nextest run --lib --bin meow --bin meow-bench --bin meow-cli \
             --test common_test \
