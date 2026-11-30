@@ -7,9 +7,12 @@ mod bench_memleak;
 mod bench_memory;
 mod bench_reload;
 mod bench_throughput;
+mod bench_vless;
 mod echo_server;
 mod results;
 mod socks5_client;
+#[path = "../../meow-app/tests/support/vless_peer.rs"]
+mod vless_peer;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,10 +21,10 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use results::{BenchmarkResults, ComparisonReport};
+use results::{BenchmarkReport, BenchmarkResults};
 
 #[derive(Parser)]
-#[command(name = "meow-bench", about = "Benchmark meow-rs vs Go mihomo")]
+#[command(name = "meow-bench", about = "Benchmark the meow-rs proxy kernel")]
 struct Args {
     /// Path to the Rust meow-rs binary
     #[arg(long, default_value = "target/release/meow")]
@@ -30,10 +33,6 @@ struct Args {
     /// CLI flag the binary takes before the config path (meow: -f, xray: -c)
     #[arg(long, default_value = "-f")]
     binary_arg: String,
-
-    /// Path to the Go mihomo binary (skip Go benchmarks if absent)
-    #[arg(long)]
-    go_binary: Option<PathBuf>,
 
     /// Benchmark config file (SOCKS5 workloads W1–W3)
     #[arg(long, default_value = "config-bench.yaml")]
@@ -51,7 +50,7 @@ struct Args {
     #[arg(long)]
     output: Option<PathBuf>,
 
-    /// Print markdown comparison table
+    /// Print a Markdown results table
     #[arg(long)]
     markdown: bool,
 
@@ -72,16 +71,10 @@ struct Args {
     #[arg(long)]
     only: Option<String>,
 
-    /// Config that routes through a real outbound adapter (e.g. VLESS →
-    /// sing-box); requires --singbox-binary. Adds the `proxied` workload:
-    /// W1–W3 run against this config instead of the direct one.
+    /// Add the proxied W1–W3 workload using the local plain VLESS fixture.
+    /// The config must match config-bench-vless.yaml's VLESS server and UUID.
     #[arg(long)]
     proxy_config: Option<PathBuf>,
-
-    /// sing-box binary used as the proxied workload's server half
-    /// (VLESS inbound → direct outbound, generated in-process)
-    #[arg(long)]
-    singbox_binary: Option<PathBuf>,
 
     /// Config for the `reload` workload — must enable `external-controller`
     /// on --api-port, bind `mixed-port` 17890, and carry the
@@ -126,48 +119,9 @@ struct Args {
 
 const PROXY_PORT: u16 = 17890;
 
-/// Proxied workload (#558): the sing-box VLESS server half listens on this
-/// port; `config-bench-vless.yaml` dials it.  Loopback-only, spawned for
-/// the duration of the proxied runs.
-const VLESS_SERVER_PORT: u16 = 17893;
-/// Must match `uuid:` in config-bench-vless.yaml.
-const VLESS_SERVER_UUID: &str = "9b2e0d8a-0000-4000-8000-00000000b1e5";
-
-/// Spawn `sing-box run` with a generated VLESS inbound (direct outbound).
-/// Returns the child + the tempdir holding the config — keep both alive
-/// for the duration of the proxied benchmarks.
-fn start_singbox_server(bin: &Path) -> anyhow::Result<(std::process::Child, tempfile::TempDir)> {
-    let dir = tempfile::tempdir()?;
-    let config = format!(
-        r#"{{
-  "log": {{"level": "warn"}},
-  "inbounds": [{{
-    "type": "vless",
-    "tag": "vless-in",
-    "listen": "127.0.0.1",
-    "listen_port": {VLESS_SERVER_PORT},
-    "users": [{{"name": "bench", "uuid": "{VLESS_SERVER_UUID}"}}]
-  }}],
-  "outbounds": [{{"type": "direct", "tag": "out"}}]
-}}"#
-    );
-    let config_path = dir.path().join("singbox.json");
-    std::fs::write(&config_path, config)?;
-    let child = Command::new(bin)
-        .arg("run")
-        .arg("-c")
-        .arg(&config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("failed to start sing-box at {}: {e}", bin.display()))?;
-    Ok((child, dir))
-}
-
 /// Best-effort provenance for the JSON artifact — every field degrades
 /// to `None` rather than failing the run.
-fn collect_meta(args: &Args) -> results::BenchMeta {
+fn collect_meta(args: &Args, proxied: bool) -> results::BenchMeta {
     fn cmd_output(cmd: &str, args: &[&str]) -> Option<String> {
         let out = Command::new(cmd).args(args).output().ok()?;
         if !out.status.success() {
@@ -184,9 +138,7 @@ fn collect_meta(args: &Args) -> results::BenchMeta {
             .and_then(|b| cmd_output(b, &["-v"])),
         git_sha: cmd_output("git", &["rev-parse", "HEAD"]),
         rustc: cmd_output("rustc", &["--version"]),
-        mihomo_version: std::env::var("MIHOMO_VERSION")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        proxied_peer: proxied.then_some(bench_vless::NAME),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         duration_secs: args.duration,
     }
@@ -478,17 +430,35 @@ impl Drop for ChildGuard {
 }
 
 async fn benchmark_target(
-    binary: &Path,
-    config: &Path,
-    target_name: &str,
     args: &Args,
+    config: &Path,
     only: Option<&str>,
     dns_config: Option<&Path>,
+    proxied: bool,
 ) -> anyhow::Result<BenchmarkResults> {
-    let proxy_addr: SocketAddr = format!("127.0.0.1:{PROXY_PORT}").parse()?;
-
     // Start a fresh echo server for this target (avoids TIME_WAIT port exhaustion)
     let (echo_addr, echo_handle) = echo_server::start_echo_server().await?;
+    let target_name = if proxied { "rust-proxied" } else { "rust" };
+    let workloads = run_workloads(args, config, target_name, only, dns_config, echo_addr);
+    let result = if proxied {
+        bench_vless::with_peer(echo_addr, args.concurrency, workloads).await
+    } else {
+        workloads.await
+    };
+    echo_handle.abort();
+    result
+}
+
+async fn run_workloads(
+    args: &Args,
+    config: &Path,
+    target_name: &str,
+    only: Option<&str>,
+    dns_config: Option<&Path>,
+    echo_addr: SocketAddr,
+) -> anyhow::Result<BenchmarkResults> {
+    let binary = &args.rust_binary;
+    let proxy_addr: SocketAddr = format!("127.0.0.1:{PROXY_PORT}").parse()?;
     eprintln!("[{target_name}] echo server on {echo_addr}");
 
     eprintln!("[{}] starting proxy: {}", target_name, binary.display());
@@ -602,7 +572,6 @@ async fn benchmark_target(
     // the child is terminated directly (a no-op once it exited).
     eprintln!("[{target_name}] stopping SOCKS5 proxy...");
     child.shutdown().await;
-    echo_handle.abort();
 
     // W4 — DNS QPS (separate process with DNS-enabled config)
     let dns = match (run_all || only == "dns", dns_config) {
@@ -697,7 +666,7 @@ async fn main() -> anyhow::Result<()> {
         );
         anyhow::ensure!(
             o != "proxied" || args.proxy_config.is_some(),
-            "--only proxied requires --proxy-config (and --singbox-binary)"
+            "--only proxied requires --proxy-config"
         );
     }
 
@@ -706,7 +675,7 @@ async fn main() -> anyhow::Result<()> {
 
     eprintln!("=== meow-rs benchmark suite ===\n");
 
-    // Proxied-outbound leg (#558): a sing-box VLESS server fronts the echo
+    // Proxied-outbound leg (#558): the loopback VLESS fixture fronts the echo
     // target so W1–W3 exercise a real outbound adapter. `--only proxied`
     // skips the direct legs entirely; a single-workload `--only` (e.g.
     // throughput) runs it on both direct and proxied legs.
@@ -717,9 +686,6 @@ async fn main() -> anyhow::Result<()> {
         );
     if args.proxy_config.is_some() && !want_proxied {
         eprintln!("[warn] --proxy-config ignored: --only {only:?} runs no proxied leg");
-    }
-    if args.singbox_binary.is_some() && !want_proxied {
-        eprintln!("[warn] --singbox-binary ignored: no proxied leg in this run");
     }
 
     // Standalone flows — each spawns its own proxy and exits:
@@ -732,22 +698,6 @@ async fn main() -> anyhow::Result<()> {
         _ => {}
     }
 
-    let mut singbox = if want_proxied {
-        let Some(bin) = &args.singbox_binary else {
-            anyhow::bail!("--proxy-config requires --singbox-binary (the VLESS server half)");
-        };
-        eprintln!("[proxied] starting sing-box server: {}", bin.display());
-        let vless_addr: SocketAddr = format!("127.0.0.1:{VLESS_SERVER_PORT}").parse()?;
-        ensure_port_free(vless_addr, "sing-box")?;
-        let (child, dir) = start_singbox_server(bin)?;
-        let mut guard = ChildGuard::new(child);
-        wait_for_port_guarded(vless_addr, Duration::from_secs(10), &mut guard, "sing-box").await?;
-        eprintln!("[proxied] sing-box ready on {vless_addr}");
-        Some((guard, dir))
-    } else {
-        None
-    };
-
     // On the proxied legs `--only proxied` means the whole W1–W3 suite;
     // DNS is skipped (it never traverses the outbound adapter).
     let proxied_only = if only == Some("proxied") { None } else { only };
@@ -757,22 +707,17 @@ async fn main() -> anyhow::Result<()> {
     let rust_results = if only == Some("proxied") {
         None
     } else {
-        Some(benchmark_target(&args.rust_binary, &args.config, "rust", &args, only, dns).await?)
+        Some(benchmark_target(&args, &args.config, only, dns, false).await?)
     };
 
-    // No TIME_WAIT cooldown between the direct and proxied legs: the
-    // residual sockets are client-side on loopback ephemeral ports and
-    // the same asymmetry applies to the go legs below, so the rust-vs-go
-    // proxied comparison stays symmetric.
     let rust_proxied = if want_proxied {
         Some(
             benchmark_target(
-                &args.rust_binary,
-                args.proxy_config.as_deref().expect("gated above"),
-                "rust-proxied",
                 &args,
+                args.proxy_config.as_deref().expect("gated above"),
                 proxied_only,
                 None,
+                true,
             )
             .await?,
         )
@@ -782,48 +727,10 @@ async fn main() -> anyhow::Result<()> {
 
     eprintln!();
 
-    // Benchmark Go (if binary provided)
-    let (go_results, go_proxied) = if let Some(go_binary) = &args.go_binary {
-        // Wait for TIME_WAIT sockets to clear (macOS default is 15-30s)
-        eprintln!("[*] waiting 60s for ephemeral ports to recycle...");
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let direct = if only == Some("proxied") {
-            None
-        } else {
-            Some(benchmark_target(go_binary, &args.config, "go", &args, only, dns).await?)
-        };
-        let proxied = if want_proxied {
-            Some(
-                benchmark_target(
-                    go_binary,
-                    args.proxy_config.as_deref().expect("gated above"),
-                    "go-proxied",
-                    &args,
-                    proxied_only,
-                    None,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        (direct, proxied)
-    } else {
-        eprintln!("[go] skipped (no --go-binary provided)\n");
-        (None, None)
-    };
-
-    if let Some((guard, _dir)) = singbox.take() {
-        eprintln!("[proxied] stopping sing-box...");
-        guard.shutdown().await;
-    }
-
-    let report = ComparisonReport {
-        meta: collect_meta(&args),
+    let report = BenchmarkReport {
+        meta: collect_meta(&args, want_proxied),
         rust: rust_results,
         rust_proxied,
-        go: go_results,
-        go_proxied,
     };
 
     // Output JSON

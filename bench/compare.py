@@ -56,13 +56,18 @@ def get_throughput(rust_obj, label):
     return None
 
 
-def load_baseline_rust(baseline, current_path=None, key="rust"):
+def load_baseline_rust(baseline, current_path=None, key="rust", proxied_peer=None):
     """Return the baseline object (``rust`` / ``rust_proxied``) to compare
     ``current[key]`` against."""
+    def matching_leg(doc):
+        if key == "rust_proxied" and get_nested(doc, "meta.proxied_peer") != proxied_peer:
+            return {}
+        return doc.get(key) or {}
+
     p = Path(baseline)
     if not p.is_dir():
         with open(p) as f:
-            return json.load(f).get(key, {})
+            return matching_leg(json.load(f))
 
     current_resolved = Path(current_path).resolve() if current_path else None
     rusts = []
@@ -80,7 +85,7 @@ def load_baseline_rust(baseline, current_path=None, key="rust"):
             continue
         if not isinstance(doc, dict):
             continue
-        rust = doc.get(key)
+        rust = matching_leg(doc)
         if isinstance(rust, dict) and rust:
             rusts.append(rust)
             files.append(f)
@@ -147,9 +152,10 @@ def compare(baseline_path, current_path, threshold):
     regressions = []
     rows = []
 
-    # Direct leg + (when measured) the proxied-outbound leg (#558).
+    # Only compare proxied results for runs using the same peer.
+    proxied_peer = get_nested(current, "meta.proxied_peer")
     for key, prefix in (("rust", ""), ("rust_proxied", "proxied: ")):
-        base_obj = load_baseline_rust(baseline_path, current_path, key=key)
+        base_obj = load_baseline_rust(baseline_path, current_path, key, proxied_peer)
         curr_obj = current.get(key) or {}
         before = len(rows)
         compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions)
