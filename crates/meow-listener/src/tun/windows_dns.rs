@@ -75,8 +75,25 @@ impl DnsGuard {
 }
 
 #[cfg(test)]
-#[allow(dead_code, reason = "Called by FlClash's opt-in Windows integration fixture")]
-pub(super) fn test_owned_adapter(index: u32) {
+#[test]
+#[ignore = "Uses a separately created, disconnected FlClashDNS-Test-* adapter"]
+fn native_dns_changes_only_the_owned_test_adapter() {
+    let index: u32 = std::env::var("FLCLASH_DNS_TEST_INTERFACE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("(Get-NetAdapter -InterfaceIndex {index}).Name"),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .starts_with("FlClashDNS-Test-"));
     let mut port = native::Native::new(index).unwrap();
     let original_dns = port.dns().unwrap();
     let original_metric = port.metric().unwrap();
