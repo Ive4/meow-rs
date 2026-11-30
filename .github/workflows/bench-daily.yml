@@ -50,24 +50,10 @@ jobs:
       - name: Build release binaries
         run: cargo build --release -p meow-app -p meow-bench
 
-      # Proxied-outbound workload (#558): sing-box is the VLESS server
-      # half. Keep the pin in sync with SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
-      - name: Install sing-box (proxied workload server)
-        run: |
-          set -euo pipefail
-          SINGBOX_VERSION=1.14.0
-          curl -fsSL --retry 3 --retry-delay 5 -o /tmp/sing-box.tar.gz \
-            "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
-          tar -xzf /tmp/sing-box.tar.gz -C /tmp
-          sudo install -m 755 "/tmp/sing-box-${SINGBOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
-          command -v sing-box
-
       - name: Run benchmark harness
+        shell: bash
         env:
           DURATION: ${{ github.event.inputs.duration || '30' }}
-          # bench.sh uses `gh release download` to fetch the Go mihomo binary
-          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p target/bench
           # The whole target/ dir is cache-restored — drop stale results

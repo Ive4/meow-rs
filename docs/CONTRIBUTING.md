@@ -363,7 +363,7 @@ gh pr create --reviewer @username
 # 运行单个基准测试
 cargo run -p meow-bench --release -- --only throughput
 
-# 完整套件（含 Go mihomo 对比、footprint 与 reload legs）：
+# 完整套件（Rust 直连、VLESS 回环、资源占用与重载）：
 DURATION=30 bash bench.sh
 
 # 对比基线（见 docs/benchmarks/）
@@ -372,8 +372,7 @@ DURATION=30 bash bench.sh
 `bench.sh` 按顺序跑 W1–W4 对比、idle/steady footprint、config-reload
 负载。可用 `--only` 单独运行某条 leg（`throughput`、`latency`、
 `connrate`、`dns`、`memleak`、`reload`、`idle`、`steady`、`proxied`）。
-`proxied` leg 需要 sing-box 作为 VLESS 服务端：`SINGBOX_BINARY`（或
-`SINGBOX_BIN`）指向二进制即可自动启用；未安装时该 leg 跳过。
+`proxied` 使用套件内的 Rust VLESS 回环对端。Go mihomo 对照见历史记录。
 `DURATION` 控制持续型 leg 的时长（默认 10s，CI 用 30s）。
 
 ---

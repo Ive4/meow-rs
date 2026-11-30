@@ -10,6 +10,11 @@ Upstream reference: none — meow-rs capability, not a parity feature.
 
 ## Current state
 
+The daily job now runs meow with an embedded Rust VLESS benchmark peer.
+The original two-binary design below records the historical methodology.
+The [measured comparison](../benchmarks/tcp-throughput-746.md) remains
+archived with its source revision and hardware.
+
 The bench infrastructure is partially implemented:
 - `crates/meow-bench/` — standalone binary that runs both implementations
 - `bench.sh` — orchestration script: builds both binaries, downloads Go mihomo via

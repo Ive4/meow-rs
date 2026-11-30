@@ -216,13 +216,10 @@ cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
 cargo test -p meow-api --test api_test
 ```
 
-`smux_singbox_integration` runs the full stack (config → mixed listener →
-tunnel → VLESS adapter + smux) against a real sing-box server and **fails**
-(never silently skips) when the binary is missing: install the pinned
-version from https://github.com/SagerNet/sing-box/releases or point
-`SINGBOX_BIN` at it. `MEOW_SMUX_E2E_ALLOW_SKIP=1` prints a loud explicit
-skip for local runs only — CI must never set it.
-
+`smux_singbox_integration` runs the config, mixed listener, tunnel and VLESS
+multiplexer against Rust loopback peers. It exercises padded SMUX, Yamux and
+H2Mux, large transfers, and slow-reader isolation. Fixed vectors check wire
+framing. An opt-in live interop test can use an independent upstream server.
 `restls_e2e` uses a Rust loopback relay and rustls cover to exercise the
 TLS 1.2 and TLS 1.3 tagged-record paths. `jls_e2e` uses a Rust loopback
 peer for the authenticated TLS 1.3 handshake. Both suites check fixed wire
