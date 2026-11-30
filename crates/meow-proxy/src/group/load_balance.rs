@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::{
     AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
@@ -36,6 +37,7 @@ pub struct LoadBalanceGroup {
     expected_status: String,
     health: ProxyHealth,
     display: GroupDisplay,
+    app_route_source_options: AppRouteSourceOptions,
     usage: UsageTracker,
     /// mihomo `GroupBase.onDialFailed` escalation: repeated member dial
     /// failures mark the member dead between sweeps — an additional
@@ -66,6 +68,7 @@ impl LoadBalanceGroup {
             expected_status: String::new(),
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
+            app_route_source_options: AppRouteSourceOptions::default(),
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
@@ -155,6 +158,12 @@ impl LoadBalanceGroup {
         self
     }
 
+    #[must_use]
+    pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
+        self.app_route_source_options = options;
+        self
+    }
+
     /// Select a proxy from the alive set for a TCP connection.
     ///
     /// Returns `None` if no alive proxy exists.
@@ -219,13 +228,24 @@ impl LoadBalanceGroup {
             self.eligible(p, udp_only) && !blocked.iter().any(|(name, _)| name == p.name())
         };
         let members = self.member_proxies().unwrap_or_default();
+        self.pick_index(metadata, advance, members.len(), |i| usable(&members[i]))
+            .map(|i| Arc::clone(&members[i]))
+    }
+
+    pub(super) fn pick_index(
+        &self,
+        metadata: &Metadata,
+        advance: bool,
+        count: usize,
+        usable: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
         match self.strategy {
             LbStrategy::RoundRobin => {
                 // Evaluate eligibility once: a health flag can flip between
                 // a count pass and a pick pass, which would shrink the set
                 // under `c % old_len` and yield `None` for a dial that had
                 // live members (issue #621 review).
-                let eligible: Vec<&Arc<dyn Proxy>> = members.iter().filter(|p| usable(p)).collect();
+                let eligible: Vec<usize> = (0..count).filter(|&i| usable(i)).collect();
                 if eligible.is_empty() {
                     return None;
                 }
@@ -237,7 +257,7 @@ impl LoadBalanceGroup {
                 } else {
                     self.counter.load(Ordering::Relaxed)
                 };
-                Some(Arc::clone(eligible[c % eligible.len()]))
+                Some(eligible[c % eligible.len()])
             }
             LbStrategy::ConsistentHashing => {
                 // mihomo `strategyConsistentHashing`: jump-hash the
@@ -245,19 +265,18 @@ impl LoadBalanceGroup {
                 // ineligible member retry with the incremented hash, up
                 // to five times, then fall back to a linear scan
                 // (adapter/outbound/loadbalance.go).
-                if members.is_empty() {
+                if count == 0 {
                     return None;
                 }
                 let mut key = fnv1a64(get_key(metadata).as_bytes());
                 for _ in 0..5 {
-                    let idx = jump_hash(key, members.len()) as usize;
-                    let p = &members[idx];
-                    if usable(p) {
-                        return Some(Arc::clone(p));
+                    let idx = jump_hash(key, count) as usize;
+                    if usable(idx) {
+                        return Some(idx);
                     }
                     key = key.wrapping_add(1);
                 }
-                members.iter().find(|p| usable(p)).map(Arc::clone)
+                (0..count).find(|&i| usable(i))
             }
         }
     }
@@ -433,6 +452,10 @@ impl ProxyAdapter for LoadBalanceGroup {
 }
 
 impl Proxy for LoadBalanceGroup {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn alive(&self) -> bool {
         // Own `health` bit AND delegated member liveness — see
         // `FallbackGroup::alive` (issue #681).
@@ -490,6 +513,14 @@ impl Proxy for LoadBalanceGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
+    }
+
+    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
+        Some(&self.app_route_source_options)
+    }
+
+    fn record_use(&self, metadata: &Metadata) {
+        self.usage.touch_user_traffic(metadata);
     }
 
     fn usage_generation(&self) -> u64 {
@@ -732,20 +763,8 @@ mod tests {
         let proxies: Vec<Arc<dyn Proxy>> = (0..4)
             .map(|i| MockProxy::new(&i.to_string()) as Arc<dyn Proxy>)
             .collect();
-        let group = LoadBalanceGroup {
-            name: "wrap-test".into(),
-            static_proxies: proxies,
-            provider_slots: Vec::new(),
-            strategy: LbStrategy::RoundRobin,
-            counter: AtomicUsize::new(usize::MAX - 1),
-            test_url: "https://www.gstatic.com/generate_204".to_string(),
-            expected_status: String::new(),
-            health: ProxyHealth::new(),
-            display: GroupDisplay::default(),
-            usage: super::UsageTracker::new(),
-            dial_failures: DialFailureTracker::new(),
-            chain_health: Arc::default(),
-        };
+        let group = LoadBalanceGroup::new("wrap-test", proxies, LbStrategy::RoundRobin);
+        group.counter.store(usize::MAX - 1, Ordering::Relaxed);
         let meta = meta_no_src();
         // Should not panic; indices are (usize::MAX-1)%4 and (usize::MAX)%4
         let r1 = group.select(&meta);

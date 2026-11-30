@@ -1,5 +1,6 @@
 use super::selector_store::SelectorStore;
 use async_trait::async_trait;
+use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, ProviderSlot, Proxy,
     ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection, Result,
@@ -21,6 +22,7 @@ pub struct SelectorGroup {
     store: Option<Arc<SelectorStore>>,
     health: ProxyHealth,
     display: GroupDisplay,
+    app_route_source_options: AppRouteSourceOptions,
 }
 
 impl SelectorGroup {
@@ -33,6 +35,7 @@ impl SelectorGroup {
             store: None,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
+            app_route_source_options: AppRouteSourceOptions::default(),
         }
     }
 
@@ -49,6 +52,7 @@ impl SelectorGroup {
             store: None,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
+            app_route_source_options: AppRouteSourceOptions::default(),
         }
     }
 
@@ -69,6 +73,12 @@ impl SelectorGroup {
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
+        self
+    }
+
+    #[must_use]
+    pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
+        self.app_route_source_options = options;
         self
     }
 
@@ -259,6 +269,10 @@ impl Proxy for SelectorGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
+    }
+
+    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
+        Some(&self.app_route_source_options)
     }
 }
 

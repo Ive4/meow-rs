@@ -592,6 +592,12 @@ pub struct RawProxyGroup {
     pub include_all_providers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_udp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name_contains: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_fallback: Option<String>,
     /// mihomo `hidden:` — asks GUIs to leave the group out of their group
     /// list. Reported on the group in `GET /proxies`; routing ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,7 +613,7 @@ impl RawProxyGroup {
     pub fn checks_members(&self) -> bool {
         matches!(
             self.group_type.as_str(),
-            "fallback" | "url-test" | "load-balance"
+            "fallback" | "url-test" | "load-balance" | "app-route"
         )
     }
 }

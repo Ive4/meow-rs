@@ -2738,7 +2738,7 @@ async fn get_group_delay(
     // Resolved through the group rather than the proxies map so `use:` /
     // `include-all` provider members — which are not registry keys — are
     // probed and reported too (issue #543 item 1).
-    let Some(member_proxies) = group.member_proxies() else {
+    let Some(member_proxies) = group.health_check_proxies() else {
         return msg_err(StatusCode::NOT_FOUND, "resource not found");
     };
 

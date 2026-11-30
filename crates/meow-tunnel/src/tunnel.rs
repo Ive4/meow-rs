@@ -1410,6 +1410,55 @@ mod tests {
         Tunnel::new(resolver)
     }
 
+    #[tokio::test]
+    async fn app_route_keeps_access_and_explicit_listener_rules() {
+        let tunnel = test_tunnel();
+        let config = meow_config::load_config_from_str(
+            "
+strict: true
+dns: {enable: false}
+tun: {enable: false}
+proxy-groups:
+  - {name: application, type: app-route, proxies: [REJECT], empty-fallback: REJECT}
+rules:
+  - 'AND,((IN-TYPE,TUN),(DOMAIN,excluded.test)),DIRECT'
+  - 'AND,((IN-TYPE,TUN),(PROCESS-NAME,app.exe)),application'
+  - 'MATCH,COMPATIBLE'
+",
+        )
+        .await
+        .unwrap();
+        tunnel.update_routing(config.proxies, config.rules, config.dialer_registry);
+        for network in [Network::Tcp, Network::Udp] {
+            for (conn_type, host, expected) in [
+                (meow_common::ConnType::Tun, "excluded.test", "DIRECT"),
+                (meow_common::ConnType::Tun, "ordinary.test", "application"),
+                (meow_common::ConnType::Http, "ordinary.test", "COMPATIBLE"),
+                (meow_common::ConnType::Socks5, "ordinary.test", "COMPATIBLE"),
+            ] {
+                let metadata = Metadata {
+                    conn_type,
+                    network,
+                    process: "app.exe".into(),
+                    host: host.into(),
+                    ..Default::default()
+                };
+                let target = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
+                assert_eq!(target.adapter.name(), expected);
+                if expected == "application" {
+                    assert_eq!(
+                        target
+                            .adapter
+                            .unwrap_proxy(&metadata, false)
+                            .unwrap()
+                            .name(),
+                        "REJECT"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn routing_rebuild_keeps_old_snapshot_until_candidate_is_ready() {
         use meow_common::{RuleMatchHelper, RuleType};

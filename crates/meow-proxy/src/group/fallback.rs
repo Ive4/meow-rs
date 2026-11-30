@@ -1,6 +1,7 @@
 use super::selector_store::SelectorStore;
 use super::{DialFailureTracker, UsageTracker};
 use async_trait::async_trait;
+use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::{
     AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection,
@@ -20,6 +21,7 @@ pub struct FallbackGroup {
     expected_status: String,
     health: ProxyHealth,
     display: GroupDisplay,
+    app_route_source_options: AppRouteSourceOptions,
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
@@ -37,6 +39,7 @@ impl FallbackGroup {
             expected_status: String::new(),
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
+            app_route_source_options: AppRouteSourceOptions::default(),
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
@@ -58,6 +61,7 @@ impl FallbackGroup {
             expected_status: String::new(),
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
+            app_route_source_options: AppRouteSourceOptions::default(),
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
@@ -87,6 +91,12 @@ impl FallbackGroup {
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
+        self
+    }
+
+    #[must_use]
+    pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
+        self.app_route_source_options = options;
         self
     }
 
@@ -313,6 +323,14 @@ impl Proxy for FallbackGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
+    }
+
+    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
+        Some(&self.app_route_source_options)
+    }
+
+    fn record_use(&self, metadata: &Metadata) {
+        self.usage.touch_user_traffic(metadata);
     }
 
     fn usage_generation(&self) -> u64 {

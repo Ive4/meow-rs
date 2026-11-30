@@ -218,6 +218,15 @@ pub struct GroupDisplay {
     pub icon: Box<str>,
 }
 
+/// Source-group options used when an application route traverses the group.
+#[derive(Clone, Debug, Default)]
+pub struct AppRouteSourceOptions {
+    /// Prefix added by profile fusion to this group's outbound names.
+    pub name_prefix: Box<str>,
+    /// Exclude this group from application-route UDP selection.
+    pub disable_udp: bool,
+}
+
 /// Shared live proxy list owned by a `ProxyProvider`.
 /// Groups hold `Vec<ProviderSlot>` and walk statics then slot contents under
 /// a read guard at pick time — the provider swaps the `Vec` on refresh and
@@ -270,6 +279,13 @@ pub trait Proxy: ProxyAdapter {
     fn member_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
         None
     }
+
+    /// Members to probe. Application routes check the matching leaves in
+    /// each source group, including provider nodes, instead of group wrappers.
+    fn health_check_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
+        self.member_proxies()
+    }
+
     /// For group adapters: the name of the currently active member
     /// (selected/fastest/first-alive depending on group kind).
     fn current(&self) -> Option<String> {
@@ -296,6 +312,13 @@ pub trait Proxy: ProxyAdapter {
     fn group_display(&self) -> Option<&GroupDisplay> {
         None
     }
+
+    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
+        None
+    }
+
+    /// Record usage when an application route dials a leaf through this group.
+    fn record_use(&self, _metadata: &Metadata) {}
 
     /// Monotonic traffic-use generation for genuinely lazy health checks.
     /// Leaf adapters return zero; automatic groups increment on every dial.

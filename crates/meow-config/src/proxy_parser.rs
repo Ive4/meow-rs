@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
@@ -8,8 +9,8 @@ use meow_proxy::ShadowsocksAdapter;
 #[cfg(feature = "trojan")]
 use meow_proxy::TrojanAdapter;
 use meow_proxy::{
-    DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy, LoadBalanceGroup, RelayGroup,
-    SelectorGroup, Socks5Adapter, UrlTestGroup,
+    AppRouteCandidate, AppRouteGroup, DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy,
+    LoadBalanceGroup, RelayGroup, SelectorGroup, Socks5Adapter, UrlTestGroup,
 };
 #[cfg(feature = "vless")]
 use meow_proxy::{TransportChain, VlessAdapter, VlessFlow};
@@ -3139,6 +3140,9 @@ fn parse_proxy_group_inner(
     providers: &HashMap<String, Arc<crate::proxy_provider::ProxyProvider>>,
     selector_store: Option<&Arc<meow_proxy::SelectorStore>>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
+    if config.group_type == "app-route" {
+        return parse_app_route(config, existing_proxies, strict);
+    }
     let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
 
     // Match mihomo: include only top-level `proxies:` entries, not built-ins
@@ -3230,6 +3234,14 @@ fn parse_proxy_group_inner(
         ));
     }
 
+    let app_route_source_options = AppRouteSourceOptions {
+        name_prefix: config
+            .source_name_prefix
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+        disable_udp: config.disable_udp.unwrap_or(false),
+    };
     match config.group_type.as_str() {
         "select" => {
             // Class B (ADR-0002): `select` never runs a health-check loop —
@@ -3237,6 +3249,7 @@ fn parse_proxy_group_inner(
             // warn on the inert probe fields instead of ignoring silently.
             warn_inert_health_fields("select", &config.name, config);
             let mut group = SelectorGroup::new_with_providers(&config.name, proxies, slots)
+                .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config));
             if let Some(store) = selector_store {
                 group = group.with_store(Arc::clone(store));
@@ -3254,6 +3267,7 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -3267,6 +3281,7 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -3281,6 +3296,7 @@ fn parse_proxy_group_inner(
                             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
                     )
                     .with_expected_status(config.expected_status.clone().unwrap_or_default())
+                    .with_app_route_source_options(app_route_source_options)
                     .with_display(group_display(config)),
             ))
         }
@@ -3293,6 +3309,92 @@ fn parse_proxy_group_inner(
         }
         _ => Err(format!("unsupported group type: {}", config.group_type)),
     }
+}
+
+fn parse_app_route(
+    config: &crate::raw::RawProxyGroup,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    strict: bool,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    let names = config.proxies.as_deref().unwrap_or_default();
+    if config
+        .empty_fallback
+        .as_deref()
+        .is_some_and(|name| name != "REJECT")
+    {
+        return Err(format!(
+            "group '{}': app-route empty-fallback must be REJECT",
+            config.name
+        ));
+    }
+    if config.include_all.unwrap_or(false)
+        || config.include_all_proxies.unwrap_or(false)
+        || config.include_all_providers.unwrap_or(false)
+        || config
+            .use_providers
+            .as_ref()
+            .is_some_and(|providers| !providers.is_empty())
+    {
+        return Err(format!(
+            "group '{}': app-route sources must be listed in proxies",
+            config.name
+        ));
+    }
+    let keywords = config.node_name_contains.as_ref();
+    if let Some(name) = keywords
+        .into_iter()
+        .flat_map(|keywords| keywords.keys())
+        .filter(|name| !names.contains(name))
+        .min()
+    {
+        return Err(format!(
+            "group '{}': node-name-contains references unknown candidate '{name}'",
+            config.name
+        ));
+    }
+    let reject = proxies
+        .get("REJECT")
+        .filter(|proxy| proxy.adapter_type() == AdapterType::Reject)
+        .ok_or_else(|| format!("group '{}': app-route needs REJECT", config.name))?;
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(format!(
+                "group '{}': duplicate app-route candidate '{name}'",
+                config.name
+            ));
+        }
+        if let Some(proxy) = proxies.get(name.as_str()) {
+            if proxy.adapter_type() != AdapterType::Reject {
+                let keyword = keywords
+                    .and_then(|map| map.get(name))
+                    .map_or("", String::as_str);
+                candidates.push(AppRouteCandidate::new(Arc::clone(proxy), keyword));
+            }
+        } else if strict {
+            return Err(format!(
+                "group '{}' references unknown proxy '{name}'",
+                config.name
+            ));
+        } else {
+            tracing::warn!(
+                "Proxy '{name}' not found for app-route '{}', skipping",
+                config.name
+            );
+        }
+    }
+    Ok(Arc::new(AppRouteGroup::new(
+        &config.name,
+        candidates,
+        Arc::clone(reject),
+        config
+            .url
+            .clone()
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+        config.expected_status.clone().unwrap_or_default(),
+        group_display(config),
+    )))
 }
 
 /// Warn-once for each health-check field present on a group type that

@@ -2615,6 +2615,9 @@ fn build_proxy_layer(
                         let name = SmolStr::from(group.name());
                         proxies.insert(name, group);
                     }
+                    Err(e) if raw_group.group_type == "app-route" => {
+                        return Err(anyhow::anyhow!("proxy-groups: '{}': {e}", raw_group.name));
+                    }
                     // Unreachable under `strict` — a stalled strict pass
                     // already returned above — so no strict arm here.
                     Err(e) => warn!("Failed to parse proxy group '{}': {}", raw_group.name, e),

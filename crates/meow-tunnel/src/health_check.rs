@@ -120,7 +120,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
         // `include-all` provider members are not registry keys, so a
         // name lookup found zero of them and a `use:`-only group woke
         // every interval to probe nothing (issue #543 item 1).
-        let Some(member_proxies) = group.member_proxies() else {
+        let Some(member_proxies) = group.health_check_proxies() else {
             continue;
         };
 
@@ -699,6 +699,73 @@ mod tests {
             std::sync::Arc::<meow_proxy::group::fallback::FallbackGroup>::clone(group),
         );
         tunnel.update_proxies(proxies, Default::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn app_route_probes_matching_leaves_after_provider_refresh() {
+        use meow_proxy::{AppRouteCandidate, AppRouteGroup, SelectorGroup};
+
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let unmatched = ProbeMock::named("Tokyo");
+        let old = ProbeMock::named("HK Old");
+        let new = ProbeMock::named("HK New");
+        old.health.set_alive(false);
+        new.health.set_alive(false);
+        let slot: meow_common::ProviderSlot =
+            Arc::new(parking_lot::RwLock::new(vec![Arc::<ProbeMock>::clone(
+                &old,
+            )]));
+        let source = Arc::new(SelectorGroup::new_with_providers(
+            "source",
+            vec![Arc::<ProbeMock>::clone(&unmatched)],
+            vec![Arc::clone(&slot)],
+        ));
+        let builtins = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        let route = Arc::new(AppRouteGroup::new(
+            "app",
+            vec![AppRouteCandidate::new(
+                Arc::<SelectorGroup>::clone(&source),
+                "HK",
+            )],
+            Arc::clone(&builtins.proxies["REJECT"]),
+            "http://probe.test/204".into(),
+            "204".into(),
+            Default::default(),
+        ));
+        tunnel.update_proxies(
+            HashMap::from([("app".into(), Arc::clone(&route) as Arc<dyn Proxy>)]),
+            Default::default(),
+        );
+        let task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            HealthCheckSpec {
+                group_name: "app".into(),
+                url: "http://probe.test/204".into(),
+                interval_secs: 1,
+                timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
+                lazy: false,
+            },
+        ));
+        until(Duration::from_secs(3), || old.health.alive()).await;
+        assert_eq!(route.current().as_deref(), Some("HK Old"));
+        assert_eq!(unmatched.dials(), 0);
+
+        *slot.write() = vec![Arc::<ProbeMock>::clone(&new)];
+        assert_eq!(route.current().as_deref(), Some("REJECT"));
+        let old_dials = old.dials();
+        until(Duration::from_secs(3), || new.health.alive()).await;
+        assert_eq!(route.current().as_deref(), Some("HK New"));
+        assert_eq!(old.dials(), old_dials);
+        assert_eq!(source.current().as_deref(), Some("Tokyo"));
+        task.abort();
     }
 
     #[tokio::test(start_paused = true)]
