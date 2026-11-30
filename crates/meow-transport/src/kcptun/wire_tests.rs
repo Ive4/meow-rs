@@ -222,6 +222,81 @@ async fn outbound_gcm_matches_pinned_wire() {
     );
 }
 
+// golang/snappy v1.0.0 writer and Google Snappy 1.2.2 framing.
+const SNAPPY_PUSHES: [(&[u8], &str); 2] = [
+    (
+        b"\x00hello\xff",
+        concat!(
+            "443322115100000200000000000000000000000019000000",
+            "ff060000734e61507059010b0000452ae30c0068656c6c6fff",
+        ),
+    ),
+    (
+        b"\xfepin\x01",
+        concat!(
+            "44332211510000020000000001000000000000000d000000",
+            "01090000bad6a77ffe70696e01",
+        ),
+    ),
+];
+
+fn check_snappy_pushes(mut datagram: &[u8], expected: &[Vec<u8>], wanted: usize) -> bool {
+    const HEADER_LEN: usize = 24;
+    assert!(!datagram.is_empty(), "empty KCP datagram");
+    let mut found = false;
+    while !datagram.is_empty() {
+        let (header, body) = datagram
+            .split_at_checked(HEADER_LEN)
+            .expect("KCP PUSH header");
+        let seq = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        let pinned = expected
+            .get(seq)
+            .unwrap_or_else(|| panic!("unexpected KCP PUSH sequence {seq}"));
+        let len = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
+        let (payload, remaining) = body
+            .split_at_checked(len)
+            .expect("complete KCP PUSH payload");
+
+        assert_eq!(&header[..8], &pinned[..8], "KCP PUSH {seq} header");
+        assert_eq!(
+            &header[12..],
+            &pinned[12..HEADER_LEN],
+            "KCP PUSH {seq} header"
+        );
+        assert_eq!(
+            payload,
+            &pinned[HEADER_LEN..],
+            "Snappy frame in KCP PUSH {seq}"
+        );
+        found |= seq == wanted;
+        datagram = remaining;
+    }
+    found
+}
+
+#[test]
+fn snappy_pushes_allow_retransmission_in_the_same_datagram() {
+    let expected = SNAPPY_PUSHES.map(|(_, framed)| hex(framed));
+    assert!(check_snappy_pushes(&expected[0], &expected[..1], 0));
+
+    let mut retransmit = expected[0].clone();
+    retransmit[8..12].copy_from_slice(&201u32.to_le_bytes());
+    assert!(!check_snappy_pushes(&retransmit, &expected, 1));
+    let datagram = [retransmit.as_slice(), expected[1].as_slice()].concat();
+    assert!(check_snappy_pushes(&datagram, &expected, 1));
+}
+
+#[test]
+#[should_panic(expected = "Snappy frame in KCP PUSH 0")]
+fn snappy_pushes_reject_a_changed_checksum_on_retransmission() {
+    let expected = SNAPPY_PUSHES.map(|(_, framed)| hex(framed));
+    let mut retransmit = expected[0].clone();
+    let checksum = retransmit.len() - SNAPPY_PUSHES[0].0.len() - size_of::<u32>();
+    retransmit[checksum] ^= 1;
+    let datagram = [expected[1].as_slice(), retransmit.as_slice()].concat();
+    check_snappy_pushes(&datagram, &expected, 1);
+}
+
 #[tokio::test]
 async fn comp_stream_matches_pinned_snappy_records() {
     let cfg = KcpConfig {
@@ -233,28 +308,21 @@ async fn comp_stream_matches_pinned_snappy_records() {
     let (stream, peer) = wire_pair(&cfg).await;
     let mut stream = comp_stream(stream);
 
-    // golang/snappy v1.0.0 writer and google/snappy 1.2.2 framing spec.
-    for (plain, framed) in [
-        (
-            b"\x00hello\xff".as_slice(),
-            concat!(
-                "443322115100000200000000000000000000000019000000",
-                "ff060000734e61507059010b0000452ae30c0068656c6c6fff",
-            ),
-        ),
-        (
-            b"\xfepin\x01".as_slice(),
-            concat!(
-                "44332211510000020000000001000000000000000d000000",
-                "01090000bad6a77ffe70696e01",
-            ),
-        ),
-    ] {
-        stream.write_all(plain).await.unwrap();
-        stream.flush().await.unwrap();
-        let mut wire = recv_wire(&peer).await;
-        wire[8..12].fill(0);
-        assert_eq!(wire, hex(framed), "Snappy frame in a KCP PUSH");
+    let expected = SNAPPY_PUSHES.map(|(_, framed)| hex(framed));
+    let mut datagram = [0; MTU_LIMIT];
+    for (seq, (plain, _)) in SNAPPY_PUSHES.iter().enumerate() {
+        timeout(DEADLINE, async {
+            stream.write_all(plain).await.unwrap();
+            stream.flush().await.unwrap();
+            loop {
+                let len = peer.recv(&mut datagram).await.unwrap();
+                if check_snappy_pushes(&datagram[..len], &expected[..=seq], seq) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected KCP PUSH {seq}"));
     }
 
     let compressed = hex(concat!(
