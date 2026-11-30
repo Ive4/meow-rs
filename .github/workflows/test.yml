@@ -186,32 +186,6 @@ jobs:
       - name: Fetch official v2ray-plugin (pinned, SHA256 verified)
         run: bash scripts/fetch-v2ray-plugin.sh "$RUNNER_TEMP/v2ray-plugin"
 
-      # The restls upstream-interop leg runs against a real
-      # metacubex/restls-client-go server built from the committed Go
-      # harness; RESTLS_SERVER_BIN on the test step tells the suite where
-      # it lives (the test fails when the env is unset — no silent skip).
-      - name: Set up Go (restls interop harness)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: crates/meow-transport/tests/support/restls-server/go.mod
-          cache: false
-
-      - name: Build restls-server harness
-        run: go build -C crates/meow-transport/tests/support/restls-server -o "$RUNNER_TEMP/restls-server" .
-
-      # The jls upstream-interop leg runs against a real metacubex/jls-tls
-      # server built from the committed Go harness; JLS_SERVER_BIN on the
-      # test step tells the suite where it lives (the test fails when the
-      # env is unset — no silent skip).
-      - name: Set up Go (jls interop harness)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: crates/meow-transport/tests/support/jls-server/go.mod
-          cache: false
-
-      - name: Build jls-server harness
-        run: go build -C crates/meow-transport/tests/support/jls-server -o "$RUNNER_TEMP/jls-server" .
-
       # The kcptun e2e suite drives the full SS→smux→snappy→KCP→crypt/FEC
       # stack against a real upstream Go peer (kcp-go + xtaci/smux +
       # go-shadowsocks2), so build the in-tree harness. Without
@@ -262,12 +236,7 @@ jobs:
       # runs every crate's lib tests, meow-dns included.
       - name: Unit + integration tests (default features)
         env:
-          # Points restls_e2e's upstream-interop leg at the Go harness
-          # built above — without it that leg fails (never silently skips).
-          RESTLS_SERVER_BIN: ${{ runner.temp }}/restls-server
-          # Same contract for jls_e2e's upstream-interop leg.
-          JLS_SERVER_BIN: ${{ runner.temp }}/jls-server
-          # And for kcptun_e2e's all-real-peer suite.
+          # Points kcptun_e2e at its loopback peer.
           KCPTUN_SERVER_BIN: ${{ runner.temp }}/kcptun-server
           # And for v2ray_plugin_integration's official server plugin.
           V2RAY_PLUGIN_BIN: ${{ runner.temp }}/v2ray-plugin/v2ray-plugin

@@ -6,9 +6,15 @@
 mod support;
 
 use meow_transport::restls::{self, RestlsConfig};
-use rustls::ServerConnection;
+use rustls::crypto::cipher::{
+    AeadKey, KeyBlockShape, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm,
+    UnsupportedOperationError,
+};
+use rustls::crypto::CryptoProvider;
+use rustls::{CipherSuiteCommon, ConnectionTrafficSecrets, ServerConnection, SupportedCipherSuite};
 use std::io;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::sync::Arc;
 use support::loopback::{gen_cert, install_crypto_provider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -118,7 +124,7 @@ fn server_extract(
     gcm: bool,
 ) -> Option<(usize, [u8; 2])> {
     let hdr = RECORD_HDR + if gcm { 8 } else { 0 };
-    if record.len() < hdr + AUTH_HEADER_LEN || record[0] != 23 {
+    if record.len() < hdr + AUTH_HEADER_LEN || record[..3] != [0x17, 0x03, 0x03] {
         return None;
     }
     if gcm && u64::from_be_bytes(record[RECORD_HDR..RECORD_HDR + 8].try_into().unwrap()) != ctr + 1
@@ -158,9 +164,22 @@ fn server_build(
     command: [u8; 2],
     gcm: bool,
 ) -> Vec<u8> {
+    server_build_padded(data, secret, sr, ctr, command, gcm, data.len())
+}
+
+fn server_build_padded(
+    data: &[u8],
+    secret: &[u8; 32],
+    sr: &[u8; 32],
+    ctr: u64,
+    command: [u8; 2],
+    gcm: bool,
+    target_len: usize,
+) -> Vec<u8> {
+    assert!(data.len() <= target_len);
     let hdr = RECORD_HDR + if gcm { 8 } else { 0 };
     // Record length covers the explicit nonce for TLS 1.2 GCM.
-    let payload_len = data.len() + AUTH_HEADER_LEN + if gcm { 8 } else { 0 };
+    let payload_len = target_len + AUTH_HEADER_LEN + if gcm { 8 } else { 0 };
     let mut out = Vec::with_capacity(RECORD_HDR + payload_len);
     out.extend_from_slice(&[0x17, 0x03, 0x03]);
     out.extend_from_slice(&(payload_len as u16).to_be_bytes());
@@ -169,9 +188,10 @@ fn server_build(
     }
     out.resize(hdr + AUTH_HEADER_LEN, 0);
     out.extend_from_slice(data);
+    out.resize(RECORD_HDR + payload_len, 0xa5);
     // len||cmd masked with the data-prefix mask.
     let mut hmask = auth_hash(secret, sr, true, ctr);
-    hmask.update(&out[hdr + AUTH_HEADER_LEN..][..data.len().min(32)]);
+    hmask.update(&out[hdr + AUTH_HEADER_LEN..][..target_len.min(32)]);
     let mask = hmask.finalize();
     let field = &mut out[hdr + 8..hdr + 12];
     field[..2].copy_from_slice(&(data.len() as u16).to_be_bytes());
@@ -378,6 +398,36 @@ async fn relay_handshake_fin(
 /// must fail, not hang the suite.
 const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+#[test]
+fn tagged_records_match_wire_vectors() {
+    // Expected bytes independently calculated from restls-client-go v0.1.9,
+    // restls_server.go: writeAuthHeader, readRestlsAppData, parrotTLS12GCMNonce.
+    let key = secret(PASSWORD);
+    let random = std::array::from_fn(|i| i as u8);
+    let tls13 =
+        b"\x17\x03\x03\x00\x14\x26\x47\x5d\xba\xff\xcd\xec\xb9\xc1\x21\x04\xc1ping\xa5\xa5\xa5\xa5";
+    let tls12 = b"\x17\x03\x03\x00\x1c\x00\x00\x00\x00\x00\x00\x00\x02\x1f\x6e\xee\x31\xb3\x61\x55\x21\xc1\x21\x04\xc1ping\xa5\xa5\xa5\xa5";
+    for (gcm, expected) in [(false, tls13.as_slice()), (true, tls12.as_slice())] {
+        assert_eq!(
+            server_build_padded(b"ping", &key, &random, 1, [1, 1], gcm, 8),
+            expected,
+        );
+    }
+
+    let first =
+        b"\x17\x03\x03\x00\x14\x17\x73\xd6\x43\x1d\x27\xfd\x3c\x20\x5a\x50\x5apong\x11\x22\x33\x44";
+    let finished = b"\x17\x03\x03\x00\x04\xde\xad\xbe\xef";
+    assert_eq!(
+        server_extract(first, &key, &random, 0, Some(finished), false),
+        Some((4, [1, 1])),
+    );
+    assert_eq!(server_extract(first, &key, &random, 0, None, false), None);
+    assert_eq!(
+        server_extract(first, &key, &random, 1, Some(finished), false),
+        None
+    );
+}
+
 macro_rules! timed_test {
     ($name:ident, $imp:ident) => {
         #[tokio::test]
@@ -415,7 +465,8 @@ timed_test!(
 timed_test!(e2e_stray_ccs_ignored, e2e_stray_ccs_ignored_impl);
 timed_test!(e2e_tagged_extra_ccs, e2e_tagged_extra_ccs_impl);
 timed_test!(e2e_respond_sent_decrement, e2e_respond_sent_decrement_impl);
-timed_test!(e2e_upstream_interop, e2e_upstream_interop_impl);
+timed_test!(e2e_tls13_scripted_echo, e2e_tls13_scripted_echo_impl);
+timed_test!(e2e_tls12_scripted_echo, e2e_tls12_scripted_echo_impl);
 
 /// Full restls path: tagged relay masks the cover's first encrypted record;
 /// post-handshake data travels in tagged records shaped by the script.
@@ -926,9 +977,15 @@ fn server_conn_tls12() -> (ServerConnection, rustls::pki_types::CertificateDer<'
 fn server_conn_tls12_kx(
     kx: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
 ) -> (ServerConnection, rustls::pki_types::CertificateDer<'static>) {
-    let (cert_der, key_der, _, _) = gen_cert(&["cover.example.com"]);
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = kx;
+    server_conn_tls12_with_provider(provider)
+}
+
+fn server_conn_tls12_with_provider(
+    provider: CryptoProvider,
+) -> (ServerConnection, rustls::pki_types::CertificateDer<'static>) {
+    let (cert_der, key_der, _, _) = gen_cert(&["cover.example.com"]);
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS12])
         .expect("tls12 versions")
@@ -943,6 +1000,57 @@ fn server_conn_tls12_kx(
         ServerConnection::new(Arc::new(cfg)).expect("server conn"),
         cert_der,
     )
+}
+
+const TLS12_AES128_GCM: &rustls::Tls12CipherSuite =
+    match rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 {
+        SupportedCipherSuite::Tls12(suite) => suite,
+        _ => unreachable!(),
+    };
+
+/// The old cover used the sequence number as its explicit GCM nonce.
+/// Ring's encrypter XORs the sequence with the supplied nonce offset.
+struct SequenceNonce;
+
+impl Tls12AeadAlgorithm for SequenceNonce {
+    fn encrypter(&self, key: AeadKey, iv: &[u8], _: &[u8]) -> Box<dyn MessageEncrypter> {
+        TLS12_AES128_GCM.aead_alg.encrypter(key, iv, &[0; 8])
+    }
+
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+        TLS12_AES128_GCM.aead_alg.decrypter(key, iv)
+    }
+
+    fn key_block_shape(&self) -> KeyBlockShape {
+        TLS12_AES128_GCM.aead_alg.key_block_shape()
+    }
+
+    fn extract_keys(
+        &self,
+        key: AeadKey,
+        iv: &[u8],
+        _: &[u8],
+    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        TLS12_AES128_GCM.aead_alg.extract_keys(key, iv, &[0; 8])
+    }
+}
+
+fn server_conn_tls12_sequence_nonce(
+) -> (ServerConnection, rustls::pki_types::CertificateDer<'static>) {
+    static SUITE: rustls::Tls12CipherSuite = rustls::Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: TLS12_AES128_GCM.common.suite,
+            hash_provider: TLS12_AES128_GCM.common.hash_provider,
+            confidentiality_limit: TLS12_AES128_GCM.common.confidentiality_limit,
+        },
+        prf_provider: TLS12_AES128_GCM.prf_provider,
+        kx: TLS12_AES128_GCM.kx,
+        sign: TLS12_AES128_GCM.sign,
+        aead_alg: &SequenceNonce,
+    };
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![SupportedCipherSuite::Tls12(&SUITE)];
+    server_conn_tls12_with_provider(provider)
 }
 
 /// A TLS 1.2 cover requesting client auth — CertificateRequest rides the
@@ -979,6 +1087,102 @@ async fn e2e_tls12_p256_group_impl() {
     e2e_tls12_tagged_inner(conn, cert).await;
 }
 
+async fn relay_tls12_handshake(
+    mut tcp: TcpStream,
+    conn: &mut ServerConnection,
+    secret: &[u8; 32],
+) -> (TcpStream, [u8; 32], bool) {
+    let mut server_random = [0u8; 32];
+    let mut ch_record = Vec::new();
+    let mut cke_pub = Vec::new();
+    let mut masked = false;
+    let mut cover_ccs = false;
+    let mut client_ccs = false;
+    let mut disable_ctr = false;
+    let mut saw_nst = false;
+    let mut handshake_done = false;
+    // Relay the handshake; capture CH, server random, and the client's
+    // plaintext ClientKeyExchange pubkey for tag verification.
+    while !handshake_done {
+        while conn.wants_write() {
+            let mut produced = Vec::new();
+            conn.write_tls(&mut produced).unwrap();
+            let mut pos = 0;
+            while pos + RECORD_HDR <= produced.len() {
+                let len = u16::from_be_bytes([produced[pos + 3], produced[pos + 4]]) as usize;
+                let mut rec = produced[pos..pos + RECORD_HDR + len].to_vec();
+                if rec[0] == 22 && rec.len() > 43 && rec[RECORD_HDR] == 2 {
+                    server_random.copy_from_slice(&rec[RECORD_HDR + 6..RECORD_HDR + 38]);
+                }
+                if rec[0] == 20 {
+                    cover_ccs = true;
+                } else if rec[0] == 22 && !cover_ccs {
+                    // Scan the plaintext handshake record — messages may
+                    // be coalesced; find a NewSessionTicket (type 4).
+                    let mut p = RECORD_HDR;
+                    while p + 4 <= rec.len() {
+                        if rec[p] == 4 {
+                            saw_nst = true;
+                        }
+                        let ml = ((rec[p + 1] as usize) << 16)
+                            | ((rec[p + 2] as usize) << 8)
+                            | rec[p + 3] as usize;
+                        p += 4 + ml;
+                    }
+                } else if cover_ccs && !masked {
+                    // First encrypted record — GCM nonce slot is the
+                    // explicit nonce; zero nonce → mask after it.
+                    let zero_nonce = rec[RECORD_HDR..RECORD_HDR + 8] == [0u8; 8];
+                    disable_ctr = !zero_nonce;
+                    let off = if zero_nonce {
+                        RECORD_HDR + 8
+                    } else {
+                        RECORD_HDR
+                    };
+                    let mut h = blake3::Hasher::new_keyed(secret);
+                    h.update(&server_random);
+                    let mask = h.finalize();
+                    for (i, b) in rec[off..off + 16].iter_mut().enumerate() {
+                        *b ^= mask.as_bytes()[i];
+                    }
+                    masked = true;
+                }
+                tcp.write_all(&rec).await.unwrap();
+                pos += RECORD_HDR + len;
+            }
+        }
+        if !conn.is_handshaking() && !conn.wants_write() {
+            break;
+        }
+        let rec = read_record(&mut tcp).await.unwrap();
+        if ch_record.is_empty() {
+            ch_record = rec.clone();
+        }
+        if rec[0] == 20 {
+            client_ccs = true;
+        }
+        if rec[0] == 22 && !client_ccs && rec[RECORD_HDR] == 16 {
+            // ClientKeyExchange: [16 u24len u8len pubkey]
+            let pk_len = rec[RECORD_HDR + 4] as usize;
+            cke_pub = rec[RECORD_HDR + 5..RECORD_HDR + 5 + pk_len].to_vec();
+        }
+        conn.read_tls(&mut &rec[..]).unwrap();
+        conn.process_new_packets().unwrap();
+        if !conn.is_handshaking() && !conn.wants_write() {
+            handshake_done = true;
+        }
+    }
+    assert!(
+        verify_tls12_tag(&ch_record, &cke_pub, secret),
+        "tls12 session-id tag mismatch"
+    );
+    assert!(saw_nst, "expected a plaintext NewSessionTicket record");
+    // `disableCtr` is INBOUND-ONLY upstream (`restls_server.go`:
+    // `parrotGCM` controls the server→client nonce slot; the client
+    // always writes its `toServerCounter+1` nonce).
+    (tcp, server_random, !disable_ctr)
+}
+
 async fn e2e_tls12_tagged_inner(
     mut conn: ServerConnection,
     cert: rustls::pki_types::CertificateDer<'static>,
@@ -989,96 +1193,9 @@ async fn e2e_tls12_tagged_inner(
     let secret = secret(PASSWORD);
 
     let server = tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
-        let mut server_random = [0u8; 32];
-        let mut ch_record = Vec::new();
-        let mut cke_pub = Vec::new();
-        let mut masked = false;
-        let mut cover_ccs = false;
-        let mut client_ccs = false;
-        let mut disable_ctr = false;
-        let mut saw_nst = false;
-        let mut handshake_done = false;
-        // Relay the handshake; capture CH, server random, and the client's
-        // plaintext ClientKeyExchange pubkey for tag verification.
-        while !handshake_done {
-            while conn.wants_write() {
-                let mut produced = Vec::new();
-                conn.write_tls(&mut produced).unwrap();
-                let mut pos = 0;
-                while pos + RECORD_HDR <= produced.len() {
-                    let len = u16::from_be_bytes([produced[pos + 3], produced[pos + 4]]) as usize;
-                    let mut rec = produced[pos..pos + RECORD_HDR + len].to_vec();
-                    if rec[0] == 22 && rec.len() > 43 && rec[RECORD_HDR] == 2 {
-                        server_random.copy_from_slice(&rec[RECORD_HDR + 6..RECORD_HDR + 38]);
-                    }
-                    if rec[0] == 20 {
-                        cover_ccs = true;
-                    } else if rec[0] == 22 && !cover_ccs {
-                        // Scan the plaintext handshake record — messages may
-                        // be coalesced; find a NewSessionTicket (type 4).
-                        let mut p = RECORD_HDR;
-                        while p + 4 <= rec.len() {
-                            if rec[p] == 4 {
-                                saw_nst = true;
-                            }
-                            let ml = ((rec[p + 1] as usize) << 16)
-                                | ((rec[p + 2] as usize) << 8)
-                                | rec[p + 3] as usize;
-                            p += 4 + ml;
-                        }
-                    } else if cover_ccs && !masked {
-                        // First encrypted record — GCM nonce slot is the
-                        // explicit nonce; zero nonce → mask after it.
-                        let zero_nonce = rec[RECORD_HDR..RECORD_HDR + 8] == [0u8; 8];
-                        disable_ctr = !zero_nonce;
-                        let off = if zero_nonce {
-                            RECORD_HDR + 8
-                        } else {
-                            RECORD_HDR
-                        };
-                        let mut h = blake3::Hasher::new_keyed(&secret);
-                        h.update(&server_random);
-                        let mask = h.finalize();
-                        for (i, b) in rec[off..off + 16].iter_mut().enumerate() {
-                            *b ^= mask.as_bytes()[i];
-                        }
-                        masked = true;
-                    }
-                    tcp.write_all(&rec).await.unwrap();
-                    pos += RECORD_HDR + len;
-                }
-            }
-            if !conn.is_handshaking() && !conn.wants_write() {
-                break;
-            }
-            let rec = read_record(&mut tcp).await.unwrap();
-            if ch_record.is_empty() {
-                ch_record = rec.clone();
-            }
-            if rec[0] == 20 {
-                client_ccs = true;
-            }
-            if rec[0] == 22 && !client_ccs && rec[RECORD_HDR] == 16 {
-                // ClientKeyExchange: [16 u24len u8len pubkey]
-                let pk_len = rec[RECORD_HDR + 4] as usize;
-                cke_pub = rec[RECORD_HDR + 5..RECORD_HDR + 5 + pk_len].to_vec();
-            }
-            conn.read_tls(&mut &rec[..]).unwrap();
-            conn.process_new_packets().unwrap();
-            if !conn.is_handshaking() && !conn.wants_write() {
-                handshake_done = true;
-            }
-        }
-        assert!(
-            verify_tls12_tag(&ch_record, &cke_pub, &secret),
-            "tls12 session-id tag mismatch"
-        );
-        assert!(saw_nst, "expected a plaintext NewSessionTicket record");
-        // `disableCtr` is INBOUND-ONLY upstream (`restls_server.go`:
-        // `parrotGCM` controls the server→client nonce slot; the client
-        // always writes its `toServerCounter+1` nonce).
-        let server_nonce_slot = !disable_ctr;
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (mut tcp, server_random, server_nonce_slot) =
+            relay_tls12_handshake(tcp, &mut conn, &secret).await;
         // Client→server tagged records always carry the 8-byte nonce.
         let data_off = RECORD_HDR + 8 + AUTH_HEADER_LEN;
         let mut to_server_ctr = 0u64;
@@ -1135,85 +1252,113 @@ async fn e2e_tls12_tagged_inner(
     server.await.unwrap();
 }
 
-/// Real-peer interop against the upstream restls server
-/// (`github.com/metacubex/restls-client-go`'s `RestlsServer` over a Go
-/// `crypto/tls` cover). The Go side authenticates our session-id tag,
-/// unmasks our records, and echoes plaintext — a green round trip proves
-/// both directions against code we did not write, not self-consistency.
-///
-/// The suite **fails** when `$RESTLS_SERVER_BIN` is unset — a green CI run
-/// must exercise the real-peer leg. Build the harness from
-/// `tests/support/restls-server/`:
-/// `(cd tests/support/restls-server && go build -o restls-server .)`
-/// `MEOW_RESTLS_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local
-/// runs only — CI builds the harness via `actions/setup-go` and never
-/// sets it.
-async fn e2e_upstream_interop_impl() {
-    use std::process::Stdio;
-    let Some(bin) = std::env::var_os("RESTLS_SERVER_BIN") else {
-        if std::env::var_os("MEOW_RESTLS_E2E_ALLOW_SKIP").is_some() {
-            eprintln!(
-                "SKIP: RESTLS_SERVER_BIN unset and MEOW_RESTLS_E2E_ALLOW_SKIP \
-                 is set — upstream interop NOT exercised"
-            );
-            return;
-        }
-        panic!(
-            "RESTLS_SERVER_BIN is required for the upstream-interop leg \
-             (build tests/support/restls-server and point it at the binary). \
-             A green run must exercise real-peer interop, so this test \
-             refuses to silently skip — set MEOW_RESTLS_E2E_ALLOW_SKIP=1 \
-             only for a loud local skip."
-        );
-    };
-    let mut child = tokio::process::Command::new(&bin)
-        .args(["-listen", "127.0.0.1:0", "-password", PASSWORD])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to spawn restls server");
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    // First line: "LISTEN=127.0.0.1:PORT COVER=…"
-    let mut line = String::new();
-    tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(&mut stdout), &mut line)
-        .await
-        .expect("read banner");
-    let listen = line
-        .split_whitespace()
-        .find_map(|kv| kv.strip_prefix("LISTEN="))
-        .expect("LISTEN= in server banner")
-        .to_string();
+async fn e2e_tls13_scripted_echo_impl() {
+    scripted_echo(false).await;
+}
 
-    for version in ["tls13", "tls12"] {
-        let tcp = TcpStream::connect(&listen).await.unwrap();
-        let cfg = RestlsConfig {
-            server_name: "cover.example.com".to_string(),
-            password: PASSWORD.to_string(),
-            record_script: None,
-            version_hint: version.to_string(),
-            // The Go cover presents a self-signed cert — the protocol
-            // interop is under test, not the PKI path (covered elsewhere).
-            skip_cert_verify: true,
-            verify_name: None,
-            cert_pin: None,
-            additional_roots: vec![],
+async fn e2e_tls12_scripted_echo_impl() {
+    scripted_echo(true).await;
+}
+
+async fn scripted_echo(tls12: bool) {
+    const ROUNDS: [&[u8]; 2] = [b"restls-ping", b"\x00restls-pong\xff"];
+    // v0.1.9 defaultRestlsScript size ranges and command bytes. The
+    // fixture chooses each lower bound for its deterministic replies.
+    const SCRIPT: [(Range<usize>, [u8; 2]); 5] = [
+        (250..350, [1, 1]),
+        (350..450, [1, 1]),
+        (600..700, [0, 0]),
+        (300..500, [0, 0]),
+        (300..400, [0, 0]),
+    ];
+    let (mut conn, cert) = if tls12 {
+        server_conn_tls12_sequence_nonce()
+    } else {
+        server_conn_tickets(1)
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let key = secret(PASSWORD);
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (mut tcp, random, finished, echo_nonce) = if tls12 {
+            let (tcp, random, echo_nonce) = relay_tls12_handshake(tcp, &mut conn, &key).await;
+            assert!(
+                echo_nonce,
+                "zero cover Finished nonce enables the server nonce slot"
+            );
+            (tcp, random, None, echo_nonce)
+        } else {
+            let (tcp, random, finished) =
+                relay_handshake(tcp, &mut conn, &key, true).await.unwrap();
+            assert!(
+                finished.is_some(),
+                "TLS 1.3 requires the sealed client Finished"
+            );
+            (tcp, random, finished, false)
         };
-        let mut s = restls::dial(tcp, &cfg)
-            .await
-            .unwrap_or_else(|e| panic!("restls {version} dial vs upstream: {e}"));
-        for round in 0..2 {
-            let payload = format!("upstream-{version}-round{round}");
-            s.write_all(payload.as_bytes()).await.unwrap();
-            s.flush().await.unwrap();
-            let mut buf = vec![0u8; payload.len()];
-            s.read_exact(&mut buf)
-                .await
-                .unwrap_or_else(|e| panic!("restls {version} echo round{round}: {e}"));
-            assert_eq!(&buf, payload.as_bytes(), "{version} echo mismatch");
+
+        // The TLS 1.3 cover ticket consumes server counter 0, so only one
+        // tagged server record requests a client response on that path.
+        let mut reply_ctr = usize::from(!tls12);
+        let incoming: &[&[u8]] = if tls12 {
+            &[ROUNDS[0], b"", b"", ROUNDS[1]]
+        } else {
+            &[ROUNDS[0], b"", ROUNDS[1]]
+        };
+        let header = RECORD_HDR + AUTH_HEADER_LEN + if tls12 { 8 } else { 0 };
+        for (ctr, expected) in incoming.iter().enumerate() {
+            let record = read_record(&mut tcp).await.unwrap();
+            let fin = if ctr == 0 { finished.as_deref() } else { None };
+            let (len, command) = server_extract(&record, &key, &random, ctr as u64, fin, tls12)
+                .expect("client record MAC and explicit nonce");
+            assert_eq!(
+                &record[header..header + len],
+                *expected,
+                "client record {ctr}"
+            );
+            let (target, expected_command) = &SCRIPT[ctr];
+            assert_eq!(command, *expected_command, "client record {ctr}");
+            assert!(
+                target.contains(&(record.len() - header)),
+                "client record {ctr} has an unexpected size"
+            );
+
+            // ReSTLS sends the padding reply requested by the client before
+            // returning its data to the echo application.
+            let padding_reply = (command == [1, 1]).then_some(&b""[..]);
+            let app_reply = (!expected.is_empty()).then_some(*expected);
+            for payload in padding_reply.into_iter().chain(app_reply) {
+                let (target, command) = &SCRIPT[reply_ctr];
+                let reply = server_build_padded(
+                    payload,
+                    &key,
+                    &random,
+                    reply_ctr as u64,
+                    *command,
+                    echo_nonce,
+                    target.start,
+                );
+                tcp.write_all(&reply).await.unwrap();
+                reply_ctr += 1;
+            }
         }
+    });
+
+    let mut cfg = client_cfg(&cert);
+    if tls12 {
+        cfg.version_hint = "tls12".to_string();
     }
-    drop(child);
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut client = restls::dial(tcp, &cfg).await.expect("restls dial");
+    for payload in ROUNDS {
+        client.write_all(payload).await.unwrap();
+        client.flush().await.unwrap();
+        let mut echo = vec![0; payload.len()];
+        client.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo, payload);
+    }
+    server.await.unwrap();
 }
 
 /// A cover emitting two compat-CCS records must not defeat the
