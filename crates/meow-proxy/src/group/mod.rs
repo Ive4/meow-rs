@@ -56,6 +56,28 @@ impl<'a> LockedMembers<'a> {
     }
 }
 
+thread_local! {
+    static VERIFYING_PIN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn read_provider_slot(slot: &ProviderSlot) -> RwLockReadGuard<'_, Vec<Arc<dyn Proxy>>> {
+    slot.try_read().unwrap_or_else(|| {
+        if VERIFYING_PIN.get() {
+            slot.read_recursive()
+        } else {
+            slot.read()
+        }
+    })
+}
+
+struct PinHealthCheck(bool);
+
+impl Drop for PinHealthCheck {
+    fn drop(&mut self) {
+        VERIFYING_PIN.set(self.0);
+    }
+}
+
 fn commit_verified_pin(
     statics: &[Arc<dyn Proxy>],
     providers: &[ProviderSlot],
@@ -63,8 +85,6 @@ fn commit_verified_pin(
     url: &str,
     commit: impl FnOnce(),
 ) -> Result<(), VerifiedSelectionError> {
-    // A nested group's liveness can read the same provider slots.
-    let alive = candidate.alive_for_url(url);
     let members = LockedMembers::read(statics, providers);
     let member = members
         .find(candidate.name())
@@ -75,6 +95,11 @@ fn commit_verified_pin(
     if !Arc::ptr_eq(member, candidate) {
         return Err(VerifiedSelectionError::MemberChanged);
     }
+    // Nested health checks can revisit a slot with a queued writer.
+    let alive = {
+        let _check = PinHealthCheck(VERIFYING_PIN.replace(true));
+        member.alive_for_url(url)
+    };
     if !alive || !member.health().alive() {
         return Err(VerifiedSelectionError::MemberUnavailable);
     }

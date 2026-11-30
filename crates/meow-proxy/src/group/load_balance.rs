@@ -85,7 +85,7 @@ impl LoadBalanceGroup {
             }
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 if !f(p) {
                     return;

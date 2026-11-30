@@ -88,7 +88,7 @@ impl SelectorGroup {
             return true;
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             if guard.iter().any(|p| p.name() == name) {
                 return true;
             }
@@ -130,7 +130,7 @@ impl SelectorGroup {
                 }
             }
             for slot in &self.provider_slots {
-                let guard = slot.read();
+                let guard = super::read_provider_slot(slot);
                 for p in guard.iter() {
                     if first_any.is_none() {
                         first_any = Some(Arc::clone(p));
@@ -146,7 +146,7 @@ impl SelectorGroup {
             return Some(Arc::clone(p));
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             if let Some(p) = guard.first() {
                 return Some(Arc::clone(p));
             }
@@ -165,7 +165,7 @@ impl SelectorGroup {
             .map(|p| p.name().to_string())
             .collect();
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 out.push(p.name().to_string());
             }
@@ -178,7 +178,7 @@ impl SelectorGroup {
     fn member_proxy_list(&self) -> Vec<Arc<dyn Proxy>> {
         let mut out: Vec<Arc<dyn Proxy>> = self.static_proxies.iter().map(Arc::clone).collect();
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 out.push(Arc::clone(p));
             }

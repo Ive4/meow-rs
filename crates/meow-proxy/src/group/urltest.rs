@@ -115,7 +115,7 @@ impl UrlTestGroup {
     fn contains_name(&self, name: &str) -> bool {
         self.static_proxies.iter().any(|p| p.name() == name)
             || self.provider_slots.iter().any(|slot| {
-                let guard = slot.read();
+                let guard = super::read_provider_slot(slot);
                 guard.iter().any(|p| p.name() == name)
             })
     }
@@ -128,7 +128,7 @@ impl UrlTestGroup {
             }
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 if p.name() == name && p.alive_for_url(&self.test_url) {
                     return Some(Arc::clone(p));
@@ -189,7 +189,7 @@ impl UrlTestGroup {
             visit!(p);
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 visit!(p);
             }
@@ -256,7 +256,7 @@ impl UrlTestGroup {
             return Some(Arc::clone(p));
         }
         self.provider_slots.iter().find_map(|slot| {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             guard.iter().find(|p| p.name() == name).map(Arc::clone)
         })
     }
@@ -280,7 +280,7 @@ impl UrlTestGroup {
                 }
             }
             for slot in &self.provider_slots {
-                let guard = slot.read();
+                let guard = super::read_provider_slot(slot);
                 for p in guard.iter() {
                     if first_any.is_none() {
                         first_any = Some(Arc::clone(p));
@@ -297,7 +297,7 @@ impl UrlTestGroup {
             return Some(Arc::clone(p));
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             if let Some(p) = guard.first() {
                 return Some(Arc::clone(p));
             }
@@ -312,7 +312,7 @@ impl UrlTestGroup {
             .map(|p| p.name().to_string())
             .collect();
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 out.push(p.name().to_string());
             }
@@ -325,7 +325,7 @@ impl UrlTestGroup {
     fn member_proxy_list(&self) -> Vec<Arc<dyn Proxy>> {
         let mut out: Vec<Arc<dyn Proxy>> = self.static_proxies.iter().map(Arc::clone).collect();
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 out.push(Arc::clone(p));
             }

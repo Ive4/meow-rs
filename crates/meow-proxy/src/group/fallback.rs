@@ -107,7 +107,7 @@ impl FallbackGroup {
             }
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 if p.name() == name {
                     return Some(Arc::clone(p));
@@ -150,7 +150,7 @@ impl FallbackGroup {
             }
         }
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 if fallback.is_none() {
                     fallback = Some(Arc::clone(p));
@@ -199,7 +199,7 @@ impl FallbackGroup {
             .map(|p| p.name().to_string())
             .collect();
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 out.push(p.name().to_string());
             }
@@ -212,7 +212,7 @@ impl FallbackGroup {
     fn member_proxy_list(&self) -> Vec<Arc<dyn Proxy>> {
         let mut out: Vec<Arc<dyn Proxy>> = self.static_proxies.iter().map(Arc::clone).collect();
         for slot in &self.provider_slots {
-            let guard = slot.read();
+            let guard = super::read_provider_slot(slot);
             for p in guard.iter() {
                 out.push(Arc::clone(p));
             }
