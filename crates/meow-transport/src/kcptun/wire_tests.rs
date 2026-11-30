@@ -1,13 +1,19 @@
 use std::net::Ipv4Addr;
 
-use tokio::io::AsyncReadExt;
+use aes_gcm::aead::Aead;
+use aes_gcm::aes::cipher::{BlockEncrypt, KeyInit};
+use aes_gcm::{aes::Aes256, Aes128Gcm};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::{timeout, Duration};
 
 use super::crypt::{Crypt, MTU_LIMIT};
-use super::{KcpConfig, KcpStream};
+use super::{comp_stream, KcpConfig, KcpStream};
 
 const KEY: &str = "kcptun-vector-key";
+const CONV: u32 = 0x1122_3344;
+const DEADLINE: Duration = Duration::from_secs(5);
+const SESSION_KEY: &str = "740c9ef1b6c5793a823d08a6692a6a1742b05eae0bb0b47f5b356d51a1e2f554";
 
 fn hex(bytes: &str) -> Vec<u8> {
     assert_eq!(bytes.len() % 2, 0);
@@ -18,11 +24,9 @@ fn hex(bytes: &str) -> Vec<u8> {
 }
 
 #[test]
-fn opens_pinned_kcp_go_crypt_envelopes() {
-    // The archived harness pins kcp-go v5.6.72. These packets were
-    // assembled from its envelope layout with fixed nonces, OpenSSL
-    // (AES/CAST5/3DES), Nettle (Blowfish/Twofish/Salsa20), the existing
-    // x/crypto TEA/XTEA block vectors, and Python's PBKDF2 and CRC32.
+fn pinned_kcp_go_crypt_envelopes_match_both_directions() {
+    // kcp-go v5.6.72 envelopes with fixed nonces, OpenSSL, Nettle,
+    // x/crypto TEA/XTEA block vectors, and Python PBKDF2 and CRC32.
     let fixtures = [
         ("aes", "6bc604e890b84293d32caa50c36d38d92f4619aad00033cfd0e030d7885af8a9c716ef0c734a15"),
         ("aes-256", "6bc604e890b84293d32caa50c36d38d92f4619aad00033cfd0e030d7885af8a9c716ef0c734a15"),
@@ -40,14 +44,74 @@ fn opens_pinned_kcp_go_crypt_envelopes() {
         ("none", "000102030405060708090a0b0c0d0e0f69defde46b637074756e00ff7769726520766563746f72"),
         ("null", "6b637074756e00ff7769726520766563746f72"),
     ];
+    let payload = b"kcptun\x00\xffwire vector";
     for (name, wire) in fixtures {
-        let mut packet = hex(wire);
+        let wire = hex(wire);
         let crypt = Crypt::new(name, KEY.as_bytes()).unwrap();
+        let mut packet = wire.clone();
         crypt
             .open(&mut packet)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(packet, b"kcptun\x00\xffwire vector", "{name}");
+        assert_eq!(packet, payload, "open {name}");
+
+        let mut packet = vec![0; crypt.header_size()];
+        packet.extend_from_slice(payload);
+        crypt.seal_with_nonce(&mut packet, |nonce| {
+            for (byte, value) in nonce.iter_mut().zip(0u8..) {
+                *byte = value;
+            }
+        });
+        assert_eq!(packet, wire, "seal {name}");
     }
+}
+
+async fn wire_pair(cfg: &KcpConfig) -> (KcpStream, UdpSocket) {
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    client.connect(peer.local_addr().unwrap()).await.unwrap();
+    peer.connect(client.local_addr().unwrap()).await.unwrap();
+    (
+        KcpStream::connect(Box::new(client), CONV, cfg).unwrap(),
+        peer,
+    )
+}
+
+async fn recv_wire(peer: &UdpSocket) -> Vec<u8> {
+    let mut packet = vec![0; MTU_LIMIT];
+    let n = timeout(DEADLINE, peer.recv(&mut packet))
+        .await
+        .expect("expected a KCP datagram")
+        .unwrap();
+    packet.truncate(n);
+    packet
+}
+
+fn ieee_checksum(bytes: &[u8]) -> [u8; 4] {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let polynomial = if crc & 1 == 1 { 0xedb8_8320 } else { 0 };
+            crc = (crc >> 1) ^ polynomial;
+        }
+    }
+    (!crc).to_le_bytes()
+}
+
+fn open_aes_wire(packet: &[u8]) -> Vec<u8> {
+    // kcp-go v5.6.72 wraps the nonce, CRC32 and payload in AES-256-CFB.
+    let aes = Aes256::new_from_slice(&hex(SESSION_KEY)).unwrap();
+    let mut previous: [u8; 16] = hex("a7734f9c12ac1b01a415f2c1fc78e66b").try_into().unwrap();
+    let mut clear = Vec::with_capacity(packet.len());
+    for chunk in packet.chunks(16) {
+        let mut mask = previous.into();
+        aes.encrypt_block(&mut mask);
+        clear.extend(chunk.iter().zip(&mask).map(|(&byte, &key)| byte ^ key));
+        previous[..chunk.len()].copy_from_slice(chunk);
+    }
+    let payload = clear.split_off(20);
+    assert_eq!(&clear[16..], &ieee_checksum(&payload), "wire CRC32");
+    payload
 }
 
 #[tokio::test]
@@ -60,10 +124,6 @@ async fn pinned_kcp_wire_ack_and_fec_recovery() {
     let parity = hex("6bc604e890b84293d32caa50c36d38d9ba08e7dfb96343bb578e5128bb00a8dd59cd8a3d48b7f87cd4d22dec8c291390c988721fe97c0d9cc82a");
     let ack1 = hex("00000000f1001a00443322115200000248000000010000000000000000000000");
 
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    client.connect(peer.local_addr().unwrap()).await.unwrap();
-    peer.connect(client.local_addr().unwrap()).await.unwrap();
     let cfg = KcpConfig {
         key: KEY.into(),
         crypt: "aes".into(),
@@ -72,17 +132,11 @@ async fn pinned_kcp_wire_ack_and_fec_recovery() {
         ack_nodelay: true,
         ..KcpConfig::default()
     };
-    let mut stream = KcpStream::connect(Box::new(client), 0x1122_3344, &cfg).unwrap();
-    timeout(Duration::from_secs(5), async {
+    let (mut stream, peer) = wire_pair(&cfg).await;
+    timeout(DEADLINE, async {
         let peer_exchange = async {
             peer.send(&push1).await.unwrap();
-            let mut wire = [0; MTU_LIMIT];
-            let n = peer.recv(&mut wire).await.unwrap();
-            let mut packet = wire[..n].to_vec();
-            Crypt::new("aes", KEY.as_bytes())
-                .unwrap()
-                .open(&mut packet)
-                .unwrap();
+            let packet = open_aes_wire(&recv_wire(&peer).await);
             assert_eq!(packet, ack1, "ACK for the out-of-order PUSH");
             peer.send(&parity).await.unwrap();
         };
@@ -93,4 +147,125 @@ async fn pinned_kcp_wire_ack_and_fec_recovery() {
     })
     .await
     .expect("KCP must ACK PUSH #1 and recover missing PUSH #0 from parity");
+}
+
+#[tokio::test]
+async fn outbound_aes_and_fec_match_pinned_wire() {
+    let cfg = KcpConfig {
+        key: KEY.into(),
+        crypt: "aes".into(),
+        data_shard: 2,
+        parity_shard: 1,
+        mtu: 100,
+        ..KcpConfig::default()
+    };
+    let (mut stream, peer) = wire_pair(&cfg).await;
+    let mut payload: Vec<u8> = (0..48).collect();
+    payload.extend_from_slice(b"\x80\xffend");
+    stream.write_all(&payload).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut first = open_aes_wire(&recv_wire(&peer).await);
+    let mut second = open_aes_wire(&recv_wire(&peer).await);
+    let mut parity = open_aes_wire(&recv_wire(&peer).await);
+
+    // Remove only the timestamp contributions after checking each wire CRC.
+    // reedsolomon v1.12.0's systematic Vandermonde row [3, 2] uses GF(256)/0x11d.
+    const TIMESTAMP: std::ops::Range<usize> = 16..20;
+    let double = |byte: u8| (byte << 1) ^ if byte & 0x80 == 0 { 0 } else { 0x1d };
+    for ((p, &a), &b) in parity[TIMESTAMP]
+        .iter_mut()
+        .zip(&first[TIMESTAMP])
+        .zip(&second[TIMESTAMP])
+    {
+        *p ^= a ^ double(a) ^ double(b);
+    }
+    first[TIMESTAMP].fill(0);
+    second[TIMESTAMP].fill(0);
+
+    assert_eq!(first, hex(concat!(
+        "00000000f1004a00443322115100000200000000000000000000000030000000",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    )), "first data shard");
+    assert_eq!(
+        second,
+        hex("01000000f1001f0044332211510000020000000001000000000000000500000080ff656e64",),
+        "second data shard"
+    );
+    assert_eq!(parity, hex(concat!(
+        "02000000f200e00044332211510000020000000002000000000000005a000000",
+        "1de0ccd9c40f0a09181b1e1d14171211303336353c3f3a39282b2e2d24272221606366656c6f6a69787b7e7d74777271",
+    )), "generated parity shard");
+}
+
+#[tokio::test]
+async fn outbound_gcm_matches_pinned_wire() {
+    let cfg = KcpConfig {
+        key: KEY.into(),
+        crypt: "aes-128-gcm".into(),
+        data_shard: 0,
+        parity_shard: 0,
+        ..KcpConfig::default()
+    };
+    let (mut stream, peer) = wire_pair(&cfg).await;
+    stream.write_all(b"\x80\xffend").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let packet = recv_wire(&peer).await;
+    let (nonce, body) = packet.split_at(12);
+    let cipher = Aes128Gcm::new_from_slice(&hex(SESSION_KEY)[..16]).unwrap();
+    let mut clear = cipher.decrypt(nonce.into(), body).expect("wire GCM tag");
+    clear[8..12].fill(0);
+    assert_eq!(
+        clear,
+        hex("44332211510000020000000000000000000000000500000080ff656e64")
+    );
+}
+
+#[tokio::test]
+async fn comp_stream_matches_pinned_snappy_records() {
+    let cfg = KcpConfig {
+        crypt: "null".into(),
+        data_shard: 0,
+        parity_shard: 0,
+        ..KcpConfig::default()
+    };
+    let (stream, peer) = wire_pair(&cfg).await;
+    let mut stream = comp_stream(stream);
+
+    // golang/snappy v1.0.0 writer and google/snappy 1.2.2 framing spec.
+    for (plain, framed) in [
+        (
+            b"\x00hello\xff".as_slice(),
+            concat!(
+                "443322115100000200000000000000000000000019000000",
+                "ff060000734e61507059010b0000452ae30c0068656c6c6fff",
+            ),
+        ),
+        (
+            b"\xfepin\x01".as_slice(),
+            concat!(
+                "44332211510000020000000001000000000000000d000000",
+                "01090000bad6a77ffe70696e01",
+            ),
+        ),
+    ] {
+        stream.write_all(plain).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut wire = recv_wire(&peer).await;
+        wire[8..12].fill(0);
+        assert_eq!(wire, hex(framed), "Snappy frame in a KCP PUSH");
+    }
+
+    let compressed = hex(concat!(
+        "443322115100000249000000000000000000000018000000",
+        "ff060000734e61507059000a0000014c4655400071fa0100",
+    ));
+    peer.send(&compressed).await.unwrap();
+    let mut decoded = [0; 64];
+    timeout(DEADLINE, stream.read_exact(&mut decoded))
+        .await
+        .expect("expected the pinned compressed Snappy chunk")
+        .unwrap();
+    assert_eq!(decoded, [b'q'; 64]);
 }

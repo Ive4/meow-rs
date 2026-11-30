@@ -153,10 +153,16 @@ hex = { workspace = true }
 # shipped record layer is BoringSSL's (`src/aead.rs`).
 aes-gcm = { workspace = true }
 chacha20poly1305 = { workspace = true }
+# Independent HKDF-SHA1 for the Shadowsocks wire fixture.
+ring = "0.17"
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 # WebSocket accept side for the gost-plugin loopback transport tests.
 tokio-tungstenite = { workspace = true }
+
+[[test]]
+name = "kcptun_e2e"
+required-features = ["kcptun"]
 
 [lints]
 workspace = true

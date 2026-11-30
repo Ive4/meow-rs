@@ -339,15 +339,20 @@ impl Crypt {
     /// nonce (+crc32 for the CFB family), then the transform is applied.
     /// AEAD output is `payload.len() + overhead` longer than the input.
     pub(crate) fn seal(&self, buf: &mut Vec<u8>) {
+        use rand::RngCore;
+
+        self.seal_with_nonce(buf, |nonce| rand::rng().fill_bytes(nonce));
+    }
+
+    pub(super) fn seal_with_nonce(&self, buf: &mut Vec<u8>, fill_nonce: impl FnOnce(&mut [u8])) {
         match self {
             Self::Null => {}
             Self::AesGcm(aead) => {
                 use aes_gcm11::aead::{Aead, Payload};
-                use rand::RngCore;
 
                 debug_assert!(buf.len() >= GCM_NONCE_SIZE);
                 let mut nonce = [0u8; GCM_NONCE_SIZE];
-                rand::rng().fill_bytes(&mut nonce);
+                fill_nonce(&mut nonce);
                 let ct = aead
                     .encrypt(
                         (&nonce[..]).try_into().expect("96-bit gcm nonce"),
@@ -362,8 +367,7 @@ impl Crypt {
                 buf.extend_from_slice(&ct);
             }
             _ => {
-                use rand::RngCore;
-                rand::rng().fill_bytes(&mut buf[..NONCE_SIZE]);
+                fill_nonce(&mut buf[..NONCE_SIZE]);
                 let sum = crc32fast::hash(&buf[CRYPT_HEADER_SIZE..]);
                 buf[NONCE_SIZE..CRYPT_HEADER_SIZE].copy_from_slice(&sum.to_le_bytes());
                 self.transform(buf, false);

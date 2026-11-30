@@ -1,11 +1,11 @@
-#![cfg(feature = "kcptun")]
-//! Loopback tests for the built-in kcptun SIP003 transport. The test peer
-//! shares the Rust KCP, crypt, FEC, Snappy and Shadowsocks implementations
-//! and parses smux v1 and legacy UoT framing independently. Live
-//! interoperability against the upstream Go peer is outside this suite.
+//! Loopback tests for the built-in kcptun SIP003 transport. The peer uses
+//! the Rust KCP, crypt, FEC and Snappy layers with its own smux and UoT
+//! framing. The Shadowsocks wire case exchanges independently built records.
 
 #[path = "support/kcptun_peer.rs"]
 mod kcptun_peer;
+#[path = "support/kcptun_ss_wire.rs"]
+mod kcptun_ss_wire;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use meow_transport::kcptun::{comp_stream, KcpConfig, KcpStream};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::time::Duration;
+use tokio::time::{timeout, Duration};
 
 fn adapter(port: u16, opts: &str, udp: bool) -> ShadowsocksAdapter {
     ShadowsocksAdapter::new(
@@ -76,6 +76,25 @@ async fn tcp_echo_round_trips(config: KcpConfig, opts: &str) {
 #[tokio::test]
 async fn kcptun_tcp_echo_aes_snappy_fec() {
     tcp_echo_round_trips(KcpConfig::default(), "conn=1").await;
+}
+
+#[tokio::test]
+async fn kcptun_shadowsocks_matches_pinned_aead_records() {
+    let mut peer = Peer::start(KcpConfig::default(), Protocol::ShadowsocksWire).await;
+    let adapter = adapter(peer.addr().port(), "conn=1", false);
+    peer.check(async {
+        let mut conn = adapter.dial_tcp(&tcp_target()).await.expect("dial_tcp");
+        for (request, reply) in kcptun_ss_wire::EXCHANGES {
+            conn.write_all(request).await.expect("write request");
+            conn.flush().await.expect("flush request");
+            let mut received = vec![0; reply.len()];
+            conn.read_exact(&mut received)
+                .await
+                .expect("read pinned reply");
+            assert_eq!(received, reply);
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -232,6 +251,12 @@ async fn kcptun_raw_smux_stream_echo() {
         let payload_b = b"raw smux wire probe B".repeat(30);
         tokio::join!(echo(&mut a, &payload_a), echo(&mut b, &payload_b));
         a.shutdown().await.expect("finish stream A");
+        let mut byte = [0; 1];
+        let n = timeout(Duration::from_secs(5), a.read(&mut byte))
+            .await
+            .expect("peer did not return FIN for stream A")
+            .expect("read stream A after FIN");
+        assert_eq!(n, 0, "peer FIN must end stream A");
         echo(&mut b, b"stream B stays open").await;
     })
     .await;

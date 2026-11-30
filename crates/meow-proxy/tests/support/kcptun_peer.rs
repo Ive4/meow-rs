@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, Duration};
 
+use super::kcptun_ss_wire;
+
 pub const SS_PASSWORD: &str = "kcptun-test-password";
 pub const SS_CIPHER: &str = "aes-256-gcm";
 pub const TCP_TARGET: u16 = 80;
@@ -27,6 +29,14 @@ pub enum Protocol {
     Snappy,
     Smux,
     Shadowsocks,
+    ShadowsocksWire,
+}
+
+#[derive(Clone)]
+enum StreamHandler {
+    Echo,
+    Shadowsocks(SharedContext),
+    ShadowsocksWire,
 }
 
 pub struct Peer {
@@ -43,18 +53,19 @@ impl Peer {
         let crypt = config.crypt.clone();
         let task = tokio::spawn(async move {
             let stream = KcpStream::accept_test_peer(socket, &config).await?;
-            match protocol {
-                Protocol::Raw => stream_echo(stream).await,
-                Protocol::Snappy => stream_echo(comp_stream(stream)).await,
-                Protocol::Smux | Protocol::Shadowsocks => {
-                    let ss = matches!(protocol, Protocol::Shadowsocks)
-                        .then(|| Context::new_shared(ServerType::Server));
-                    if config.no_comp {
-                        serve_smux(stream, ss).await
-                    } else {
-                        serve_smux(comp_stream(stream), ss).await
-                    }
+            let handler = match protocol {
+                Protocol::Raw => return stream_echo(stream).await,
+                Protocol::Snappy => return stream_echo(comp_stream(stream)).await,
+                Protocol::Smux => StreamHandler::Echo,
+                Protocol::Shadowsocks => {
+                    StreamHandler::Shadowsocks(Context::new_shared(ServerType::Server))
                 }
+                Protocol::ShadowsocksWire => StreamHandler::ShadowsocksWire,
+            };
+            if config.no_comp {
+                serve_smux(stream, handler).await
+            } else {
+                serve_smux(comp_stream(stream), handler).await
             }
         });
         Self {
@@ -144,7 +155,7 @@ impl Frame {
 
 async fn serve_smux(
     io: impl AsyncRead + AsyncWrite + Unpin,
-    ss: Option<SharedContext>,
+    handler: StreamHandler,
 ) -> io::Result<()> {
     let (mut reader, mut writer) = aio::split(io);
     let (tx, mut rx) = mpsc::channel::<Frame>(16);
@@ -170,7 +181,13 @@ async fn serve_smux(
                     let (app, mux) = aio::duplex(128 * 1024);
                     let (output, input) = aio::split(mux);
                     slot.insert(input);
-                    handlers.spawn(serve_stream(frame.id, app, output, tx.clone(), ss.clone()));
+                    handlers.spawn(serve_stream(
+                        frame.id,
+                        app,
+                        output,
+                        tx.clone(),
+                        handler.clone(),
+                    ));
                 }
                 PSH => {
                     let input = inputs
@@ -204,12 +221,13 @@ async fn serve_stream(
     app: DuplexStream,
     mut output: aio::ReadHalf<DuplexStream>,
     tx: mpsc::Sender<Frame>,
-    ss: Option<SharedContext>,
+    handler: StreamHandler,
 ) -> io::Result<()> {
     let echo = async {
-        match ss {
-            Some(context) => shadowsocks_echo(app, context).await,
-            None => stream_echo(app).await,
+        match handler {
+            StreamHandler::Echo => stream_echo(app).await,
+            StreamHandler::Shadowsocks(context) => shadowsocks_echo(app, context).await,
+            StreamHandler::ShadowsocksWire => kcptun_ss_wire::serve(app).await,
         }
     };
     let forward = async {
