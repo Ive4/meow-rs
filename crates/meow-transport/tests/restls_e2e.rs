@@ -1271,7 +1271,7 @@ async fn scripted_echo(tls12: bool) {
         (300..500, [0, 0]),
         (300..400, [0, 0]),
     ];
-    let (mut conn, cert) = if tls12 {
+    let (mut conn, _) = if tls12 {
         server_conn_tls12_sequence_nonce()
     } else {
         server_conn_tickets(1)
@@ -1345,10 +1345,16 @@ async fn scripted_echo(tls12: bool) {
         }
     });
 
-    let mut cfg = client_cfg(&cert);
-    if tls12 {
-        cfg.version_hint = "tls12".to_string();
-    }
+    let cfg = RestlsConfig {
+        server_name: "cover.example.com".to_string(),
+        password: PASSWORD.to_string(),
+        record_script: None,
+        version_hint: (if tls12 { "tls12" } else { "tls13" }).to_string(),
+        skip_cert_verify: true,
+        verify_name: None,
+        cert_pin: None,
+        additional_roots: vec![],
+    };
     let tcp = TcpStream::connect(addr).await.unwrap();
     let mut client = restls::dial(tcp, &cfg).await.expect("restls dial");
     for payload in ROUNDS {

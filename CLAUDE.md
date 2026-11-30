@@ -223,23 +223,10 @@ version from https://github.com/SagerNet/sing-box/releases or point
 `SINGBOX_BIN` at it. `MEOW_SMUX_E2E_ALLOW_SKIP=1` prints a loud explicit
 skip for local runs only — CI must never set it.
 
-`restls_e2e`'s upstream-interop leg drives the tagged-record wire protocol
-against a real upstream peer (`metacubex/restls-client-go`'s
-`RestlsServer`) and likewise **fails** when `RESTLS_SERVER_BIN` is unset —
-build the harness from
-`crates/meow-transport/tests/support/restls-server` (`go build -o
-restls-server .`); `MEOW_RESTLS_E2E_ALLOW_SKIP=1` prints a loud explicit
-skip for local runs only — CI builds the harness via `actions/setup-go`
-and never sets it.
-
-`jls_e2e`'s upstream-interop leg drives the authenticated TLS 1.3
-handshake and data path against a real upstream peer
-(`metacubex/jls-tls`'s `JlsServer`) and likewise **fails** when
-`JLS_SERVER_BIN` is unset — build the harness from
-`crates/meow-transport/tests/support/jls-server` (`go build -o
-jls-server .`); `MEOW_JLS_E2E_ALLOW_SKIP=1` prints a loud explicit
-skip for local runs only — CI builds the harness via `actions/setup-go`
-and never sets it.
+`restls_e2e` uses a Rust loopback relay and rustls cover to exercise the
+TLS 1.2 and TLS 1.3 tagged-record paths. `jls_e2e` uses a Rust loopback
+peer for the authenticated TLS 1.3 handshake. Both suites check fixed wire
+vectors derived from pinned upstream sources and run in test and coverage CI.
 
 `kcptun_e2e` drives the full SS → smux → snappy → KCP → crypt/FEC stack
 against a real upstream Go peer (kcp-go + xtaci/smux + go-shadowsocks2).
