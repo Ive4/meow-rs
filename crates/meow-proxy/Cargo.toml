@@ -141,8 +141,8 @@ meow-common = { workspace = true, features = ["logbook"] }
 # Loopback anytls *server* for the integration tests (rustls-based, test-only).
 meow-anytls = { workspace = true, features = ["server"] }
 meow-trie = { workspace = true }
-# `reality`: the REALITY leg of `xray_server_docker_integration`.
-meow-transport = { workspace = true, features = ["xhttp", "reality"] }
+# REALITY and the loopback kcptun acceptor support the integration tests.
+meow-transport = { workspace = true, features = ["xhttp", "reality", "kcptun-test-peer"] }
 rcgen = "0.13"
 http = "1"
 tokio-rustls = { workspace = true }

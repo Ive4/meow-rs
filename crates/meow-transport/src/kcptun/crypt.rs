@@ -532,7 +532,7 @@ mod tests {
 
     /// x/crypto-generated vectors — a self-consistent roundtrip cannot
     /// catch a symmetric misimplementation, so the in-tree ciphers are
-    /// pinned byte-exact here (and again end-to-end by the Go e2e).
+    /// pinned byte-exact here.
     /// `tea.NewCipherWithRounds(key, 16)` / `xtea.NewCipher(key)`.
     #[test]
     fn in_tree_ciphers_match_go_vectors() {

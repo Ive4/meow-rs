@@ -123,6 +123,8 @@ kcptun = [
     "dep:tokio-snappy",
     "dep:socket2",
 ]
+# Expose the single-session loopback acceptor when kcptun is also enabled.
+kcptun-test-peer = []
 
 [dependencies]
 async-trait = { workspace = true }

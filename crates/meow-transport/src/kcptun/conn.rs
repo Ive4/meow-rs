@@ -186,14 +186,56 @@ impl KcpStream {
     /// `kcp.NewConn4` — `socket` is already `connect()`ed to the server.
     /// `conv` is a fresh random conversation id.
     pub fn connect(socket: Box<dyn SocketIo>, conv: u32, config: &KcpConfig) -> io::Result<Self> {
+        Self::with_crypt(
+            socket,
+            conv,
+            config,
+            Crypt::new(&config.crypt, config.key.as_bytes())?,
+        )
+    }
+
+    /// Accept the first KCP conversation on a dedicated loopback test socket.
+    #[cfg(feature = "kcptun-test-peer")]
+    #[doc(hidden)]
+    pub async fn accept_test_peer(socket: UdpSocket, config: &KcpConfig) -> io::Result<Self> {
+        if !socket.local_addr()?.ip().is_loopback() {
+            return Err(io::Error::other("kcptun test peer must bind to loopback"));
+        }
+        let mut packet = vec![0; MTU_LIMIT];
+        let (count, peer) = socket.recv_from(&mut packet).await?;
+        if !peer.ip().is_loopback() {
+            return Err(io::Error::other("kcptun test client must be on loopback"));
+        }
+        packet.truncate(count);
+        let crypt = Crypt::new(&config.crypt, config.key.as_bytes())?;
+        crypt.open(&mut packet)?;
+        let raw = match packet.get(4..6) {
+            Some(flag) if flag == TYPE_DATA.to_le_bytes() => packet.get(FEC_HEADER_SIZE_PLUS2..),
+            Some(flag) if flag == TYPE_PARITY.to_le_bytes() => None,
+            _ => Some(packet.as_slice()),
+        };
+        let raw = raw
+            .filter(|raw| raw.len() >= kcp::KCP_OVERHEAD)
+            .ok_or_else(|| io::Error::other("expected an initial KCP data packet"))?;
+        let conv = kcp::get_conv(raw);
+        socket.connect(peer).await?;
+        let mut stream = Self::with_crypt(Box::new(socket), conv, config, crypt)?;
+        stream.input_clear_packet(&packet);
+        Ok(stream)
+    }
+
+    fn with_crypt(
+        socket: Box<dyn SocketIo>,
+        conv: u32,
+        config: &KcpConfig,
+        crypt: Crypt,
+    ) -> io::Result<Self> {
         // `dscp` is a TOS-byte input — clamp a hand-built config's
         // out-of-range value instead of `as u8` truncating it.
         socket.apply_socket_options(
             config.sock_buf as usize,
             config.dscp.min(u8::MAX as u32) as u8,
         );
-        let crypt = Crypt::new(&config.crypt, config.key.as_bytes())?;
-
         // Upstream `headerSize`: crypt envelope (+ FEC header when enabled).
         let mut header_size = crypt.header_size();
         let fec_enc = FecEncoder::new(config.data_shard, config.parity_shard, header_size);
@@ -432,6 +474,10 @@ impl KcpStream {
         if self.crypt.open(&mut pkt).is_err() {
             return; // tampered/garbage datagram — drop, don't kill the stream
         }
+        self.input_clear_packet(&pkt);
+    }
+
+    fn input_clear_packet(&mut self, pkt: &[u8]) {
         // Upstream `Input` samples `currentMs()` directly; freshen the
         // KCP clock before feeding so RTT samples and `resendts` aren't
         // measured off a stale tick.
@@ -451,7 +497,7 @@ impl KcpStream {
                             self.kcp
                                 .input(&pkt[FEC_HEADER_SIZE_PLUS2..], true, self.ack_nodelay);
                     }
-                    for r in self.fec_dec.decode(&pkt) {
+                    for r in self.fec_dec.decode(pkt) {
                         if r.len() >= 2 {
                             let sz = u16::from_le_bytes(r[..2].try_into().unwrap()) as usize;
                             if sz >= 2 && sz <= r.len() {
@@ -466,7 +512,7 @@ impl KcpStream {
             }
         }
         // Raw KCP datagram (no FEC on the peer either) — straight input.
-        let _ = self.kcp.input(&pkt, true, self.ack_nodelay);
+        let _ = self.kcp.input(pkt, true, self.ack_nodelay);
 
         // `input` can flush immediately now (UNA slide, fast-retransmit,
         // ack clocking, `ack_nodelay`) — move those datagrams toward the

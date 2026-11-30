@@ -24,6 +24,8 @@ mod fec;
     reason = "vendored library — keeps the full upstream API surface; conn.rs uses a subset"
 )]
 mod kcp_go;
+#[cfg(test)]
+mod wire_tests;
 
 pub use conn::{KcpStream, SocketIo};
 

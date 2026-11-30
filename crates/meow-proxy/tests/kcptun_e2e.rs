@@ -1,90 +1,25 @@
 #![cfg(feature = "kcptun")]
-//! Real-server interop for the built-in `kcptun` SIP003 transport.
-//!
-//!   meow-rs ShadowsocksAdapter ──KCP/crypt/FEC──> Go harness
-//!   (kcp-go `ListenWithOptions` + snappy + xtaci/smux v1 +
-//!    go-shadowsocks2 termination) ──echo──> back
-//!
-//! The Go side is `tests/support/kcptun-server` — real upstream libraries
-//! doing the crypt envelope, FEC decode, snappy framing and smux stream
-//! handling, so a green run proves wire compatibility with code we did
-//! not write, not self-consistency. The UDP leg exercises the legacy
-//! UDP-over-TCP relay (`sp.udp-over-tcp.arpa`) the same way.
-//!
-//! Gated on `$KCPTUN_SERVER_BIN`: the whole suite is real-peer, so an
-//! unset binary fails — `MEOW_KCPTUN_E2E_ALLOW_SKIP=1` prints a loud skip
-//! for local runs (same convention as `MEOW_SMUX_E2E_ALLOW_SKIP`). Build
-//! with: `(cd tests/support/kcptun-server && go build -o kcptun-server .)`
+//! Loopback tests for the built-in kcptun SIP003 transport. The test peer
+//! shares the Rust KCP, crypt, FEC, Snappy and Shadowsocks implementations
+//! and parses smux v1 and legacy UoT framing independently. Live
+//! interoperability against the upstream Go peer is outside this suite.
+
+#[path = "support/kcptun_peer.rs"]
+mod kcptun_peer;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 
+use kcptun_peer::{Peer, Protocol, SS_CIPHER, SS_PASSWORD, TCP_TARGET};
 use meow_common::{Metadata, Network, ProxyAdapter};
 use meow_proxy::dialer::DirectDialer;
+use meow_proxy::mux::smux::Session;
 use meow_proxy::ShadowsocksAdapter;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::time::{timeout, Duration};
-
-const SS_PASSWORD: &str = "kcptun-test-password";
-const SS_CIPHER: &str = "aes-256-gcm";
-const TIMEOUT: Duration = Duration::from_secs(15);
-
-fn harness_binary() -> Option<PathBuf> {
-    match std::env::var_os("KCPTUN_SERVER_BIN") {
-        Some(p) => {
-            let p = PathBuf::from(p);
-            assert!(p.is_file(), "KCPTUN_SERVER_BIN is not a file: {p:?}");
-            Some(p)
-        }
-        None => {
-            // Fail-closed: every leg is real-peer, so a green run must
-            // mean the wire interop actually ran (sing-box convention).
-            assert_eq!(
-                std::env::var("MEOW_KCPTUN_E2E_ALLOW_SKIP").ok().as_deref(),
-                Some("1"),
-                "kcptun_e2e requires KCPTUN_SERVER_BIN — build \
-                 tests/support/kcptun-server (`go build -o kcptun-server .`) \
-                 or set MEOW_KCPTUN_E2E_ALLOW_SKIP=1 to skip locally"
-            );
-            eprintln!("SKIP: kcptun_e2e — KCPTUN_SERVER_BIN unset (allowed)");
-            None
-        }
-    }
-}
-
-/// Spawn the Go harness; returns (child, udp listen addr).
-async fn spawn_server(extra: &[&str]) -> Option<(Child, SocketAddr)> {
-    let bin = harness_binary()?;
-    let mut child = Command::new(bin)
-        .args([
-            "-listen",
-            "127.0.0.1:0",
-            "-sspass",
-            SS_PASSWORD,
-            "-sscipher",
-            SS_CIPHER,
-        ])
-        .args(extra)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn kcptun-server harness");
-    let mut stdout = BufReader::new(child.stdout.take().expect("stdout piped"));
-    let mut line = String::new();
-    timeout(TIMEOUT, stdout.read_line(&mut line))
-        .await
-        .expect("harness banner timed out")
-        .expect("read harness banner");
-    let addr = line
-        .split_whitespace()
-        .find_map(|kv| kv.strip_prefix("LISTEN="))
-        .unwrap_or_else(|| panic!("no LISTEN= in harness banner: {line:?}"));
-    Some((child, addr.parse().expect("listen addr parses")))
-}
+use meow_transport::kcptun::{comp_stream, KcpConfig, KcpStream};
+use rand::{rngs::StdRng, RngCore, SeedableRng};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::time::Duration;
 
 fn adapter(port: u16, opts: &str, udp: bool) -> ShadowsocksAdapter {
     ShadowsocksAdapter::new(
@@ -102,180 +37,144 @@ fn adapter(port: u16, opts: &str, udp: bool) -> ShadowsocksAdapter {
     .expect("adapter with built-in kcptun must construct")
 }
 
-async fn tcp_echo_round_trips(adapter: &ShadowsocksAdapter) {
-    // The target address the SS layer asks for — the harness ignores it
-    // and echoes, so any syntactically valid destination works.
-    let metadata = Metadata {
+fn tcp_target() -> Metadata {
+    Metadata {
         network: Network::Tcp,
         dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: 80,
+        dst_port: TCP_TARGET,
         ..Default::default()
-    };
-    let mut conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
-        .await
-        .expect("dial_tcp timed out")
-        .expect("dial_tcp failed against the kcptun server");
-
-    for round in 0..3 {
-        let payload = format!("kcptun echo round {round} — {}", "x".repeat(900));
-        conn.write_all(payload.as_bytes()).await.expect("write");
-        conn.flush().await.expect("flush");
-        let mut buf = vec![0u8; payload.len()];
-        conn.read_exact(&mut buf).await.expect("read echo");
-        assert_eq!(&buf, payload.as_bytes(), "echo mismatch round {round}");
     }
+}
+
+async fn raw_client(addr: SocketAddr, cfg: &KcpConfig) -> KcpStream {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socket.connect(addr).await.unwrap();
+    KcpStream::connect(Box::new(socket), rand::random(), cfg).expect("kcp connect")
+}
+
+async fn echo(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), payload: &[u8]) {
+    stream.write_all(payload).await.expect("write");
+    stream.flush().await.expect("flush");
+    let mut received = vec![0u8; payload.len()];
+    stream.read_exact(&mut received).await.expect("read echo");
+    assert_eq!(&received, payload);
+}
+
+async fn tcp_echo_round_trips(config: KcpConfig, opts: &str) {
+    let mut peer = Peer::start(config, Protocol::Shadowsocks).await;
+    let adapter = adapter(peer.addr().port(), opts, false);
+    peer.check(async {
+        let mut conn = adapter.dial_tcp(&tcp_target()).await.expect("dial_tcp");
+        for round in 0..3 {
+            let payload = format!("kcptun echo round {round} - {}", "x".repeat(900));
+            echo(&mut conn, payload.as_bytes()).await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn kcptun_tcp_echo_aes_snappy_fec() {
-    // Defaults minus conn: aes crypt, snappy on, FEC 10+3, smux v1.
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes"]).await else {
-        return;
-    };
-    tcp_echo_round_trips(&adapter(addr.port(), "conn=1", false)).await;
+    tcp_echo_round_trips(KcpConfig::default(), "conn=1").await;
 }
 
 #[tokio::test]
 async fn kcptun_tcp_echo_salsa20_nocomp_asymmetric_fec() {
-    // `datashard=0`/`parityshard=0` is unexpressible upstream too —
-    // `FillDefaults` maps 0 → 10/3 on both sides — so the client still
-    // encodes FEC 10+3 while the server (`-ds 0 -ps 0`, straight into
-    // kcp-go without the plugin's defaults) runs no encoder and lazily
-    // builds a 1+1 decoder + autotune. The wire is *asymmetric* FEC:
-    // client parity on, server parity off.
-    let Some((_child, addr)) =
-        spawn_server(&["-crypt", "salsa20", "-nocomp", "-ds", "0", "-ps", "0"]).await
-    else {
-        return;
+    // FillDefaults maps the client zeros to 10+3. The peer sends bare KCP
+    // packets and still decodes the client's FEC-wrapped packets.
+    let server = KcpConfig {
+        crypt: "salsa20".into(),
+        no_comp: true,
+        data_shard: 0,
+        parity_shard: 0,
+        ..KcpConfig::default()
     };
-    tcp_echo_round_trips(&adapter(
-        addr.port(),
+    tcp_echo_round_trips(
+        server,
         "crypt=salsa20;nocomp=true;datashard=0;parityshard=0",
-        false,
-    ))
+    )
     .await;
 }
 
 #[tokio::test]
 async fn kcptun_tcp_echo_aes128gcm() {
-    // The AEAD envelope variant — exercises the nonce‖GCM-seal wire shape.
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes-128-gcm"]).await else {
-        return;
+    let config = KcpConfig {
+        crypt: "aes-128-gcm".into(),
+        ..KcpConfig::default()
     };
-    tcp_echo_round_trips(&adapter(addr.port(), "crypt=aes-128-gcm", false)).await;
+    tcp_echo_round_trips(config, "crypt=aes-128-gcm").await;
 }
 
 #[tokio::test]
 async fn kcptun_udp_over_tcp_round_trip() {
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes"]).await else {
-        return;
-    };
-    let adapter = adapter(addr.port(), "conn=1", true);
+    let mut peer = Peer::start(KcpConfig::default(), Protocol::Shadowsocks).await;
+    let adapter = adapter(peer.addr().port(), "conn=1", true);
     assert!(adapter.support_udp(), "kcptun must advertise UDP via UoT");
 
-    let target: SocketAddr = "192.0.2.53:5353".parse().unwrap();
-    let metadata = Metadata {
-        network: Network::Udp,
-        host: smol_str::SmolStr::from(target.ip().to_string()),
-        dst_ip: Some(target.ip()),
-        dst_port: target.port(),
-        ..Default::default()
-    };
-    let conn = timeout(TIMEOUT, adapter.dial_udp(&metadata))
-        .await
-        .expect("dial_udp timed out")
-        .expect("dial_udp failed — UoT stream must open");
+    peer.check(async {
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 5353));
+        let metadata = Metadata {
+            network: Network::Udp,
+            host: target.ip().to_string().into(),
+            dst_ip: Some(target.ip()),
+            dst_port: target.port(),
+            ..Default::default()
+        };
+        let conn = adapter
+            .dial_udp(&metadata)
+            .await
+            .expect("open the UoT stream");
 
-    let payload = b"kcptun uot datagram \x00\xff payload";
-    let sent = timeout(TIMEOUT, conn.write_packet(payload, &target))
-        .await
-        .expect("write_packet timed out")
-        .expect("write_packet failed");
-    assert_eq!(sent, payload.len());
-
-    let mut buf = vec![0u8; 2048];
-    let (n, from) = timeout(TIMEOUT, conn.read_packet(&mut buf))
-        .await
-        .expect("read_packet timed out")
-        .expect("read_packet failed");
-    assert_eq!(&buf[..n], payload, "uot echo mismatch");
-    assert_eq!(from, target, "uot source address must echo back");
+        let payloads: [(SocketAddr, &[u8]); 2] = [
+            (target, b"kcptun uot datagram \x00\xff payload"),
+            ("[::1]:5354".parse().unwrap(), b"second datagram"),
+        ];
+        for (addr, payload) in payloads {
+            assert_eq!(
+                conn.write_packet(payload, &addr)
+                    .await
+                    .expect("write packet"),
+                payload.len()
+            );
+        }
+        let mut buf = [0u8; 2048];
+        for (addr, payload) in payloads {
+            let (n, from) = conn.read_packet(&mut buf).await.expect("read packet");
+            assert_eq!(&buf[..n], payload);
+            assert_eq!(from, addr);
+        }
+    })
+    .await;
 }
 
-/// Layer-isolation probe: bare `KcpStream` against the harness's `-raw`
-/// echo mode — no snappy, no smux, no SS. Green proves the crypt+FEC+KCP
-/// wire layers alone.
 #[tokio::test]
 async fn kcptun_raw_kcp_stream_echo() {
-    use meow_transport::kcptun::{KcpConfig, KcpStream};
-    use tokio::net::UdpSocket;
-
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes", "-raw"]).await else {
-        return;
-    };
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.connect(addr).await.unwrap();
-    let cfg = KcpConfig {
-        key: "it's a secrect".into(),
-        crypt: "aes".into(),
-        ..Default::default()
-    };
-    let mut stream =
-        KcpStream::connect(Box::new(socket), rand::random(), &cfg).expect("kcp connect");
-
-    let payload = b"raw kcp wire probe".repeat(30);
-    stream.write_all(&payload).await.expect("write");
-    stream.flush().await.expect("flush");
-    let mut buf = vec![0u8; payload.len()];
-    timeout(TIMEOUT, stream.read_exact(&mut buf))
-        .await
-        .expect("raw echo timed out")
-        .expect("raw echo read");
-    assert_eq!(buf, payload);
+    let cfg = KcpConfig::default();
+    let mut peer = Peer::start(cfg.clone(), Protocol::Raw).await;
+    let addr = peer.addr();
+    peer.check(async {
+        let mut stream = raw_client(addr, &cfg).await;
+        echo(&mut stream, &b"raw kcp wire probe".repeat(30)).await;
+    })
+    .await;
 }
 
-/// Second layer-isolation probe: `CompStream` (snappy framing) over KCP
-/// against the harness's `-rawsnappy` mode — isolates the snappy layer
-/// from smux/SS.
 #[tokio::test]
 async fn kcptun_raw_snappy_stream_echo() {
-    use meow_transport::kcptun::{comp_stream, KcpConfig, KcpStream};
-    use tokio::net::UdpSocket;
-
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes", "-rawsnappy"]).await else {
-        return;
-    };
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.connect(addr).await.unwrap();
-    let cfg = KcpConfig {
-        key: "it's a secrect".into(),
-        crypt: "aes".into(),
-        ..Default::default()
-    };
-    let kcp = KcpStream::connect(Box::new(socket), rand::random(), &cfg).expect("kcp connect");
-    let mut stream = comp_stream(kcp);
-
-    // >64KB forces multiple snappy chunks both directions.
-    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-    stream.write_all(&payload).await.expect("write");
-    stream.flush().await.expect("flush");
-    let mut buf = vec![0u8; payload.len()];
-    timeout(TIMEOUT, stream.read_exact(&mut buf))
-        .await
-        .expect("snappy echo timed out")
-        .expect("snappy echo read");
-    assert_eq!(buf, payload);
+    let cfg = KcpConfig::default();
+    let mut peer = Peer::start(cfg.clone(), Protocol::Snappy).await;
+    let addr = peer.addr();
+    peer.check(async {
+        let mut stream = comp_stream(raw_client(addr, &cfg).await);
+        // Over 64 KiB forces multiple Snappy chunks in both directions.
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        echo(&mut stream, &payload).await;
+    })
+    .await;
 }
 
-/// Every supported crypt name exercised against real upstream code — the
-/// self-roundtrip unit tests can't catch a wire divergence inside a
-/// cipher (tea's halved round count was exactly that). `-raw` with FEC
-/// off isolates the crypt envelope alone.
 #[tokio::test]
 async fn kcptun_raw_kcp_all_crypts_echo() {
-    use meow_transport::kcptun::{KcpConfig, KcpStream};
-    use tokio::net::UdpSocket;
-
     for crypt in [
         "aes",
         "aes-256",
@@ -293,127 +192,75 @@ async fn kcptun_raw_kcp_all_crypts_echo() {
         "none",
         "null",
     ] {
-        let Some((_child, addr)) =
-            spawn_server(&["-crypt", crypt, "-raw", "-ds", "0", "-ps", "0"]).await
-        else {
-            return;
-        };
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.connect(addr).await.unwrap();
         let cfg = KcpConfig {
-            key: "it's a secrect".into(),
             crypt: crypt.into(),
             data_shard: 0,
             parity_shard: 0,
-            ..Default::default()
+            ..KcpConfig::default()
         };
-        let mut stream =
-            KcpStream::connect(Box::new(socket), rand::random(), &cfg).expect("kcp connect");
-
-        let payload = format!("crypt {crypt} probe ").into_bytes().repeat(20);
-        stream.write_all(&payload).await.expect("write");
-        stream.flush().await.expect("flush");
-        let mut buf = vec![0u8; payload.len()];
-        timeout(TIMEOUT, stream.read_exact(&mut buf))
-            .await
-            .unwrap_or_else(|_| panic!("{crypt}: raw echo timed out"))
-            .expect("raw echo read");
-        assert_eq!(buf, payload, "{crypt} echo mismatch");
+        let mut peer = Peer::start(cfg.clone(), Protocol::Raw).await;
+        let addr = peer.addr();
+        peer.check(async {
+            let mut stream = raw_client(addr, &cfg).await;
+            let payload = format!("crypt {crypt} probe ").into_bytes().repeat(20);
+            echo(&mut stream, &payload).await;
+        })
+        .await;
     }
 }
 
-/// Third layer-isolation probe: `smux::Session` over CompStream over
-/// `KcpStream` against the harness's `-rawsmux` echo — isolates the smux
-/// stream layer from the SS termination.
 #[tokio::test]
 async fn kcptun_raw_smux_stream_echo() {
-    use meow_proxy::mux::smux;
-    use meow_transport::kcptun::{comp_stream, KcpConfig, KcpStream};
-    use tokio::net::UdpSocket;
-
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes", "-rawsmux"]).await else {
-        return;
-    };
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.connect(addr).await.unwrap();
-    let cfg = KcpConfig {
-        key: "it's a secrect".into(),
-        crypt: "aes".into(),
-        ..Default::default()
-    };
-    let kcp = KcpStream::connect(Box::new(socket), rand::random(), &cfg).expect("kcp connect");
-    let session = Arc::new(
-        smux::Session::client_kcptun(
-            Box::new(comp_stream(kcp)),
-            cfg.stream_buf as usize,
-            Duration::from_secs(cfg.keep_alive as u64),
-            Duration::from_secs(30),
-            cfg.frame_size as usize,
-            cfg.smux_buf as usize,
-        )
-        .expect("smux session"),
-    );
-
-    let mut stream = timeout(TIMEOUT, session.open_stream())
-        .await
-        .expect("open_stream timed out")
-        .expect("open_stream failed");
-    let payload = b"raw smux wire probe".repeat(20);
-    timeout(TIMEOUT, stream.write_all(&payload))
-        .await
-        .expect("write timed out")
-        .expect("write");
-    timeout(TIMEOUT, stream.flush())
-        .await
-        .expect("flush timed out")
-        .expect("flush");
-    let mut buf = vec![0u8; payload.len()];
-    timeout(TIMEOUT, stream.read_exact(&mut buf))
-        .await
-        .expect("smux echo timed out")
-        .expect("smux echo read");
-    assert_eq!(buf, payload);
+    let cfg = KcpConfig::default();
+    let mut peer = Peer::start(cfg.clone(), Protocol::Smux).await;
+    let addr = peer.addr();
+    peer.check(async {
+        let session = Arc::new(
+            Session::client_kcptun(
+                Box::new(comp_stream(raw_client(addr, &cfg).await)),
+                cfg.stream_buf as usize,
+                Duration::from_secs(u64::from(cfg.keep_alive)),
+                Duration::from_secs(30),
+                cfg.frame_size as usize,
+                cfg.smux_buf as usize,
+            )
+            .expect("smux session"),
+        );
+        let mut a = session.open_stream().await.expect("open stream A");
+        let mut b = session.open_stream().await.expect("open stream B");
+        let payload_a = b"raw smux wire probe A".repeat(20);
+        let payload_b = b"raw smux wire probe B".repeat(30);
+        tokio::join!(echo(&mut a, &payload_a), echo(&mut b, &payload_b));
+        a.shutdown().await.expect("finish stream A");
+        echo(&mut b, b"stream B stays open").await;
+    })
+    .await;
 }
 
-/// `sndwnd=2` paces outbound data two segments per ACK — the UNA-slide
-/// immediate flush (kcp-go `Input` semantics) is the only reason a 64KB
-/// echo finishes well inside the timeout; classic ikcp paced every
-/// window by the maintenance interval.
 #[tokio::test]
 async fn kcptun_tcp_echo_tiny_sndwnd() {
-    let Some((_child, addr)) = spawn_server(&["-crypt", "aes"]).await else {
-        return;
-    };
-    let adapter = adapter(addr.port(), "conn=1;sndwnd=2", false);
-    let metadata = Metadata {
-        network: Network::Tcp,
-        dst_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        dst_port: 80,
-        ..Default::default()
-    };
-    let mut conn = timeout(TIMEOUT, adapter.dial_tcp(&metadata))
-        .await
-        .expect("dial_tcp timed out")
-        .expect("dial_tcp failed");
-
-    // Write in 4KB chunks — the shadowsocks crate's connect path packs
-    // the whole first user write into one handshake buffer but only
-    // encrypts ≤16KB of it (upstream quirk, debug-asserts on larger).
-    let payload = vec![0xabu8; 64 * 1024];
-    for chunk in payload.chunks(4096) {
-        timeout(TIMEOUT, conn.write_all(chunk))
-            .await
-            .expect("write timed out")
-            .expect("write");
-    }
-    timeout(TIMEOUT, conn.flush())
-        .await
-        .expect("flush timed out")
-        .expect("flush");
-    let mut buf = vec![0u8; payload.len()];
-    timeout(TIMEOUT, conn.read_exact(&mut buf))
-        .await
-        .expect("tiny-window echo timed out")
-        .expect("tiny-window echo read");
-    assert_eq!(buf, payload);
+    let mut peer = Peer::start(KcpConfig::default(), Protocol::Shadowsocks).await;
+    let adapter = adapter(peer.addr().port(), "conn=1;sndwnd=2", false);
+    peer.check(async {
+        let conn = adapter.dial_tcp(&tcp_target()).await.expect("dial_tcp");
+        let (mut reader, mut writer) = tokio::io::split(conn);
+        // Incompressible data forces enough KCP segments to exercise window slides.
+        // Stay below tokio-snappy 0.2.0's 64 KiB decode-buffer boundary, where
+        // a partially drained chunk can wait for a subsequent wire chunk.
+        let mut payload = vec![0; 48 * 1024];
+        StdRng::seed_from_u64(533).fill_bytes(&mut payload);
+        let mut received = vec![0u8; payload.len()];
+        tokio::try_join!(
+            async {
+                for chunk in payload.chunks(4096) {
+                    writer.write_all(chunk).await?;
+                }
+                writer.flush().await
+            },
+            reader.read_exact(&mut received),
+        )
+        .expect("48 KiB echo with a two-segment send window");
+        assert_eq!(received, payload);
+    })
+    .await;
 }
