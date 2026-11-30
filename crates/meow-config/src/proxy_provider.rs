@@ -819,7 +819,7 @@ impl ProxyProvider {
 
     /// Whether any payload generation has been committed — from the remote
     /// or from the on-disk cache.
-    fn has_content(&self) -> bool {
+    pub(crate) fn has_content(&self) -> bool {
         self.content_hash.lock().is_some()
     }
 
@@ -1004,6 +1004,40 @@ impl ProxyProvider {
                 )
             })?
         })
+    }
+
+    pub async fn load_candidate_payload(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let content = String::from_utf8(bytes.to_vec())?;
+        self.ingest(content, Source::Cache, EchResolution::Defer, false)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) fn require_runtime_cache_blocking(&self) -> anyhow::Result<()> {
+        let path = match &self.vehicle {
+            Vehicle::File(path)
+            | Vehicle::Http {
+                cache_path: Some(path),
+                ..
+            } => path,
+            _ => anyhow::bail!("Proxy provider '{}' has no staged cache", self.name),
+        };
+        let bytes = std::fs::read(path)?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(self.load_candidate_payload(&bytes))
+                })
+                .join()
+                .map_err(|_| {
+                    anyhow::anyhow!("Proxy provider '{}' load thread panicked", self.name)
+                })?
+        })?;
+        self.background_pending.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// One attempt of the background fetch — `refresh` semantics: no cache

@@ -45,6 +45,12 @@ pub struct ProxyProviderRefreshSupervisor {
 }
 
 impl ProxyProviderRefreshSupervisor {
+    pub fn stop(&self) {
+        for (_, (_, task)) in self.tasks.lock().drain() {
+            task.abort();
+        }
+    }
+
     /// Diff the committed provider declarations against running tasks.
     ///
     /// `raws` is the candidate config's `proxy-providers:` map — the same

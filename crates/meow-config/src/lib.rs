@@ -2263,7 +2263,9 @@ fn materialize_proxy_providers(
                 // the commit's detached acquisition retries the read.
                 // Reused providers above are never reloaded; remote
                 // providers never load on this path.
-                if provider.is_file_vehicle() {
+                if raw.flclash_require_provider_payloads == Some(true) {
+                    provider.require_runtime_cache_blocking()?;
+                } else if provider.is_file_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 }
                 out.insert(name.to_owned(), Arc::new(provider));
@@ -2798,6 +2800,114 @@ struct PrefetchProxies {
     _registry: meow_proxy::dialer::ProxyRegistry,
 }
 
+pub struct CandidateProviderRoutes {
+    registry: meow_proxy::dialer::ProxyRegistry,
+    proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+    providers: HashMap<String, Arc<ProxyProvider>>,
+}
+
+impl CandidateProviderRoutes {
+    pub fn build(raw: &raw::RawConfig, home: &Path) -> anyhow::Result<Self> {
+        let registry = meow_proxy::dialer::ProxyRegistry::default();
+        let providers = raw
+            .proxy_providers
+            .iter()
+            .flatten()
+            .map(|(name, definition)| {
+                let provider = ProxyProvider::new(
+                    name,
+                    definition,
+                    Some(home),
+                    effective_ipv6(raw.ipv6),
+                    true,
+                    registry.clone(),
+                )
+                .map_err(anyhow::Error::msg)?;
+                Ok((name.clone(), Arc::new(provider)))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let selector_store = meow_proxy::SelectorStore::global();
+        let proxies = build_proxy_layer(
+            raw,
+            None,
+            &providers,
+            selector_store.as_ref(),
+            &registry,
+            true,
+        )?;
+        registry.publish(Arc::new(proxies.clone()));
+        Ok(Self {
+            registry,
+            proxies,
+            providers,
+        })
+    }
+
+    pub async fn seed_proxy_provider(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let provider = self
+            .providers
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown proxy provider"))?;
+        provider.load_candidate_payload(bytes).await
+    }
+
+    pub fn download_proxy(&self, name: Option<&str>) -> anyhow::Result<Option<Arc<dyn Proxy>>> {
+        internal_http::resolve_download_proxy(&self.registry, name)
+    }
+
+    pub fn rule_provider_proxy(
+        &self,
+        raw: &raw::RawConfig,
+        definition: &raw::RawRuleProvider,
+    ) -> anyhow::Result<Option<Arc<dyn Proxy>>> {
+        let default = internal_http::first_named_proxy(raw.proxies.as_deref(), &self.proxies);
+        rule_provider::effective_download_proxy(definition, default.as_ref(), &|name| {
+            self.proxies.get(name).cloned()
+        })
+    }
+
+    pub async fn rule_provider_context(
+        &self,
+        raw: &raw::RawConfig,
+        payloads: Arc<rule_provider::PrefetchedPayloads>,
+    ) -> anyhow::Result<meow_rules::ParserContext> {
+        let geo = geodata::parse_geodata(raw.geodata.as_ref(), raw.geox_url.as_ref())?;
+        let scan_lines = collect_geo_scan_lines(raw, &payloads);
+        ensure_geodata(
+            raw,
+            &geo,
+            &scan_lines,
+            Some(&self.proxies),
+            &chained_provider_names(&self.providers),
+        )
+        .await;
+        build_parser_context_with_geo_async(raw.clone(), geo, payloads).await
+    }
+}
+
+pub fn validate_candidate_rule_provider(
+    definition: &raw::RawRuleProvider,
+    bytes: &[u8],
+    context: &meow_rules::ParserContext,
+) -> anyhow::Result<()> {
+    rule_provider::validate_candidate_payload(definition, bytes, context)
+}
+
+fn require_rule_provider_payloads(
+    raw: &raw::RawConfig,
+    providers: &HashMap<String, Arc<rule_provider::RuleProvider>>,
+) -> anyhow::Result<()> {
+    if raw.flclash_require_provider_payloads == Some(true) {
+        if let Some((name, _)) = providers
+            .iter()
+            .find(|(_, provider)| !provider.has_payload())
+        {
+            anyhow::bail!("Rule provider '{name}' did not load its staged payload");
+        }
+    }
+    Ok(())
+}
+
 fn prefetch_proxy_map(
     raw: &raw::RawConfig,
     providers: &HashMap<String, Arc<ProxyProvider>>,
@@ -3052,6 +3162,7 @@ fn rebuild_from_raw_impl(
             _ => HashMap::new(),
         },
     };
+    require_rule_provider_payloads(raw, &rule_providers)?;
     let ruleset_map = rule_provider::live_ruleset_map(&rule_providers);
 
     // Parse sub-rules before top-level rules so that SUB-RULE entries in
@@ -4706,6 +4817,15 @@ pub async fn build_config(
         HashMap::new()
     };
 
+    if raw.flclash_require_provider_payloads == Some(true) {
+        if let Some((name, _)) = proxy_providers
+            .iter()
+            .find(|(_, provider)| !provider.has_content())
+        {
+            anyhow::bail!("Proxy provider '{name}' did not load its staged payload");
+        }
+    }
+
     // Two-pass build so DNS can see the proxy registry without a circular
     // dependency on the resolver itself (issue #67 phase 2, ADR-0012):
     //
@@ -4823,6 +4943,8 @@ pub async fn build_config(
         }
         _ => HashMap::new(),
     };
+
+    require_rule_provider_payloads(&raw, &rule_providers)?;
 
     // DNS — pass the explicit mmdb path so fallback-filter GeoIP uses the
     // same path as the rule engine, plus the proxy registry from step 1

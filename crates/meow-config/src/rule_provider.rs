@@ -220,6 +220,10 @@ impl RuleSet for RuleProvider {
 }
 
 impl RuleProvider {
+    pub(crate) fn has_payload(&self) -> bool {
+        self.filled.load(Ordering::Relaxed)
+    }
+
     /// Return a snapshot of the current rule set.
     ///
     /// A snapshot is detached from later `refresh()`es — anything that must
@@ -794,7 +798,7 @@ pub type ProxyLookup<'a> = &'a dyn Fn(&str) -> Option<Arc<dyn Proxy>>;
 /// `proxy: DIRECT` forces a direct fetch, any other explicit name must
 /// resolve via `lookup`, and an absent field keeps the global default
 /// (historically the first proxy in `proxies:`).
-fn effective_download_proxy(
+pub(crate) fn effective_download_proxy(
     cfg: &RawRuleProvider,
     default: Option<&Arc<dyn Proxy>>,
     lookup: ProxyLookup<'_>,
@@ -1611,6 +1615,25 @@ fn parse_explicit_format(cfg: &RawRuleProvider) -> Result<Option<RuleSetFormat>>
         .as_deref()
         .map(|s| s.parse::<RuleSetFormat>().map_err(|e| anyhow!("{e}")))
         .transpose()
+}
+
+pub(crate) fn validate_candidate_payload(
+    cfg: &RawRuleProvider,
+    bytes: &[u8],
+    context: &ParserContext,
+) -> Result<()> {
+    let behavior = cfg
+        .behavior
+        .parse::<RuleSetBehavior>()
+        .map_err(|error| anyhow!("{error}"))?;
+    parse_bytes_to_ruleset_with_format(
+        bytes,
+        behavior,
+        parse_explicit_format(cfg)?,
+        context,
+        true,
+    )?;
+    Ok(())
 }
 
 /// Parse payload bytes into a rule set, returned with the format they

@@ -39,6 +39,12 @@ pub struct RefreshSupervisor {
 }
 
 impl RefreshSupervisor {
+    pub fn stop(&self) {
+        for (_, (_, task)) in self.tasks.lock().drain() {
+            task.abort();
+        }
+    }
+
     /// Diff the registry's refreshable providers against running tasks.
     ///
     /// Must be called from a tokio runtime context — it `tokio::spawn`s the

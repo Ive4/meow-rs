@@ -16,7 +16,7 @@ pub enum StringOrList {
 /// Flatten a raw `header:` map into `(name, value)` pairs. Multi-value
 /// entries become one pair per value; pairs are sorted by name to match Go
 /// `net/http`'s on-wire header ordering (mihomo parity).
-pub(crate) fn flatten_header_map(map: &HashMap<String, StringOrList>) -> Vec<(String, String)> {
+pub fn flatten_header_map(map: &HashMap<String, StringOrList>) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = Vec::with_capacity(map.len());
     for (name, value) in map {
         match value {
@@ -182,6 +182,12 @@ pub struct RawGeoXUrl {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawConfig {
+    #[serde(
+        rename = "x-flclash-require-provider-payloads",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub flclash_require_provider_payloads: Option<bool>,
     pub port: Option<u16>,
     pub socks_port: Option<u16>,
     pub mixed_port: Option<u16>,

@@ -1316,6 +1316,18 @@ fn backing_config_path(state: &AppState) -> Result<&str, (StatusCode, String)> {
         })
 }
 
+fn config_cache_dir(raw: &RawConfig, path: &str) -> std::path::PathBuf {
+    if raw.flclash_require_provider_payloads == Some(true) {
+        if let Some(home) = std::path::Path::new(path)
+            .parent()
+            .filter(|home| home.is_absolute())
+        {
+            return home.to_path_buf();
+        }
+    }
+    meow_config::resource_cache_dir_for_config_path(path)
+}
+
 async fn save_config(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -1385,7 +1397,7 @@ async fn apply_raw_to_tunnel(
         .config_path
         .as_deref()
         .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+        .map(|path| config_cache_dir(&raw, path));
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -1611,6 +1623,17 @@ pub fn commit_proxy_providers(
     raws: Option<&std::collections::HashMap<String, meow_config::raw::RawProxyProvider>>,
     refresh: &meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
 ) {
+    install_proxy_providers(registry, candidate, strict, raws, refresh, true);
+}
+
+fn install_proxy_providers(
+    registry: &Arc<DashMap<String, Arc<ProxyProvider>>>,
+    candidate: &HashMap<String, Arc<ProxyProvider>>,
+    strict: bool,
+    raws: Option<&HashMap<String, meow_config::raw::RawProxyProvider>>,
+    refresh: &meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
+    start_refresh: bool,
+) {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
@@ -1638,6 +1661,9 @@ pub fn commit_proxy_providers(
         let reused = registry
             .insert(name.clone(), Arc::clone(provider))
             .is_some_and(|previous| Arc::ptr_eq(&previous, provider));
+        if !start_refresh {
+            continue;
+        }
         if !reused {
             // A freshly committed provider has an empty slot: serve its
             // on-disk cache first (offline bootstrap — refresh ticks
@@ -1665,7 +1691,9 @@ pub fn commit_proxy_providers(
     // the committed declarations: a provider added or re-`interval`ed by
     // this commit gains/respawns its task, a removed one loses it
     // (issue #625).
-    refresh.reconcile(registry, raws);
+    if start_refresh {
+        refresh.reconcile(registry, raws);
+    }
 }
 
 /// `true` when the `dns:` section references runtime objects outside
@@ -1859,7 +1887,7 @@ pub async fn reconcile_dns_config(
     }
     let cache_dir = config_path
         .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+        .map(|path| config_cache_dir(candidate, path));
     meow_config::parse_dns_from_raw(
         candidate,
         cache_dir.as_deref(),
@@ -3515,7 +3543,7 @@ async fn put_configs(
         .config_path
         .as_deref()
         .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+        .map(|path| config_cache_dir(&raw_config, path));
     // When the strict rebuild fails and `force` retries leniently, the
     // DNS reconcile below must parse with the SAME effective strictness —
     // a `#name` reference to a proxy the lenient build dropped is a hard
@@ -3750,15 +3778,23 @@ async fn put_configs(
     // DNS `rule-set:` matchers above already reference these Arcs
     // (issue #533 review). `commit_registry` publishes the map *and*
     // reconciles the interval refresh loops in one step (issue #543).
-    state
-        .rule_provider_refresh
-        .commit_registry(&state.rule_providers, rule_providers);
-    commit_proxy_providers(
+    let start_refresh = raw_config.flclash_require_provider_payloads != Some(true);
+    if start_refresh {
+        state
+            .rule_provider_refresh
+            .commit_registry(&state.rule_providers, rule_providers);
+    } else {
+        state.rule_provider_refresh.stop();
+        state.proxy_provider_refresh.stop();
+        *state.rule_providers.write() = rule_providers;
+    }
+    install_proxy_providers(
         &state.proxy_providers,
         &proxy_providers,
         raw_config.strict.unwrap_or(false),
         raw_config.proxy_providers.as_ref(),
         &state.proxy_provider_refresh,
+        start_refresh,
     );
     dropped_providers.record();
 
