@@ -247,6 +247,12 @@ jobs:
             --test yaml_backend_test \
             --test smux_singbox_integration --retries 2 --no-fail-fast
 
+      - name: FlClash application routing (default and reduced protocol features)
+        run: |
+          cargo test --locked -p meow-config --test flclash_app_route --test flclash_app_route_boundaries
+          cargo test --locked -p meow-config --no-default-features --features ss,trojan --test flclash_app_route --test flclash_app_route_boundaries
+          cargo test --locked -p meow-tunnel --lib app_route_
+
       # `-p meow-api` builds api_test WITHOUT `listener-tun` (meow-app's
       # `full` never enters the graph), so the `cfg(not(feature =
       # "listener-tun"))` TUN-reconcile tests actually execute — in the
