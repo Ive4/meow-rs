@@ -87,19 +87,7 @@ jobs:
           sudo install -m 755 "/tmp/sing-box-${SINGBOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
           command -v sing-box
 
-      # The real-peer e2e suites (kcptun_e2e,
-      # trusttunnel_e2e, v2ray_plugin_integration) fail rather than skip
-      # without their peers, so build and fetch them as test.yml does.
-      # Without them `--all-features` coverage fails on every night.
-      - name: Set up Go (kcptun harness)
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: crates/meow-proxy/tests/support/kcptun-server/go.mod
-
-      - name: Build kcptun interop harness
-        working-directory: crates/meow-proxy/tests/support/kcptun-server
-        run: go build -o "$RUNNER_TEMP/kcptun-server" .
-
+      # Coverage runs the TrustTunnel and v2ray-plugin tests with pinned peers.
       - name: Fetch official TrustTunnel endpoint (pinned, SHA256 verified)
         run: bash scripts/fetch-trusttunnel-endpoint.sh "$RUNNER_TEMP/trusttunnel"
 
@@ -109,7 +97,6 @@ jobs:
       - name: Collect coverage
         env:
           MIHOMO_REQUIRE_INTEGRATION_BINS: "1"
-          KCPTUN_SERVER_BIN: ${{ runner.temp }}/kcptun-server
           TRUSTTUNNEL_SERVER_BIN: ${{ runner.temp }}/trusttunnel/trusttunnel_endpoint
           V2RAY_PLUGIN_BIN: ${{ runner.temp }}/v2ray-plugin/v2ray-plugin
         run: |

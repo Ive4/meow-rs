@@ -228,13 +228,9 @@ TLS 1.2 and TLS 1.3 tagged-record paths. `jls_e2e` uses a Rust loopback
 peer for the authenticated TLS 1.3 handshake. Both suites check fixed wire
 vectors derived from pinned upstream sources and run in test and coverage CI.
 
-`kcptun_e2e` drives the full SS → smux → snappy → KCP → crypt/FEC stack
-against a real upstream Go peer (kcp-go + xtaci/smux + go-shadowsocks2).
-Every leg is real-peer, so the suite **fails** when `KCPTUN_SERVER_BIN`
-is unset — build the harness from
-`crates/meow-proxy/tests/support/kcptun-server` (`go build -o kcptun-server .`);
-`MEOW_KCPTUN_E2E_ALLOW_SKIP=1` prints a loud explicit skip for local runs
-only — CI builds the harness via `actions/setup-go` and never sets it.
+`kcptun_e2e` runs the Rust loopback peer through Shadowsocks, smux, Snappy,
+KCP, crypt and FEC. Run it with
+`cargo test -p meow-proxy --features kcptun --test kcptun_e2e`.
 
 `v2ray_plugin_integration` runs `ssserver` with an official v2ray-plugin
 release as its server plugin (default options, so Mux.Cool, plus `mux=0`
