@@ -516,8 +516,8 @@ impl AppRouteGroup {
         let before = prior.default_timeout();
         let after = self.default_timeout();
         let previous_timeout = previous.inherited_timeout.unwrap_or(before);
-        // Embedders can supply a per-sweep fallback until the configured default changes.
-        let next_timeout = if before == after {
+        // A sweep override carries only while the replacement still inherits the same default.
+        let next_timeout = if self.probe_timeout.is_none() && before == after {
             previous_timeout
         } else {
             after

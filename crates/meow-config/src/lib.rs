@@ -2235,10 +2235,10 @@ fn materialize_proxy_providers(
     };
     let ipv6 = effective_ipv6(raw.ipv6);
     let mut out = HashMap::with_capacity(raw_map.len());
-    for (name, def) in raw_map {
+    for (name, def, prefix) in proxy_provider::provider_definitions(raw) {
         if let Some(provider) = live.get(name) {
-            if provider.matches_def(def, ipv6) {
-                out.insert(name.clone(), Arc::clone(provider));
+            if provider.matches_def(def, ipv6) && provider.dialer_prefix.as_deref() == prefix {
+                out.insert(name.to_owned(), Arc::clone(provider));
                 continue;
             }
         }
@@ -2251,6 +2251,7 @@ fn materialize_proxy_providers(
             provider_dialer_registry.clone(),
         ) {
             Ok(provider) => {
+                let provider = provider.with_dialer_prefix(prefix);
                 // A new `file:` provider's payload is local content —
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400
@@ -2265,7 +2266,7 @@ fn materialize_proxy_providers(
                 if provider.is_file_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 }
-                out.insert(name.clone(), Arc::new(provider));
+                out.insert(name.to_owned(), Arc::new(provider));
             }
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
@@ -4690,8 +4691,8 @@ pub async fn build_config(
         if raw_pp.is_empty() {
             HashMap::new()
         } else {
-            proxy_provider::load_proxy_providers_within(
-                raw_pp,
+            proxy_provider::load_provider_definitions(
+                proxy_provider::provider_definitions(&raw),
                 cache_dir,
                 general.ipv6,
                 raw.strict.unwrap_or(false),

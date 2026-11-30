@@ -44,6 +44,7 @@ struct Node {
     proxy: Arc<dyn Proxy>,
     members: Vec<usize>,
     front: Option<(SmolStr, usize)>,
+    transit_alternatives: bool,
 }
 
 /// Captures each live group once. Ownership is checked on every reachable
@@ -148,6 +149,7 @@ impl Capture<'_> {
             proxy: Arc::clone(proxy),
             members: Vec::new(),
             front: None,
+            transit_alternatives: false,
         });
         let members = proxy
             .member_proxies()
@@ -165,8 +167,16 @@ impl Capture<'_> {
         } else {
             None
         };
+        let transit_alternatives = match proxy.adapter_type() {
+            AdapterType::Fallback => true,
+            AdapterType::Selector | AdapterType::Relay => {
+                members.iter().any(|&i| graph.nodes[i].transit_alternatives)
+            }
+            _ => false,
+        };
         graph.nodes[index].members = members;
         graph.nodes[index].front = front;
+        graph.nodes[index].transit_alternatives = transit_alternatives;
         self.seen.insert(ptr, Some(index));
         Ok(index)
     }
@@ -579,10 +589,9 @@ impl<'a> Search<'a> {
         depth: usize,
         consider: &mut ConsiderPath<'_, 'a>,
     ) -> Option<Pick> {
-        if depth == 0 || self.remaining == 0 {
+        if depth == 0 || !self.spend(1) {
             return None;
         }
-        self.remaining -= 1;
         let node = &self.graph.nodes[index];
         if selectable(node.proxy.adapter_type()) {
             return self.group(index, metadata, exit, depth - 1, consider);
@@ -592,6 +601,17 @@ impl<'a> Search<'a> {
         }
         let path = self.leaf(index, metadata, depth - 1);
         consider(self, path)
+    }
+
+    fn spend(&mut self, units: usize) -> bool {
+        let fits = units <= self.remaining;
+        self.remaining = self.remaining.saturating_sub(units);
+        fits
+    }
+
+    fn copy_relay_path(&mut self, path: &Path) -> Option<Path> {
+        self.spend(path.legs.len() + path.groups.len())
+            .then(|| path.clone())
     }
 
     fn group(
@@ -625,9 +645,16 @@ impl<'a> Search<'a> {
         if manual && !node.members.is_empty() {
             preferred = Some(preferred.unwrap_or(0));
         }
+        // Carrier strategies keep their own destination-based choice.
+        let fixed_transit =
+            !exit && matches!(kind, AdapterType::LoadBalance | AdapterType::UrlTest);
         let mut member_path = |search: &mut Self, mut path: Path| {
             path.groups.push(Arc::clone(&group));
-            consider(search, path)
+            if fixed_transit {
+                path.usable.then_some(Pick { path, delay: None })
+            } else {
+                consider(search, path)
+            }
         };
         let mut picked = preferred
             .and_then(|pos| self.visit(node.members[pos], metadata, exit, depth, &mut member_path));
@@ -657,7 +684,11 @@ impl<'a> Search<'a> {
                 _ => candidates.take(1).next(),
             };
         }
-        picked
+        if fixed_transit {
+            picked.and_then(|pick| consider(self, pick.path))
+        } else {
+            picked
+        }
     }
 
     fn relay(
@@ -680,12 +711,12 @@ impl<'a> Search<'a> {
             }
             consider(search, path)
         };
-        if !exit {
-            let path = self.relay_prefix(&node.members, metadata, depth);
-            return complete(self, path);
+        let empty = Path::empty(self.transport_scope, metadata.is_internal());
+        if exit {
+            self.relay_exit(&node.members, metadata, depth, empty, &mut complete)
+        } else {
+            self.relay_transit(&node.members, metadata, depth, empty, &mut complete)
         }
-        let tail = Path::empty(self.transport_scope, metadata.is_internal());
-        self.relay_exit(&node.members, metadata, depth, tail, &mut complete)
     }
 
     fn relay_exit(
@@ -704,40 +735,74 @@ impl<'a> Search<'a> {
         let (through_exit, transparent_tail) = members.split_at(split);
         let (&last, prefix) = through_exit.split_last()?;
         if !transparent_tail.is_empty() {
-            let mut suffix = self.relay_prefix(transparent_tail, metadata, depth);
+            let empty = Path::empty(self.transport_scope, metadata.is_internal());
+            let mut suffix = self
+                .relay_transit(transparent_tail, metadata, depth, empty, &mut |_, path| {
+                    Some(Pick { path, delay: None })
+                })?
+                .path;
             suffix.append(tail);
             tail = suffix;
         }
-        // Try the last real hop's alternatives with the same frozen transit
-        // path. If a choice is transparent, the actual exit is earlier.
-        let mut leading = None;
         self.visit(last, metadata, true, depth, &mut |search, mut path| {
             let carries_exit = path.has_proxy_hop();
-            path.append(tail.clone());
+            path.append(search.copy_relay_path(&tail)?);
             if prefix.is_empty() {
                 return consider(search, path);
             }
             if !carries_exit {
                 return search.relay_exit(prefix, metadata, depth - 1, path, consider);
             }
-            let mut full = leading
-                .get_or_insert_with(|| search.relay_prefix(prefix, metadata, depth))
-                .clone();
-            full.append(path);
-            consider(search, full)
+            let empty = Path::empty(search.transport_scope, metadata.is_internal());
+            search.relay_transit(
+                prefix,
+                metadata,
+                depth,
+                empty,
+                &mut |search, mut leading| {
+                    leading.append(search.copy_relay_path(&path)?);
+                    consider(search, leading)
+                },
+            )
         })
     }
 
-    fn relay_prefix(&mut self, members: &[usize], metadata: &Metadata, depth: usize) -> Path {
-        let mut prefix = Path::empty(self.transport_scope, metadata.is_internal());
-        for &member in members {
+    fn relay_transit(
+        &mut self,
+        members: &[usize],
+        metadata: &Metadata,
+        depth: usize,
+        mut prefix: Path,
+        consider: &mut ConsiderPath<'_, 'a>,
+    ) -> Option<Pick> {
+        for (pos, &member) in members.iter().enumerate() {
+            if self.graph.nodes[member].transit_alternatives && depth > 0 {
+                let mut visited = false;
+                let picked = self.visit(member, metadata, false, depth, &mut |search, choice| {
+                    visited = true;
+                    let mut leading = search.copy_relay_path(&prefix)?;
+                    leading.append(choice);
+                    search.relay_transit(
+                        &members[pos + 1..],
+                        metadata,
+                        depth - 1,
+                        leading,
+                        consider,
+                    )
+                });
+                if visited {
+                    return picked;
+                }
+                prefix.usable = false;
+                break;
+            }
             let Some(path) = self.transit(member, metadata, depth) else {
                 prefix.usable = false;
                 break;
             };
             prefix.append(path);
         }
-        prefix
+        consider(self, prefix)
     }
 
     fn transit(&mut self, index: usize, metadata: &Metadata, depth: usize) -> Option<Path> {

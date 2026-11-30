@@ -1,14 +1,15 @@
 use crate::dropped_providers::DroppedProviders;
 use crate::proxy_parser;
-use crate::raw::{RawHealthCheck, RawProxyProvider};
+use crate::raw::{RawConfig, RawHealthCheck, RawProxyProvider};
 use crate::subscription_userinfo::{self, SubscriptionUserinfo};
 use dashmap::DashMap;
+use meow_common::adapter::flclash_namespace;
 use meow_common::atomic::AtomicU;
 use meow_common::logbook::{self, Level};
 use meow_common::{ProviderSlot, Proxy};
 use meow_proxy::dialer::ProxyRegistry;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -117,6 +118,7 @@ pub struct ProxyProvider {
     /// (override > provider > node) (issue #489).
     override_dialer: Option<String>,
     additional_prefix: String,
+    pub(crate) dialer_prefix: Option<smol_str::SmolStr>,
     /// Serializes `refresh` so `slot`, `declared_dialers`, and `derived`
     /// can never be populated from different payload generations — the
     /// provider-refresh API endpoint is not serialized by the config
@@ -451,6 +453,7 @@ impl ProxyProvider {
             provider_dialer,
             override_dialer,
             additional_prefix,
+            dialer_prefix: None,
             refresh_lock: tokio::sync::Mutex::new(()),
             derived: RwLock::new(Vec::new()),
             def: Self::def_identity(raw),
@@ -487,6 +490,11 @@ impl ProxyProvider {
     /// old source forever (issue #533 review).
     pub fn matches_def(&self, def: &RawProxyProvider, ipv6: bool) -> bool {
         self.ipv6 == ipv6 && self.def == Self::def_identity(def)
+    }
+
+    pub(crate) fn with_dialer_prefix(mut self, prefix: Option<&str>) -> Self {
+        self.dialer_prefix = prefix.map(Into::into);
+        self
     }
 
     /// Create a live filtered view of this provider's proxies for one group
@@ -1294,15 +1302,16 @@ impl ProxyProvider {
                 None,
             );
         }
-        let local_name = meow_common::adapter::flclash_namespace(&self.name)
-            .filter(|(_, prefix)| self.additional_prefix.starts_with(prefix))
+        let local_name = self
+            .dialer_prefix
+            .as_deref()
             .filter(|_| {
                 !matches!(
                     dialer_name,
                     "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
-                ) && meow_common::adapter::flclash_namespace(dialer_name).is_none()
+                ) && flclash_namespace(dialer_name).is_none()
             })
-            .map(|(_, prefix)| format!("{prefix}{dialer_name}"));
+            .map(|prefix| format!("{prefix}{dialer_name}"));
         let dialer_name = local_name.as_deref().unwrap_or(dialer_name);
         if dialer_name == raw_name {
             return Err("`dialer-proxy` points to the node itself".to_string());
@@ -1492,6 +1501,46 @@ pub(crate) fn validate_paths(
     Ok(())
 }
 
+type ProviderDefinition<'a> = (&'a str, &'a RawProxyProvider, Option<&'a str>);
+
+pub(crate) fn provider_definitions(
+    raw: &RawConfig,
+) -> impl Iterator<Item = ProviderDefinition<'_>> {
+    let groups = raw.proxy_groups.as_deref().unwrap_or_default();
+    let mut namespaces = HashSet::new();
+    if !groups
+        .iter()
+        .any(|group| group.source_name_prefix.as_deref() == Some(""))
+    {
+        for group in groups {
+            if let Some((_, prefix)) = flclash_namespace(&group.name) {
+                if group.source_name_prefix.as_deref() == Some(prefix) {
+                    namespaces.insert(prefix);
+                }
+            }
+            // Legacy fused routes only declare qualification through their candidate names.
+            if group.group_type == "app-route" {
+                namespaces.extend(
+                    group
+                        .proxies
+                        .iter()
+                        .flatten()
+                        .filter_map(|name| flclash_namespace(name).map(|(_, prefix)| prefix)),
+                );
+            }
+        }
+    }
+    raw.proxy_providers
+        .iter()
+        .flat_map(|providers| providers.iter())
+        .map(move |(name, def)| {
+            let prefix = flclash_namespace(name)
+                .map(|(_, prefix)| prefix)
+                .filter(|prefix| namespaces.contains(prefix));
+            (name.as_str(), def, prefix)
+        })
+}
+
 /// Build and load every declared proxy-provider for a startup config.
 ///
 /// HTTP providers with a parseable on-disk cache start from it without
@@ -1539,9 +1588,30 @@ pub async fn load_proxy_providers_within(
     deadline: Option<Duration>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
+    load_provider_definitions(
+        raw_map.iter().map(|(name, raw)| (name.as_str(), raw, None)),
+        cache_dir,
+        ipv6,
+        strict,
+        dialer_registry,
+        deadline,
+        dropped,
+    )
+    .await
+}
+
+pub(crate) async fn load_provider_definitions<'a>(
+    definitions: impl Iterator<Item = ProviderDefinition<'a>>,
+    cache_dir: Option<&Path>,
+    ipv6: bool,
+    strict: bool,
+    dialer_registry: &ProxyRegistry,
+    deadline: Option<Duration>,
+    dropped: &mut DroppedProviders,
+) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let mut result = HashMap::new();
     let mut fetches = Vec::new();
-    for (name, raw) in raw_map {
+    for (name, raw, prefix) in definitions {
         let provider = match ProxyProvider::new(
             name,
             raw,
@@ -1550,7 +1620,7 @@ pub async fn load_proxy_providers_within(
             strict,
             dialer_registry.clone(),
         ) {
-            Ok(provider) => Arc::new(provider),
+            Ok(provider) => Arc::new(provider.with_dialer_prefix(prefix)),
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
                     "proxy-provider '{name}' failed to load (strict mode): {e}"
@@ -1581,12 +1651,12 @@ pub async fn load_proxy_providers_within(
         } else {
             let fetching = Arc::clone(&provider);
             fetches.push((
-                name.clone(),
+                name.to_owned(),
                 Arc::clone(&provider),
                 tokio::spawn(async move { fetching.initial_load(strict).await }),
             ));
         }
-        result.insert(name.clone(), provider);
+        result.insert(name.to_owned(), provider);
     }
 
     // Concurrent, so startup waits for the slowest feed rather than the sum
