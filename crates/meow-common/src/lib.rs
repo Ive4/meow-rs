@@ -36,6 +36,7 @@ pub mod replay_window;
 pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
+pub mod subscription_userinfo;
 pub mod tcp_socket_policy;
 pub mod traffic;
 pub mod tunnel_mode;
