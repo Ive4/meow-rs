@@ -429,6 +429,18 @@ impl ProxyProvider {
             }
         }
 
+        let dialer_prefix = match raw.source_name_prefix.as_deref() {
+            None | Some("") => None,
+            Some(prefix) if flclash_namespace(name).is_some_and(|(_, own)| own == prefix) => {
+                Some(prefix.into())
+            }
+            Some(prefix) => {
+                return Err(format!(
+                    "proxy-provider '{name}': source-name-prefix '{prefix}' does not match its namespace"
+                ));
+            }
+        };
+
         Ok(Self {
             name: name.to_string(),
             slot: Arc::new(RwLock::new(Vec::new())),
@@ -453,7 +465,7 @@ impl ProxyProvider {
             provider_dialer,
             override_dialer,
             additional_prefix,
-            dialer_prefix: None,
+            dialer_prefix,
             refresh_lock: tokio::sync::Mutex::new(()),
             derived: RwLock::new(Vec::new()),
             def: Self::def_identity(raw),
@@ -492,8 +504,10 @@ impl ProxyProvider {
         self.ipv6 == ipv6 && self.def == Self::def_identity(def)
     }
 
-    pub(crate) fn with_dialer_prefix(mut self, prefix: Option<&str>) -> Self {
-        self.dialer_prefix = prefix.map(Into::into);
+    pub(crate) fn with_legacy_dialer_prefix(mut self, prefix: Option<&str>) -> Self {
+        if self.def.source_name_prefix.is_none() {
+            self.dialer_prefix = prefix.map(Into::into);
+        }
         self
     }
 
@@ -1507,36 +1521,48 @@ pub(crate) fn provider_definitions(
     raw: &RawConfig,
 ) -> impl Iterator<Item = ProviderDefinition<'_>> {
     let groups = raw.proxy_groups.as_deref().unwrap_or_default();
-    let mut namespaces = HashSet::new();
-    if !groups
+    let literal_groups: HashSet<_> = groups
         .iter()
-        .any(|group| group.source_name_prefix.as_deref() == Some(""))
-    {
-        for group in groups {
-            if let Some((_, prefix)) = flclash_namespace(&group.name) {
-                if group.source_name_prefix.as_deref() == Some(prefix) {
-                    namespaces.insert(prefix);
-                }
+        .filter(|group| group.source_name_prefix.as_deref() == Some(""))
+        .map(|group| group.name.as_str())
+        .collect();
+    let literal_providers: HashSet<_> = groups
+        .iter()
+        .filter(|group| literal_groups.contains(group.name.as_str()))
+        .flat_map(|group| group.use_providers.iter().flatten().map(String::as_str))
+        .collect();
+    let mut namespaces = HashSet::new();
+    for group in groups {
+        if let Some((_, prefix)) = flclash_namespace(&group.name) {
+            if group.source_name_prefix.as_deref() == Some(prefix) {
+                namespaces.insert(prefix);
             }
-            // Legacy fused routes only declare qualification through their candidate names.
-            if group.group_type == "app-route" {
-                namespaces.extend(
-                    group
-                        .proxies
-                        .iter()
-                        .flatten()
-                        .filter_map(|name| flclash_namespace(name).map(|(_, prefix)| prefix)),
-                );
-            }
+        }
+        // Legacy fused routes only declare qualification through their candidate names.
+        if group.group_type == "app-route" {
+            namespaces.extend(
+                group
+                    .proxies
+                    .iter()
+                    .flatten()
+                    .filter(|name| !literal_groups.contains(name.as_str()))
+                    .filter_map(|name| flclash_namespace(name).map(|(_, prefix)| prefix)),
+            );
         }
     }
     raw.proxy_providers
         .iter()
         .flat_map(|providers| providers.iter())
         .map(move |(name, def)| {
-            let prefix = flclash_namespace(name)
-                .map(|(_, prefix)| prefix)
-                .filter(|prefix| namespaces.contains(prefix));
+            let prefix = def
+                .source_name_prefix
+                .as_deref()
+                .or_else(|| {
+                    let (_, prefix) = flclash_namespace(name)?;
+                    (namespaces.contains(prefix) && !literal_providers.contains(name.as_str()))
+                        .then_some(prefix)
+                })
+                .filter(|prefix| !prefix.is_empty());
             (name.as_str(), def, prefix)
         })
 }
@@ -1620,7 +1646,7 @@ pub(crate) async fn load_provider_definitions<'a>(
             strict,
             dialer_registry.clone(),
         ) {
-            Ok(provider) => Arc::new(provider.with_dialer_prefix(prefix)),
+            Ok(provider) => Arc::new(provider.with_legacy_dialer_prefix(prefix)),
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
                     "proxy-provider '{name}' failed to load (strict mode): {e}"
@@ -1941,6 +1967,7 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: None,
+            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -2008,6 +2035,7 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: None,
+            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -2059,6 +2087,7 @@ mod tests {
                 health_check: None,
                 allow_external_plugin: None,
                 header: None,
+                source_name_prefix: None,
                 override_: None,
                 proxy: None,
                 dialer_proxy: None,
@@ -2087,6 +2116,7 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: Some(headers),
+            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -2124,6 +2154,7 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: Some(headers),
+            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -3311,6 +3342,7 @@ header:
             health_check: None,
             allow_external_plugin: None,
             header: None,
+            source_name_prefix: None,
             override_: None,
             proxy: proxy.map(str::to_string),
             dialer_proxy: None,

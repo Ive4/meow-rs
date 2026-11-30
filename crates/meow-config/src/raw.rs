@@ -674,6 +674,9 @@ pub struct RawProxyProvider {
     /// (and is itself overridden by `override.dialer-proxy`) (issue #489).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialer_proxy: Option<String>,
+    /// Fusion's provider-local outbound namespace. An empty string keeps literal names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_name_prefix: Option<String>,
     /// mihomo `override:` block — provider-level defaults applied to every
     /// node unconditionally (`OverrideSchema.Apply` writes last, so it
     /// outranks node-level fields). Supports `dialer-proxy` and

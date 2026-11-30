@@ -2251,7 +2251,7 @@ fn materialize_proxy_providers(
             provider_dialer_registry.clone(),
         ) {
             Ok(provider) => {
-                let provider = provider.with_dialer_prefix(prefix);
+                let provider = provider.with_legacy_dialer_prefix(prefix);
                 // A new `file:` provider's payload is local content —
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400

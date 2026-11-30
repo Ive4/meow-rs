@@ -217,6 +217,7 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: None,
+            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
