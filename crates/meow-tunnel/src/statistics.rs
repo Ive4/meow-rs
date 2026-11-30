@@ -438,10 +438,16 @@ impl Statistics {
 
     /// Signal the owner to drop its dial/relay future and remove the entry.
     pub fn close_connection(&self, id: Uuid) {
-        if let Some((_, info)) = self.connections.remove(&id) {
-            info.counters.close();
-            self.remember_closed(info);
-        }
+        self.close_connection_if_active(id);
+    }
+
+    pub fn close_connection_if_active(&self, id: Uuid) -> bool {
+        let Some((_, info)) = self.connections.remove(&id) else {
+            return false;
+        };
+        info.counters.close();
+        self.remember_closed(info);
+        true
     }
 
     /// File a connection that left the live table into the recently-closed
