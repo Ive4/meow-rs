@@ -22,6 +22,7 @@ patched = {
 }
 family = patched | {"meow-lwip", "meow-trie"}
 root = Path(sys.argv[1])
+git_command = ["git", "--no-replace-objects", "-C", str(root)]
 
 
 def require(condition, message):
@@ -30,7 +31,7 @@ def require(condition, message):
 
 
 def git(*args):
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+    return subprocess.check_output([*git_command, *args], encoding="utf-8").strip()
 
 
 def toml(path):
@@ -38,26 +39,36 @@ def toml(path):
         return tomllib.load(file)
 
 
+def committed_file(path, missing):
+    result = subprocess.run(
+        [*git_command, "cat-file", "blob", f"{revision}:{path}"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", check=False,
+    )
+    require(result.returncode == 0, missing)
+    return result.stdout
+
+
 require(len(sys.argv) <= 3, "usage: check-flclash-patchset.sh [app/Cargo.toml]")
-provenance = root / "FLCLASH-PATCHES.md"
-require(provenance.is_file(), "missing FLCLASH-PATCHES.md and the 10 crate provenance entries")
-require(upstream in provenance.read_text(encoding="utf-8"), "missing upstream revision")
+revision = git("rev-parse", "--verify", "HEAD^{commit}")
+provenance = committed_file("FLCLASH-PATCHES.md",
+                            "missing committed FLCLASH-PATCHES.md and the 10 crate provenance entries")
+require(upstream in provenance, "missing upstream revision")
 require(git("rev-parse", "v0.28.0^{commit}") == upstream, "v0.28.0 resolves to an unexpected commit")
-require(not subprocess.call(["git", "-C", str(root), "merge-base", "--is-ancestor", upstream, "HEAD"]),
+require(not subprocess.call([*git_command, "merge-base", "--is-ancestor", upstream, revision]),
         "HEAD does not descend from the recorded upstream commit")
 
 entries = {}
-for line in provenance.read_text(encoding="utf-8").splitlines():
+for line in provenance.splitlines():
     if line.startswith("| meow-"):
         name, source, notice, _reason = (part.strip() for part in line.strip("|").split("|"))
         require(name not in entries, f"duplicate provenance entry for {name}")
         entries[name] = (source, notice)
 require(entries.keys() == patched, "expected provenance entries for exactly the 10 patched crates")
 
-workspace = toml(root / "Cargo.toml")["workspace"]
+workspace = tomllib.loads(committed_file("Cargo.toml", "missing committed workspace manifest"))["workspace"]
 for name in sorted(family):
     member = f"crates/{name}"
-    manifest = toml(root / member / "Cargo.toml")
+    manifest = tomllib.loads(committed_file(f"{member}/Cargo.toml", f"missing committed manifest for {name}"))
     package = manifest["package"]
     require(member in workspace["members"] and package["name"] == name,
             f"{name} is missing from the fork workspace")
@@ -74,9 +85,11 @@ for name in sorted(family):
     source, notice = (value.strip("\x60") for value in entries[name])
     require(source == f"core/rust/vendor/{name}", f"incorrect FlClash vendored path for {name}")
     expected_notice = f"{member}/LICENSE" if name == "meow-anytls" else "LICENSE"
-    require(notice == expected_notice and (root / notice).is_file(), f"missing MIT notice for {name}")
-    require(git("diff", "--name-only", upstream, "--", notice) == "", f"changed MIT notice for {name}")
-    require(git("diff", "--name-only", upstream, "--", f"{member}/src"),
+    require(notice == expected_notice, f"incorrect MIT notice path for {name}")
+    committed_file(notice, f"missing committed MIT notice for {name}")
+    require(git("diff", "--no-ext-diff", "--name-only", upstream, revision, "--", notice) == "",
+            f"changed MIT notice for {name}")
+    require(git("diff", "--no-ext-diff", "--name-only", "--diff-filter=AM", upstream, revision, "--", f"{member}/src"),
             f"missing source patch for {name}")
 
 print(f"FlClash patchset: 10 patched crates with provenance and MIT notices, 12 workspace dependencies at {version}")
@@ -86,7 +99,6 @@ if len(sys.argv) == 3:
     patches = toml(app).get("patch", {}).get("crates-io", {})
     require({name for name in patches if name.startswith("meow-")} == family,
             "app [patch.crates-io] must pin all 12 meow dependencies")
-    revision = git("rev-parse", "HEAD")
     url = patches["meow-common"].get("git")
     require(url and all(patches[name].get("git") == url and patches[name].get("rev") == revision
                         for name in family),

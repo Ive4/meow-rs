@@ -75,6 +75,7 @@ impl DnsGuard {
 }
 
 #[cfg(test)]
+#[allow(dead_code, reason = "Called by FlClash's opt-in Windows integration fixture")]
 pub(super) fn test_owned_adapter(index: u32) {
     let mut port = native::Native::new(index).unwrap();
     let original_dns = port.dns().unwrap();
