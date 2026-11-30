@@ -4,31 +4,19 @@ use super::super::relay;
 use super::super::selector::SelectorGroup;
 use super::{AppRouteCandidate, Observation, ProbeKey, ProbePolicy};
 use async_trait::async_trait;
+use meow_common::adapter::{flclash_namespace, is_decimal_profile_id};
 use meow_common::{
     AdapterType, DelayHistory, MeowError, Metadata, Network, Proxy, ProxyAdapter, ProxyConn,
     ProxyHealth, ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 const MAX_DEPTH: usize = 64;
 const MAX_VISITS: usize = 65_536;
-
-pub(super) fn namespace(name: &str) -> Option<(i64, &str)> {
-    let rest = name.strip_prefix("flclash-")?;
-    let sign = usize::from(rest.starts_with('-'));
-    let end = rest[sign..].find('-')? + sign;
-    let digits = &rest[sign..end];
-    if !digits.bytes().all(|b| b.is_ascii_digit())
-        || (digits.starts_with('0') && (sign != 0 || digits.len() != 1))
-    {
-        return None;
-    }
-    let id = rest[..end].parse::<i64>().ok()?;
-    Some((id, &name[..8 + end + 1]))
-}
 
 fn builtin(proxy: &dyn Proxy) -> bool {
     matches!(
@@ -70,27 +58,33 @@ impl Graph {
         candidate: &AppRouteCandidate,
         registry: Option<&HashMap<SmolStr, Arc<dyn Proxy>>>,
     ) -> std::result::Result<Self, String> {
-        let mut graph = Self::default();
-        let mut visit = Capture {
-            owner: namespace(candidate.group.name()).map(|(id, _)| id),
-            registry,
-            seen: HashMap::new(),
-            remaining: MAX_VISITS,
-        };
-        if let (Some(owner), Some(declared)) = (visit.owner, candidate.source_id) {
-            if owner != declared {
+        let namespace = candidate.namespace();
+        if let Some(declared) = candidate.source_id.as_deref() {
+            if !is_decimal_profile_id(declared) {
+                return Err(format!("source '{declared}' must be a decimal profile ID"));
+            }
+            if let Some((owner, _)) = namespace.filter(|(owner, _)| *owner != declared) {
                 return Err(format!(
                     "declared source {declared} disagrees with namespace {owner}"
                 ));
             }
         }
+        let mut graph = Self::default();
+        let mut visit = Capture {
+            prefix: namespace.map(|(_, prefix)| prefix),
+            literal_names: candidate.allows_literal_names(),
+            registry,
+            seen: HashMap::new(),
+            remaining: MAX_VISITS,
+        };
         visit.read(&mut graph, &candidate.group, MAX_DEPTH)?;
         Ok(graph)
     }
 }
 
 struct Capture<'a> {
-    owner: Option<i64>,
+    prefix: Option<&'a str>,
+    literal_names: bool,
     registry: Option<&'a HashMap<SmolStr, Arc<dyn Proxy>>>,
     seen: HashMap<*const (), Option<usize>>,
     remaining: usize,
@@ -98,7 +92,11 @@ struct Capture<'a> {
 
 impl Capture<'_> {
     fn check_name(&self, kind: &str, name: &str) -> std::result::Result<(), String> {
-        if namespace(name).map(|(id, _)| id) == self.owner {
+        let owned = match self.prefix {
+            Some(prefix) => name.starts_with(prefix),
+            None => self.literal_names || flclash_namespace(name).is_none(),
+        };
+        if owned {
             Ok(())
         } else {
             Err(format!("foreign {kind} '{name}'"))
@@ -132,8 +130,11 @@ impl Capture<'_> {
             self.check_name("provider", provider)?;
         }
         if let Some(options) = proxy.app_route_source_options() {
-            let prefix = namespace(proxy.name()).map_or("", |(_, prefix)| prefix);
-            if !options.name_prefix.is_empty() && options.name_prefix.as_ref() != prefix {
+            if options
+                .name_prefix
+                .as_deref()
+                .is_some_and(|prefix| prefix != self.prefix.unwrap_or_default())
+            {
                 return Err(format!("foreign source-name-prefix on '{}'", proxy.name()));
             }
             for provider in &options.providers {
@@ -215,26 +216,48 @@ impl Hash for Instance {
     }
 }
 
+#[derive(Clone)]
 struct Leg {
     proxy: Arc<dyn Proxy>,
     front: Option<(SmolStr, Arc<BoundFront>)>,
 }
 
+#[derive(Clone)]
 pub(super) struct Path {
     legs: Vec<Leg>,
     groups: Vec<Arc<dyn Proxy>>,
+    usable: bool,
     transport_scope: usize,
     probe: bool,
 }
 
 impl Path {
-    pub(super) fn leaf(proxy: Arc<dyn Proxy>, transport_scope: usize, probe: bool) -> Self {
+    fn empty(transport_scope: usize, probe: bool) -> Self {
         Self {
-            legs: vec![Leg { proxy, front: None }],
+            legs: Vec::new(),
             groups: Vec::new(),
+            usable: true,
             transport_scope,
             probe,
         }
+    }
+
+    pub(super) fn leaf(proxy: Arc<dyn Proxy>, transport_scope: usize, probe: bool) -> Self {
+        let mut path = Self::empty(transport_scope, probe);
+        path.legs.push(Leg { proxy, front: None });
+        path
+    }
+
+    fn append(&mut self, other: Self) {
+        self.legs.extend(other.legs);
+        self.groups.extend(other.groups);
+        self.usable &= other.usable;
+    }
+
+    fn has_proxy_hop(&self) -> bool {
+        self.legs
+            .iter()
+            .any(|leg| !relay::is_transparent_hop(&leg.proxy))
     }
 
     pub(super) fn exit(&self) -> &Arc<dyn Proxy> {
@@ -481,10 +504,13 @@ struct Pick {
     delay: Option<u16>,
 }
 
+type ConsiderPath<'a, 'graph> = dyn FnMut(&mut Search<'graph>, Path) -> Option<Pick> + 'a;
+
 pub(super) struct Search<'a> {
     graph: &'a Graph,
     candidate: &'a AppRouteCandidate,
-    policy: &'a Arc<ProbePolicy>,
+    policy: &'a ProbePolicy,
+    inherited_timeout: Duration,
     health: &'a HashMap<ProbeKey, Observation>,
     remaining: usize,
     transport_scope: usize,
@@ -495,7 +521,8 @@ impl<'a> Search<'a> {
     pub(super) fn new(
         graph: &'a Graph,
         candidate: &'a AppRouteCandidate,
-        policy: &'a Arc<ProbePolicy>,
+        policy: &'a ProbePolicy,
+        inherited_timeout: Duration,
         health: &'a HashMap<ProbeKey, Observation>,
         transport_scope: usize,
     ) -> Self {
@@ -503,6 +530,7 @@ impl<'a> Search<'a> {
             graph,
             candidate,
             policy,
+            inherited_timeout,
             health,
             remaining: MAX_VISITS,
             matched: false,
@@ -511,16 +539,45 @@ impl<'a> Search<'a> {
     }
 
     pub(super) fn select(&mut self, metadata: &Metadata) -> Option<Path> {
-        self.choose(0, metadata, true, MAX_DEPTH)
-            .map(|pick| pick.path)
+        self.visit(0, metadata, true, MAX_DEPTH, &mut |search, path| {
+            search.evaluate(metadata, path)
+        })
+        .map(|pick| pick.path)
     }
 
-    fn choose(
+    fn evaluate(&mut self, metadata: &Metadata, path: Path) -> Option<Pick> {
+        if !self.candidate.matches(path.exit().as_ref()) {
+            return None;
+        }
+        self.matched = true;
+        if !path.usable || (metadata.network == Network::Udp && !path.supports_udp()) {
+            return None;
+        }
+        let health = if self.health.is_empty() {
+            None
+        } else {
+            self.health.get(
+                &self
+                    .candidate
+                    .key(self.policy, self.inherited_timeout, &path),
+            )
+        };
+        if health.is_some_and(|state| state.excluded) {
+            return None;
+        }
+        Some(Pick {
+            path,
+            delay: health.and_then(|state| state.delay),
+        })
+    }
+
+    fn visit(
         &mut self,
         index: usize,
         metadata: &Metadata,
         exit: bool,
         depth: usize,
+        consider: &mut ConsiderPath<'_, 'a>,
     ) -> Option<Pick> {
         if depth == 0 || self.remaining == 0 {
             return None;
@@ -528,31 +585,13 @@ impl<'a> Search<'a> {
         self.remaining -= 1;
         let node = &self.graph.nodes[index];
         if selectable(node.proxy.adapter_type()) {
-            return self.group(index, metadata, exit, depth - 1);
+            return self.group(index, metadata, exit, depth - 1, consider);
         }
-        let path = self.path(index, metadata, depth - 1)?;
-        if exit {
-            if !self.candidate.matches(path.exit().as_ref()) {
-                return None;
-            }
-            self.matched = true;
-            if metadata.network == Network::Udp && !path.supports_udp() {
-                return None;
-            }
-            let health = if self.health.is_empty() {
-                None
-            } else {
-                self.health.get(&self.candidate.key(self.policy, &path))
-            };
-            if health.is_some_and(|state| state.excluded) {
-                return None;
-            }
-            return Some(Pick {
-                path,
-                delay: health.and_then(|state| state.delay),
-            });
+        if node.proxy.adapter_type() == AdapterType::Relay {
+            return self.relay(index, metadata, exit, depth - 1, consider);
         }
-        Some(Pick { path, delay: None })
+        let path = self.leaf(index, metadata, depth - 1);
+        consider(self, path)
     }
 
     fn group(
@@ -561,6 +600,7 @@ impl<'a> Search<'a> {
         metadata: &Metadata,
         exit: bool,
         depth: usize,
+        consider: &mut ConsiderPath<'_, 'a>,
     ) -> Option<Pick> {
         let node = &self.graph.nodes[index];
         let group = Arc::clone(&node.proxy);
@@ -585,8 +625,12 @@ impl<'a> Search<'a> {
         if manual && !node.members.is_empty() {
             preferred = Some(preferred.unwrap_or(0));
         }
-        let mut picked =
-            preferred.and_then(|pos| self.choose(node.members[pos], metadata, exit, depth));
+        let mut member_path = |search: &mut Self, mut path: Path| {
+            path.groups.push(Arc::clone(&group));
+            consider(search, path)
+        };
+        let mut picked = preferred
+            .and_then(|pos| self.visit(node.members[pos], metadata, exit, depth, &mut member_path));
         if picked.is_none() && !manual {
             let candidates = node
                 .members
@@ -594,7 +638,7 @@ impl<'a> Search<'a> {
                 .enumerate()
                 .filter_map(|(pos, &member)| {
                     (Some(pos) != preferred)
-                        .then(|| self.choose(member, metadata, exit, depth))
+                        .then(|| self.visit(member, metadata, exit, depth, &mut member_path))
                         .flatten()
                 });
             picked = match kind {
@@ -613,44 +657,103 @@ impl<'a> Search<'a> {
                 _ => candidates.take(1).next(),
             };
         }
-        let mut picked = picked?;
-        if exit
-            && metadata.network == Network::Udp
-            && group
-                .app_route_source_options()
-                .is_some_and(|options| options.disable_udp)
-        {
-            return None;
-        }
-        picked.path.groups.push(group);
-        Some(picked)
+        picked
     }
 
-    fn path(&mut self, index: usize, metadata: &Metadata, depth: usize) -> Option<Path> {
+    fn relay(
+        &mut self,
+        index: usize,
+        metadata: &Metadata,
+        exit: bool,
+        depth: usize,
+        consider: &mut ConsiderPath<'_, 'a>,
+    ) -> Option<Pick> {
         let node = &self.graph.nodes[index];
-        if node.proxy.adapter_type() == AdapterType::Relay {
-            let mut legs = Vec::new();
-            let mut groups = Vec::new();
-            for &member in &node.members {
-                let pick = self.choose(member, metadata, false, depth)?;
-                legs.extend(pick.path.legs);
-                groups.extend(pick.path.groups);
-            }
-            if legs.len() < 2
-                || legs.iter().any(|leg| {
-                    leg.proxy.addr().is_empty() && !relay::is_transparent_hop(&leg.proxy)
-                })
-            {
+        let mut complete = |search: &mut Self, mut path: Path| {
+            path.usable &= path.legs.len() >= 2
+                && path.legs.iter().all(|leg| {
+                    !leg.proxy.addr().is_empty() || relay::is_transparent_hop(&leg.proxy)
+                });
+            path.groups.push(Arc::clone(&node.proxy));
+            if path.legs.is_empty() {
                 return None;
             }
-            groups.push(Arc::clone(&node.proxy));
-            return Some(Path {
-                legs,
-                groups,
-                transport_scope: self.transport_scope,
-                probe: metadata.is_internal(),
-            });
+            consider(search, path)
+        };
+        if !exit {
+            let path = self.relay_prefix(&node.members, metadata, depth);
+            return complete(self, path);
         }
+        let tail = Path::empty(self.transport_scope, metadata.is_internal());
+        self.relay_exit(&node.members, metadata, depth, tail, &mut complete)
+    }
+
+    fn relay_exit(
+        &mut self,
+        members: &[usize],
+        metadata: &Metadata,
+        depth: usize,
+        mut tail: Path,
+        consider: &mut ConsiderPath<'_, 'a>,
+    ) -> Option<Pick> {
+        let split = members
+            .iter()
+            .rposition(|&i| !relay::is_transparent_hop(&self.graph.nodes[i].proxy))
+            .map_or(1, |pos| pos + 1)
+            .min(members.len());
+        let (through_exit, transparent_tail) = members.split_at(split);
+        let (&last, prefix) = through_exit.split_last()?;
+        if !transparent_tail.is_empty() {
+            let mut suffix = self.relay_prefix(transparent_tail, metadata, depth);
+            suffix.append(tail);
+            tail = suffix;
+        }
+        // Try the last real hop's alternatives with the same frozen transit
+        // path. If a choice is transparent, the actual exit is earlier.
+        let mut leading = None;
+        self.visit(last, metadata, true, depth, &mut |search, mut path| {
+            let carries_exit = path.has_proxy_hop();
+            path.append(tail.clone());
+            if prefix.is_empty() {
+                return consider(search, path);
+            }
+            if !carries_exit {
+                return search.relay_exit(prefix, metadata, depth - 1, path, consider);
+            }
+            let mut full = leading
+                .get_or_insert_with(|| search.relay_prefix(prefix, metadata, depth))
+                .clone();
+            full.append(path);
+            consider(search, full)
+        })
+    }
+
+    fn relay_prefix(&mut self, members: &[usize], metadata: &Metadata, depth: usize) -> Path {
+        let mut prefix = Path::empty(self.transport_scope, metadata.is_internal());
+        for &member in members {
+            let Some(path) = self.transit(member, metadata, depth) else {
+                prefix.usable = false;
+                break;
+            };
+            prefix.append(path);
+        }
+        prefix
+    }
+
+    fn transit(&mut self, index: usize, metadata: &Metadata, depth: usize) -> Option<Path> {
+        self.visit(index, metadata, false, depth, &mut |_, path| {
+            path.usable.then_some(Pick { path, delay: None })
+        })
+        .map(|pick| pick.path)
+    }
+
+    fn leaf(&mut self, index: usize, metadata: &Metadata, depth: usize) -> Path {
+        let node = &self.graph.nodes[index];
+        let mut path = Path::leaf(
+            Arc::clone(&node.proxy),
+            self.transport_scope,
+            metadata.is_internal(),
+        );
         if !node.proxy.app_route_available()
             || matches!(
                 node.proxy.adapter_type(),
@@ -660,16 +763,9 @@ impl<'a> Search<'a> {
                     | AdapterType::PassRule
             )
         {
-            if self.candidate.matches(node.proxy.as_ref()) {
-                self.matched = true;
-            }
-            return None;
+            path.usable = false;
+            return path;
         }
-        let mut path = Path::leaf(
-            Arc::clone(&node.proxy),
-            self.transport_scope,
-            metadata.is_internal(),
-        );
         if let Some((name, front)) = &node.front {
             let front_meta = if node
                 .proxy
@@ -680,49 +776,26 @@ impl<'a> Search<'a> {
             } else {
                 relay::metadata_for_proxy(&node.proxy, metadata.is_internal())
             };
-            let picked = self.choose(*front, &front_meta, false, depth)?;
-            path.legs[0].front = Some((name.clone(), Arc::new(BoundFront(picked.path))));
+            if let Some(front) = self.transit(*front, &front_meta, depth) {
+                path.legs[0].front = Some((name.clone(), Arc::new(BoundFront(front))));
+            } else {
+                path.usable = false;
+            }
         }
-        Some(path)
+        path
     }
 
     pub(super) fn probes(&mut self, metadata: &Metadata) -> Vec<Path> {
         let mut found = Vec::new();
-        let mut seen = HashSet::new();
-        let mut pending = vec![(0, MAX_DEPTH)];
-        while let Some((index, depth)) = pending.pop() {
-            if depth == 0 || !seen.insert(index) {
-                continue;
+        self.visit(0, metadata, true, MAX_DEPTH, &mut |search, path| {
+            if path.usable
+                && path.exit().adapter_type() != AdapterType::Direct
+                && search.candidate.matches(path.exit().as_ref())
+            {
+                found.push(path);
             }
-            let node = &self.graph.nodes[index];
-            if selectable(node.proxy.adapter_type()) {
-                if node.proxy.adapter_type() == AdapterType::Selector
-                    && self.candidate.keyword.is_empty()
-                {
-                    let selected = node
-                        .proxy
-                        .as_any()
-                        .and_then(|any| any.downcast_ref::<SelectorGroup>())
-                        .and_then(SelectorGroup::selected_name);
-                    let member = selected
-                        .and_then(|name| {
-                            node.members
-                                .iter()
-                                .find(|&&i| self.graph.nodes[i].proxy.name() == name)
-                        })
-                        .or_else(|| node.members.first());
-                    pending.extend(member.map(|&i| (i, depth - 1)));
-                } else {
-                    pending.extend(node.members.iter().rev().map(|&i| (i, depth - 1)));
-                }
-            } else if let Some(path) = self.path(index, metadata, depth - 1) {
-                if path.exit().adapter_type() != AdapterType::Direct
-                    && self.candidate.matches(path.exit().as_ref())
-                {
-                    found.push(path);
-                }
-            }
-        }
+            None
+        });
         found
     }
 }

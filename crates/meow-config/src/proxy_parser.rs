@@ -3415,11 +3415,7 @@ fn parse_proxy_group_inner(
         .map(|(name, slot)| (SmolStr::new(name), slot))
         .unzip();
     let app_route_source_options = AppRouteSourceOptions {
-        name_prefix: config
-            .source_name_prefix
-            .as_deref()
-            .unwrap_or_default()
-            .into(),
+        name_prefix: config.source_name_prefix.as_deref().map(Into::into),
         disable_udp: config.disable_udp.unwrap_or(false),
         providers: if config.group_type == "relay" {
             Vec::new()
@@ -3579,8 +3575,11 @@ fn parse_app_route(
                     .and_then(|map| map.get(name))
                     .map_or("", String::as_str);
                 candidates.push(
-                    AppRouteCandidate::new(Arc::clone(proxy), keyword)
-                        .with_source_id(source_ids.and_then(|ids| ids.get(name).copied())),
+                    AppRouteCandidate::new(Arc::clone(proxy), keyword).with_source_id(
+                        source_ids
+                            .and_then(|ids| ids.get(name))
+                            .map(crate::raw::RawAppRouteSourceId::profile_id),
+                    ),
                 );
             }
         } else if strict {

@@ -81,6 +81,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
     // missed-tick probe storm right after system suspend.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_probed_generation = 0;
+    let mut last_app_group: Option<Weak<dyn Proxy>> = None;
 
     if spec.lazy {
         ticker.tick().await;
@@ -108,6 +109,19 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         };
+        let app = group
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>());
+        if app.is_some() {
+            let current = Arc::downgrade(&group);
+            if !last_app_group
+                .as_ref()
+                .is_some_and(|previous| previous.ptr_eq(&current))
+            {
+                last_app_group = Some(current);
+                last_probed_generation = 0;
+            }
+        }
         let generation = group.usage_generation();
         if !should_probe(spec.lazy, generation, last_probed_generation) {
             debug!(
@@ -116,12 +130,9 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         }
-        if let Some(app) = group
-            .as_any()
-            .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>())
-        {
+        if let Some(app) = app {
             let (accepted, total) = app.probe(Duration::from_millis(spec.timeout_ms)).await;
-            if total > 0 {
+            if accepted > 0 {
                 last_probed_generation = generation;
             }
             info!(
@@ -601,12 +612,12 @@ mod tests {
 
     impl meow_common::ProxyConn for Canned204Conn {}
 
-    /// Leaf `Proxy` whose `dial_tcp` always succeeds and counts every dial,
-    /// so tests can tell probe dials apart from group-use dials.
+    /// Fake peer with a dial counter and a switchable probe timeout.
     struct ProbeMock {
         name: String,
         health: meow_common::ProxyHealth,
         dials: std::sync::atomic::AtomicUsize,
+        timeout: std::sync::atomic::AtomicBool,
     }
 
     impl ProbeMock {
@@ -615,6 +626,7 @@ mod tests {
                 name: name.to_string(),
                 health: meow_common::ProxyHealth::new(),
                 dials: std::sync::atomic::AtomicUsize::new(0),
+                timeout: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -647,6 +659,9 @@ mod tests {
         ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
             self.dials
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.timeout.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
             Ok(Box::new(Canned204Conn::new()))
         }
 
@@ -781,6 +796,109 @@ mod tests {
         assert_eq!(route.current().as_deref(), Some("HK New"));
         assert_eq!(old.dials(), old_dials);
         assert_eq!(source.current().as_deref(), Some("Tokyo"));
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn app_route_lazy_retries_until_a_failed_sweep_recovers() {
+        use meow_proxy::{AppRouteCandidate, AppRouteGroup, RouteReason};
+        use std::sync::atomic::Ordering;
+
+        let tunnel = stub_tunnel();
+        let leaf = ProbeMock::named("HK");
+        let builtins = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        let route = Arc::new(AppRouteGroup::new(
+            "app",
+            vec![AppRouteCandidate::new(
+                Arc::clone(&leaf) as Arc<dyn Proxy>,
+                "HK",
+            )],
+            Arc::clone(&builtins.proxies["REJECT"]),
+            "http://probe.test/204".into(),
+            "204".into(),
+            Default::default(),
+        ));
+        tunnel.update_proxies(
+            HashMap::from([("app".into(), Arc::clone(&route) as Arc<dyn Proxy>)]),
+            Default::default(),
+        );
+        let task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            HealthCheckSpec {
+                group_name: "app".into(),
+                url: "http://probe.test/204".into(),
+                interval_secs: 1,
+                timeout_ms: 100,
+                lazy: true,
+            },
+        ));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(leaf.dials(), 0);
+
+        leaf.timeout.store(true, Ordering::Relaxed);
+        let flow = route.prepare_connection(&Metadata::default()).unwrap();
+        assert_eq!(flow.prepared_chain().unwrap()[0].as_ref(), "HK");
+        until(Duration::from_secs(4), || {
+            route.snapshot(&Metadata::default()).reason == RouteReason::Unhealthy
+        })
+        .await;
+
+        leaf.timeout.store(false, Ordering::Relaxed);
+        until(Duration::from_secs(2), || {
+            route.snapshot(&Metadata::default()).reason == RouteReason::Selected
+        })
+        .await;
+        let accepted = leaf.dials();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            leaf.dials(),
+            accepted,
+            "an idle recovered route stops probing"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn app_route_lazy_scheduler_probes_the_first_use_after_rebuild() {
+        use meow_proxy::{AppRouteCandidate, AppRouteGroup};
+
+        let tunnel = stub_tunnel();
+        let builtins = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        let apply = |leaf: &Arc<ProbeMock>| {
+            let route = Arc::new(AppRouteGroup::new(
+                "app",
+                vec![AppRouteCandidate::new(Arc::<ProbeMock>::clone(leaf), "HK")],
+                Arc::clone(&builtins.proxies["REJECT"]),
+                "http://probe.test/204".into(),
+                "204".into(),
+                Default::default(),
+            ));
+            tunnel.update_routing(
+                HashMap::from([("app".into(), Arc::clone(&route) as Arc<dyn Proxy>)]),
+                Vec::new(),
+                Default::default(),
+            );
+            route
+        };
+        let original = ProbeMock::named("HK old");
+        let prior = apply(&original);
+        let task = tokio::spawn(run_health_check_loop(
+            Arc::downgrade(tunnel.inner()),
+            HealthCheckSpec {
+                group_name: "app".into(),
+                url: "http://probe.test/204".into(),
+                interval_secs: 1,
+                timeout_ms: 100,
+                lazy: true,
+            },
+        ));
+        prior.prepare_connection(&Metadata::default()).unwrap();
+        until(Duration::from_secs(2), || original.dials() == 1).await;
+
+        let replacement = ProbeMock::named("HK new");
+        let next = apply(&replacement);
+        next.prepare_connection(&Metadata::default()).unwrap();
+        until(Duration::from_secs(2), || replacement.dials() == 1).await;
         task.abort();
     }
 

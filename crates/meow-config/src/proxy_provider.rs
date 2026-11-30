@@ -1294,6 +1294,16 @@ impl ProxyProvider {
                 None,
             );
         }
+        let local_name = meow_common::adapter::flclash_namespace(&self.name)
+            .filter(|(_, prefix)| self.additional_prefix.starts_with(prefix))
+            .filter(|_| {
+                !matches!(
+                    dialer_name,
+                    "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
+                ) && meow_common::adapter::flclash_namespace(dialer_name).is_none()
+            })
+            .map(|(_, prefix)| format!("{prefix}{dialer_name}"));
+        let dialer_name = local_name.as_deref().unwrap_or(dialer_name);
         if dialer_name == raw_name {
             return Err("`dialer-proxy` points to the node itself".to_string());
         }

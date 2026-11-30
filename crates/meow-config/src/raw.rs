@@ -555,6 +555,24 @@ pub struct RawFallbackFilter {
     pub domain: Option<Vec<String>>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum RawAppRouteSourceId {
+    Decimal(String),
+    LegacySigned(i64),
+    LegacyUnsigned(u64),
+}
+
+impl RawAppRouteSourceId {
+    pub(crate) fn profile_id(&self) -> smol_str::SmolStr {
+        match self {
+            Self::Decimal(id) => id.as_str().into(),
+            Self::LegacySigned(id) => id.to_string().into(),
+            Self::LegacyUnsigned(id) => id.to_string().into(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawProxyGroup {
@@ -597,7 +615,7 @@ pub struct RawProxyGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_name_contains: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_route_source_ids: Option<HashMap<String, i64>>,
+    pub app_route_source_ids: Option<HashMap<String, RawAppRouteSourceId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_fallback: Option<String>,
     /// mihomo `hidden:` — asks GUIs to leave the group out of their group

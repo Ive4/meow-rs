@@ -2729,15 +2729,25 @@ fn build_proxy_layer(
         global_auto_created,
     )?;
 
+    let qualified_group = raw_groups
+        .iter()
+        .find(|group| {
+            meow_common::adapter::flclash_namespace(&group.name)
+                .is_some_and(|(_, prefix)| group.source_name_prefix.as_deref() == Some(prefix))
+        })
+        .map(|group| group.name.as_str());
     for proxy in proxies.values() {
         if let Some(route) = proxy
             .as_any()
             .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>())
         {
             route
-                .validate_sources(&proxies)
+                .validate_sources(&proxies, qualified_group)
                 .map_err(anyhow::Error::msg)?;
-            route.bind_registry(registry);
+            route.bind_generation(
+                registry,
+                std::time::Duration::from_millis(raw.default_delay_timeout()),
+            );
         }
     }
 

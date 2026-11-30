@@ -231,7 +231,8 @@ pub struct GroupDisplay {
 #[derive(Clone, Debug, Default)]
 pub struct AppRouteSourceOptions {
     /// Prefix added by profile fusion to this group's outbound names.
-    pub name_prefix: Box<str>,
+    /// An explicit empty prefix keeps the source's literal names.
+    pub name_prefix: Option<Box<str>>,
     /// Exclude this group from application-route UDP selection.
     pub disable_udp: bool,
     /// Actual providers backing the group's live slots, even while empty.
@@ -239,6 +240,21 @@ pub struct AppRouteSourceOptions {
     pub probe_url: Option<Box<str>>,
     pub expected_status: Option<Box<str>>,
     pub timeout_ms: Option<u64>,
+}
+
+pub fn is_decimal_profile_id(id: &str) -> bool {
+    let digits = id.strip_prefix('-').unwrap_or(id);
+    !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+/// Return the profile ID and complete fusion prefix without normalizing digits.
+pub fn flclash_namespace(name: &str) -> Option<(&str, &str)> {
+    const MARKER: &str = "flclash-";
+    let rest = name.strip_prefix(MARKER)?;
+    let start = usize::from(rest.starts_with('-'));
+    let end = rest[start..].find('-')? + start;
+    let id = &rest[..end];
+    is_decimal_profile_id(id).then_some((id, &name[..MARKER.len() + end + 1]))
 }
 
 /// Config identity of a parsed outbound. A provider carries the incarnation

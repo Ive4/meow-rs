@@ -5,8 +5,8 @@ use meow_common::{
 };
 use meow_config::proxy_parser::{parse_proxy_group, WrappedProxy};
 use meow_proxy::{
-    AppRouteCandidate, AppRouteGroup, LbStrategy, LoadBalanceGroup, RelayGroup, RouteReason,
-    SelectorGroup, StreamConn,
+    AppRouteCandidate, AppRouteGroup, FallbackGroup, LbStrategy, LoadBalanceGroup, RelayGroup,
+    RouteReason, SelectorGroup, StreamConn,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -608,6 +608,90 @@ rules: ['MATCH,Application']
 }
 
 #[tokio::test]
+async fn app_route_explicit_literal_scope_keeps_qualified_looking_group_and_provider_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("profile.yaml");
+    std::fs::write(
+        temp.path().join("nodes.yaml"),
+        "proxies: [{name: flclash-90-HK, type: socks5, server: 127.0.0.1, port: 1080}]",
+    )
+    .unwrap();
+    std::fs::write(
+        &profile,
+        r#"
+strict: true
+dns: {enable: false}
+proxy-providers:
+  flclash-80-pool:
+    type: file
+    path: ./nodes.yaml
+proxy-groups:
+  - {name: flclash-70-Auto, type: select, use: [flclash-80-pool], source-name-prefix: ''}
+  - name: Application
+    type: app-route
+    proxies: [flclash-70-Auto]
+    app-route-source-ids: {flclash-70-Auto: '0001'}
+    node-name-contains: {flclash-70-Auto: flclash-90}
+rules: ['MATCH,Application']
+"#,
+    )
+    .unwrap();
+    let config = meow_config::load_config(profile.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        app_route(config.proxies["Application"].as_ref())
+            .snapshot(&Metadata::default())
+            .selected_node
+            .as_deref(),
+        Some("flclash-90-HK")
+    );
+}
+
+#[tokio::test]
+async fn app_route_explicit_literal_scope_rejects_a_group_with_another_owner() {
+    let error = meow_config::load_config_from_str(
+        r#"
+strict: true
+dns: {enable: false}
+proxy-groups:
+  - {name: flclash-80-Other, type: select, proxies: [DIRECT], source-name-prefix: flclash-80-}
+  - {name: flclash-70-Auto, type: select, proxies: [flclash-80-Other], source-name-prefix: ''}
+  - name: Application
+    type: app-route
+    proxies: [flclash-70-Auto]
+    app-route-source-ids: {flclash-70-Auto: '0001'}
+rules: ['MATCH,Application']
+"#,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("flclash-80-Other"), "{error:#}");
+}
+
+#[tokio::test]
+async fn app_route_literal_scope_cannot_hide_a_foreign_outbound_in_a_fused_config() {
+    let error = meow_config::load_config_from_str(
+        r#"
+strict: true
+dns: {enable: false}
+proxies:
+  - {name: flclash-80-HK, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: flclash-80-Other, type: select, proxies: [flclash-80-HK], source-name-prefix: flclash-80-}
+  - {name: Auto, type: select, proxies: [flclash-80-HK], source-name-prefix: ''}
+  - {name: Application, type: app-route, proxies: [Auto], app-route-source-ids: {Auto: '42'}}
+rules: ['MATCH,Application']
+"#,
+    )
+    .await
+    .err()
+    .expect("a literal source must not make another profile's outbound eligible");
+    assert!(error.to_string().contains("flclash-80-Other"), "{error:#}");
+}
+
+#[tokio::test]
 async fn app_route_chained_transport_reuses_only_the_same_pinned_path() {
     let config = meow_config::load_config_from_str(
         "
@@ -703,5 +787,59 @@ async fn app_route_relay_keyword_and_udp_use_the_exit_for_the_same_destination()
     assert_eq!(
         tcp_marker(route.dial_tcp(&tcp).await.unwrap().as_mut()).await,
         b'E'
+    );
+}
+
+#[tokio::test]
+async fn app_route_relay_dials_the_matching_fallback_before_a_transparent_tail() {
+    let builtins = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+    let front: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+        "front",
+        vec![Arc::clone(&builtins.proxies["DIRECT"]), peer("Front", b'F')],
+        LbStrategy::ConsistentHashing,
+    ));
+    let exit = Arc::new(FallbackGroup::new(
+        "exit",
+        vec![peer("Tokyo", b'T'), peer("HK", b'H')],
+    ));
+    let relay = Arc::new(RelayGroup::new(
+        "Relay",
+        vec![
+            Arc::clone(&front),
+            exit,
+            Arc::clone(&builtins.proxies["COMPATIBLE"]),
+        ],
+    ));
+    let route = AppRouteGroup::new(
+        "application",
+        vec![AppRouteCandidate::new(relay, "HK")],
+        Arc::clone(&builtins.proxies["REJECT"]),
+        "http://127.0.0.1/204".into(),
+        "204".into(),
+        Default::default(),
+    );
+    let destination = |front_name, network| {
+        (1..=200)
+            .map(|n| Metadata {
+                network,
+                host: format!("host-{n}.test").into(),
+                dst_port: 53,
+                ..Default::default()
+            })
+            .find(|meta| front.unwrap_proxy(meta, false).unwrap().name() == front_name)
+            .unwrap()
+    };
+    let tcp = destination("Front", Network::Tcp);
+    let udp = destination("DIRECT", Network::Udp);
+    for meta in [&tcp, &udp] {
+        assert_eq!(route.snapshot(meta).selected_node.as_deref(), Some("HK"));
+    }
+    assert_eq!(
+        tcp_marker(route.dial_tcp(&tcp).await.unwrap().as_mut()).await,
+        b'H'
+    );
+    assert_eq!(
+        udp_marker(route.dial_udp(&udp).await.unwrap().as_ref()).await,
+        b'H'
     );
 }
