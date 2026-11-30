@@ -106,6 +106,10 @@ full = [
 name = "meow"
 path = "src/main.rs"
 
+[[test]]
+name = "smux_singbox_integration"
+required-features = ["vless", "mux", "listener-mixed"]
+
 # cargo-machete false-positive: meow-proxy has no direct src imports but is
 # required here to forward protocol features (`ss`, `trojan`, `vless`, etc.)
 # to the proxy crate via the [features] table's `meow-proxy/<feat>` entries.
@@ -140,6 +144,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tokio-util = { workspace = true }
+yamux = { workspace = true }
+h2 = "0.4"
+http = { workspace = true }
+bytes = { workspace = true }
 tempfile = "3"
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }

@@ -2455,9 +2455,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "dashmap",
  "dhat",
+ "h2",
+ "http",
  "libc",
  "log",
  "maxminddb",
@@ -2476,11 +2479,13 @@ dependencies = [
  "smol_str",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "windows-service",
  "windows-sys 0.61.2",
+ "yamux",
 ]
 
 [[package]]
