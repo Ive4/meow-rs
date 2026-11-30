@@ -37,6 +37,39 @@ pub enum UrlTestError {
     Transport(String),
 }
 
+impl UrlTestError {
+    fn from_error(context: &str, error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut cause = Some(error);
+        while let Some(current) = cause {
+            if current
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+            {
+                return Self::Timeout;
+            }
+            cause = current.source();
+        }
+        Self::Transport(format!("{context}: {error}"))
+    }
+}
+
+pub(crate) fn probe_metadata(url: &str) -> Option<Metadata> {
+    ParsedUrl::parse(url).map(|parsed| parsed.metadata())
+}
+
+pub(crate) async fn isolated_url_test(
+    adapter: &dyn ProxyAdapter,
+    url: &str,
+    expected: Option<&str>,
+    timeout: Duration,
+) -> Result<u16, UrlTestError> {
+    let _permit = global_delay_probe_limiter()
+        .acquire()
+        .await
+        .expect("global delay probe semaphore is never closed");
+    url_test(adapter, url, expected, timeout).await
+}
+
 /// Probe a proxy by dialing the target, issuing an HTTP/1.1 `GET`, and
 /// reading the status line. Returns the total elapsed milliseconds on
 /// success (status within `expected`), otherwise a classified error.
@@ -74,13 +107,7 @@ pub async fn url_test(
     // `ConnType::Tunnel` today; `Metadata::internal` (#555) is the
     // explicit escape hatch `is_internal()` also honours, should a
     // tunnel inbound ever need to reuse the variant.
-    let metadata = meow_common::Metadata {
-        network: meow_common::Network::Tcp,
-        conn_type: meow_common::ConnType::Tunnel,
-        host: parsed.host.as_str().into(),
-        dst_port: parsed.port,
-        ..Default::default()
-    };
+    let metadata = parsed.metadata();
 
     let fut = probe_once(adapter, metadata, parsed, ranges);
     match tokio::time::timeout(timeout, fut).await {
@@ -92,11 +119,11 @@ pub async fn url_test(
             debug!("{} URL test: {}ms", adapter.name(), delay);
             Ok(delay)
         }
-        Ok(Err(e)) => {
+        Ok(Err(UrlTestError::Transport(e))) => {
             warn!("{} URL test transport error: {}", adapter.name(), e);
             Err(UrlTestError::Transport(e))
         }
-        Err(_) => {
+        Ok(Err(UrlTestError::Timeout)) | Err(_) => {
             warn!("{} URL test timeout after {:?}", adapter.name(), timeout);
             Err(UrlTestError::Timeout)
         }
@@ -113,12 +140,7 @@ pub async fn probe_and_record(
     expected: Option<&str>,
     timeout: Duration,
 ) -> Result<u16, UrlTestError> {
-    let _permit = global_delay_probe_limiter()
-        .acquire()
-        .await
-        .expect("global delay probe semaphore is never closed");
-    let adapter: &dyn ProxyAdapter = proxy.as_ref();
-    let result = url_test(adapter, url, expected, timeout).await;
+    let result = isolated_url_test(proxy.as_ref(), url, expected, timeout).await;
     match &result {
         Ok(d) => proxy.health().record_delay(*d),
         Err(_) => proxy.health().record_delay(0),
@@ -849,22 +871,22 @@ async fn probe_once(
     metadata: meow_common::Metadata,
     parsed: ParsedUrl,
     ranges: Vec<(u16, u16)>,
-) -> Result<(), String> {
+) -> Result<(), UrlTestError> {
     let conn = adapter
         .dial_tcp(&metadata)
         .await
-        .map_err(|e| format!("dial: {e}"))?;
+        .map_err(|e| UrlTestError::from_error("dial", &e))?;
 
     if parsed.https {
         // Same TlsLayer the proxies dial with (BoringSSL by default). Both
         // backends memoise the TLS context per (alpn, skip_cert_verify), so
         // building a layer per probe is a hash lookup, not a root-store clone.
         let tls = TlsLayer::new(&TlsConfig::new(parsed.host.to_string()))
-            .map_err(|e| format!("tls sni: {e}"))?;
+            .map_err(|e| UrlTestError::from_error("tls sni", &e))?;
         let tls = tls
             .connect(Box::new(conn))
             .await
-            .map_err(|e| format!("tls: {e}"))?;
+            .map_err(|e| UrlTestError::from_error("tls", &e))?;
         send_get_and_check(tls, &parsed, &ranges).await
     } else {
         send_get_and_check(conn, &parsed, &ranges).await
@@ -875,7 +897,7 @@ async fn send_get_and_check<S>(
     mut stream: S,
     parsed: &ParsedUrl,
     ranges: &[(u16, u16)],
-) -> Result<(), String>
+) -> Result<(), UrlTestError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -905,25 +927,30 @@ where
             ver = env!("CARGO_PKG_VERSION"),
         )
     }
-    .map_err(|_| "request too large for buffer".to_string())?;
+    .map_err(|_| UrlTestError::Transport("request too large for buffer".into()))?;
     let remaining = cursor.len();
     let written = buf.len() - remaining;
     stream
         .write_all(&buf[..written])
         .await
-        .map_err(|e| format!("write: {e}"))?;
-    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
+        .map_err(|e| UrlTestError::from_error("write", &e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| UrlTestError::from_error("flush", &e))?;
 
     let status = read_status_line(&mut stream).await?;
     trace!(status, "url_test: received status");
     if ranges.iter().any(|(lo, hi)| status >= *lo && status <= *hi) {
         Ok(())
     } else {
-        Err(format!("unexpected status {status}"))
+        Err(UrlTestError::Transport(format!(
+            "unexpected status {status}"
+        )))
     }
 }
 
-async fn read_status_line<S>(stream: &mut S) -> Result<u16, String>
+async fn read_status_line<S>(stream: &mut S) -> Result<u16, UrlTestError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -934,9 +961,9 @@ where
         let n = stream
             .read(&mut byte)
             .await
-            .map_err(|e| format!("read: {e}"))?;
+            .map_err(|e| UrlTestError::from_error("read", &e))?;
         if n == 0 {
-            return Err("eof before status line".into());
+            return Err(UrlTestError::Transport("eof before status line".into()));
         }
         if len < buf.len() {
             buf[len] = byte[0];
@@ -946,19 +973,22 @@ where
             break;
         }
     }
-    let line = std::str::from_utf8(&buf[..len]).map_err(|_| "status line not utf-8".to_string())?;
+    let line = std::str::from_utf8(&buf[..len])
+        .map_err(|_| UrlTestError::Transport("status line not utf-8".into()))?;
     // HTTP/1.x status line: "HTTP/1.1 204 No Content\r\n"
     let mut parts = line.split_whitespace();
     let version = parts.next().unwrap_or("");
     if !version.starts_with("HTTP/") {
-        return Err(format!("malformed status line: {line:?}"));
+        return Err(UrlTestError::Transport(format!(
+            "malformed status line: {line:?}"
+        )));
     }
     let code_str = parts
         .next()
-        .ok_or_else(|| format!("missing status code: {line:?}"))?;
+        .ok_or_else(|| UrlTestError::Transport(format!("missing status code: {line:?}")))?;
     code_str
         .parse::<u16>()
-        .map_err(|_| format!("bad status code: {code_str:?}"))
+        .map_err(|_| UrlTestError::Transport(format!("bad status code: {code_str:?}")))
 }
 
 #[derive(Debug, Clone)]
@@ -970,6 +1000,16 @@ struct ParsedUrl {
 }
 
 impl ParsedUrl {
+    fn metadata(&self) -> Metadata {
+        Metadata {
+            network: meow_common::Network::Tcp,
+            conn_type: meow_common::ConnType::Tunnel,
+            host: self.host.clone(),
+            dst_port: self.port,
+            ..Default::default()
+        }
+    }
+
     fn parse(url: &str) -> Option<Self> {
         let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
             (true, r)

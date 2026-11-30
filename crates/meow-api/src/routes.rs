@@ -2734,11 +2734,32 @@ async fn get_group_delay(
     let Some(group) = route.proxies.get(name.as_str()).cloned() else {
         return msg_err(StatusCode::NOT_FOUND, "resource not found");
     };
+    if let Some(app) = group
+        .as_any()
+        .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>())
+    {
+        let timeout = match parse_delay_params(&params) {
+            Ok(t) => t,
+            Err(resp) => return *resp,
+        };
+        let result = app
+            .probe_preview(
+                params.url.as_deref().unwrap_or_default(),
+                params.expected.as_deref(),
+                timeout,
+            )
+            .await;
+        return if result.is_empty() {
+            msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout")
+        } else {
+            Json(result).into_response()
+        };
+    }
     // upstream: findProxyByName rejects non-groups with 404 for this route.
     // Resolved through the group rather than the proxies map so `use:` /
     // `include-all` provider members — which are not registry keys — are
     // probed and reported too (issue #543 item 1).
-    let Some(member_proxies) = group.health_check_proxies() else {
+    let Some(member_proxies) = group.member_proxies() else {
         return msg_err(StatusCode::NOT_FOUND, "resource not found");
     };
 

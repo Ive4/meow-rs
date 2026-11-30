@@ -170,6 +170,10 @@ pub trait TcpDialer: Send + Sync {
         false
     }
 
+    fn named_target(&self) -> Option<&DialerTarget> {
+        None
+    }
+
     /// UDP association to `remote` — mihomo's `dialer.ListenPacket`.
     ///
     /// A direct dialer binds a real socket; a proxy dialer asks its front
@@ -814,6 +818,12 @@ pub struct RegistryCell {
     traffic: RwLock<Option<Weak<dyn ProxyTrafficSource>>>,
 }
 
+impl RegistryCell {
+    pub(crate) fn snapshot(&self) -> Option<ProxySnapshot> {
+        self.proxies.read().clone()
+    }
+}
+
 /// The proxies built from one config, published when the build completes and
 /// consulted by name on every chained dial.
 ///
@@ -911,6 +921,9 @@ impl DialerTarget {
     /// back to a direct dial would leak past a chain the user configured for
     /// policy reasons.
     pub fn resolve(&self) -> Option<Arc<dyn Proxy>> {
+        if let Some(bound) = crate::group::app_route::bound_front(self.name()) {
+            return bound;
+        }
         self.registry.upgrade().and_then(|cell| {
             cell.proxies
                 .read()
@@ -922,6 +935,9 @@ impl DialerTarget {
     /// Where hops through this target count their bytes: `None` until a
     /// tunnel installs its statistics, and once it or the generation is gone.
     pub fn traffic(&self) -> Option<Arc<dyn ProxyTrafficSource>> {
+        if crate::group::app_route::probing() {
+            return None;
+        }
         let cell = self.registry.upgrade()?;
         let traffic = cell.traffic.read().as_ref().and_then(Weak::upgrade);
         traffic
@@ -977,7 +993,9 @@ impl NamedProxyDialer {
             .target
             .resolve()
             .ok_or_else(|| io::Error::other(self.target.missing_error()))?;
-        crate::group::dialled_through(&front);
+        if !crate::group::app_route::dial_is_bound() {
+            crate::group::dialled_through(&front);
+        }
         Ok(ProxyDialer::new(front).counting_into(self.target.traffic()))
     }
 
@@ -994,7 +1012,8 @@ impl NamedProxyDialer {
     /// outbound's only way out. A failure the group puts down to the
     /// server (see [`blame_front_hop`]) is the outbound's too.
     fn judge_front<T>(&self, result: &io::Result<T>) {
-        if result.is_err()
+        if !crate::group::app_route::dial_is_bound()
+            && result.is_err()
             && self.target.resolve().is_some_and(|front| {
                 blame_front_hop(&front) == Blame::Member && has_live_member(&front)
             })
@@ -1205,6 +1224,10 @@ impl NamedProxyDialer {
 
 #[async_trait]
 impl TcpDialer for NamedProxyDialer {
+    fn named_target(&self) -> Option<&DialerTarget> {
+        Some(&self.target)
+    }
+
     async fn dial(&self, host: &str, port: u16, internal: bool) -> io::Result<Box<dyn Stream>> {
         self.dial_inner(inner_dial_metadata(host, port, internal))
             .await

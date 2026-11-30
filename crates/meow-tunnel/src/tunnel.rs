@@ -541,7 +541,7 @@ impl TunnelInner {
                     route.rules.as_ref(),
                     &Self::target_probe(&route, match_metadata),
                 );
-                Some(self.materialize_rule_match(&route, result))
+                Some(self.materialize_rule_match(&route, result, metadata))
             }
         }
     }
@@ -575,8 +575,10 @@ impl TunnelInner {
             .compiled_rules
             .match_rules_lazy(metadata, route.rules.as_ref(), &probe)
         {
-            LazyMatchOutcome::Matched(m) => Some(self.materialize_rule_match(&route, Some(m))),
-            LazyMatchOutcome::NoMatch => Some(self.materialize_rule_match(&route, None)),
+            LazyMatchOutcome::Matched(m) => {
+                Some(self.materialize_rule_match(&route, Some(m), metadata))
+            }
+            LazyMatchOutcome::NoMatch => Some(self.materialize_rule_match(&route, None, metadata)),
             LazyMatchOutcome::NeedsEnrichment {
                 needs_ip,
                 needs_process,
@@ -631,7 +633,7 @@ impl TunnelInner {
                     route.rules.as_ref(),
                     &Self::target_probe(&route, metadata),
                 );
-                Some(self.materialize_rule_match(&route, result))
+                Some(self.materialize_rule_match(&route, result, metadata))
             }
         }
     }
@@ -654,6 +656,7 @@ impl TunnelInner {
         &self,
         route: &Arc<RouteTable>,
         result: Option<CompiledMatchResult<'_>>,
+        metadata: &Metadata,
     ) -> ResolvedTarget {
         match result {
             Some(m) => {
@@ -698,6 +701,19 @@ impl TunnelInner {
                         Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>
                     }
                 };
+                let prepared = proxy.prepare_connection(metadata);
+                if let Some(exit) = prepared
+                    .as_ref()
+                    .and_then(|plan| plan.unwrap_proxy(metadata, false))
+                {
+                    action = match exit.adapter_type() {
+                        AdapterType::Direct | AdapterType::Compatible => "DIRECT",
+                        AdapterType::Reject | AdapterType::RejectDrop | AdapterType::PassRule => {
+                            "REJECT"
+                        }
+                        _ => "PROXY",
+                    };
+                }
                 self.stats
                     .rule_match
                     .increment(m.rule_type.as_str(), action);
@@ -710,7 +726,7 @@ impl TunnelInner {
                 // `rule_type.as_str()` is a `&'static str` — wrap it
                 // inline without heap.
                 ResolvedTarget {
-                    adapter: proxy,
+                    adapter: prepared.unwrap_or(proxy),
                     rule_name: SmolStr::new_static(m.rule_type.as_str()),
                     rule_payload: SmolStr::from(m.rule_payload),
                     route: Arc::clone(route),
@@ -845,6 +861,9 @@ impl RouteTargetProbe<'_> {
         for _ in 0..MAX_UNWRAP_HOPS {
             if cur.adapter_type() == want {
                 return true;
+            }
+            if cur.adapter_type() == AdapterType::AppRoute {
+                return false;
             }
             match cur.unwrap_proxy(self.metadata, false) {
                 Some(next) => cur = next,
@@ -1102,7 +1121,11 @@ impl Tunnel {
         rules: Vec<Box<dyn Rule>>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
     ) {
-        drop(self.install_routing(Arc::new(RouteTable::new(proxies, rules, dialer_registry))));
+        drop(self.install_routing(
+            Arc::new(RouteTable::new(proxies, rules, dialer_registry)),
+            false,
+            None,
+        ));
         info!("Routing configuration updated");
     }
 
@@ -1126,15 +1149,7 @@ impl Tunnel {
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
     ) -> usize {
         let route = Arc::new(RouteTable::new(proxies, rules, dialer_registry));
-        let mut generation = self.inner.tcp_generation.write();
-        *generation = generation.checked_add(1).expect("TCP generation exhausted");
-        let closed = self.inner.stats.close_all_connections_counted();
-        let old = self.install_routing(route);
-        if let Some(mode) = mode {
-            self.set_mode(mode);
-        }
-        drop(generation);
-        // Releasing a large old rule set must not hold up TCP admission.
+        let (old, closed) = self.install_routing(route, true, mode);
         drop(old);
         info!("Routing configuration reloaded");
         closed
@@ -1212,22 +1227,60 @@ impl Tunnel {
         flush
     }
 
-    fn install_routing(&self, route: Arc<RouteTable>) -> Arc<RouteTable> {
+    fn install_routing(
+        &self,
+        route: Arc<RouteTable>,
+        cold: bool,
+        mode: Option<TunnelMode>,
+    ) -> (Arc<RouteTable>, usize) {
+        use meow_proxy::AppRouteGroup;
+
         let needs_ip = route.compiled_rules.needs_ip_resolution();
         let needs_process = route.compiled_rules.needs_process_lookup();
-        // Publish inside the write hold so registry and route table swap
-        // linearly — a concurrent installer can otherwise leave the registry
-        // naming proxies the live route map already dropped (issue #489
-        // review), matching the partial updaters above.
-        let mut current = self.inner.route.write();
-        self.publish_dialer_registry(&route);
-        self.inner
-            .needs_ip_resolution
-            .store(needs_ip, Ordering::Relaxed);
-        self.inner
-            .needs_process_lookup
-            .store(needs_process, Ordering::Relaxed);
-        std::mem::replace(&mut *current, route)
+        loop {
+            let previous = self.inner.route();
+            let handoffs: Vec<_> = route
+                .proxies
+                .iter()
+                .filter_map(|(name, next)| {
+                    let prior = previous.proxies.get(name)?;
+                    if Arc::ptr_eq(prior, next) {
+                        return None;
+                    }
+                    let next = next.as_any()?.downcast_ref::<AppRouteGroup>()?;
+                    let prior = prior.as_any()?.downcast_ref::<AppRouteGroup>()?;
+                    Some((next, prior, next.prepare_handoff(prior)))
+                })
+                .collect();
+
+            let mut generation = cold.then(|| self.inner.tcp_generation.write());
+            let mut current = self.inner.route.write();
+            if !Arc::ptr_eq(&current, &previous) {
+                continue;
+            }
+            let closed = if let Some(generation) = generation.as_mut() {
+                **generation = generation.checked_add(1).expect("TCP generation exhausted");
+                self.inner.stats.close_all_connections_counted()
+            } else {
+                0
+            };
+            for (next, prior, handoff) in handoffs {
+                next.install_handoff(prior, handoff);
+            }
+            self.publish_dialer_registry(&route);
+            self.inner
+                .needs_ip_resolution
+                .store(needs_ip, Ordering::Relaxed);
+            self.inner
+                .needs_process_lookup
+                .store(needs_process, Ordering::Relaxed);
+            let old = std::mem::replace(&mut *current, route);
+            drop(current);
+            if let Some(mode) = mode {
+                self.set_mode(mode);
+            }
+            return (old, closed);
+        }
     }
 
     pub fn statistics(&self) -> &Arc<Statistics> {

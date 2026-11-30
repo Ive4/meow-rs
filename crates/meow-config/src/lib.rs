@@ -2066,7 +2066,7 @@ pub(crate) fn unavailable_placeholder(
     reason: &str,
     declared: meow_common::AdapterType,
 ) -> Arc<dyn Proxy> {
-    Arc::new(proxy_parser::WrappedProxy::new(Box::new(
+    Arc::new(proxy_parser::WrappedProxy::unavailable(Box::new(
         meow_proxy::UnavailableAdapter::new(name, reason, declared),
     )))
 }
@@ -2728,6 +2728,18 @@ fn build_proxy_layer(
         &static_proxy_names,
         global_auto_created,
     )?;
+
+    for proxy in proxies.values() {
+        if let Some(route) = proxy
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>())
+        {
+            route
+                .validate_sources(&proxies)
+                .map_err(anyhow::Error::msg)?;
+            route.bind_registry(registry);
+        }
+    }
 
     seed_chain_owners(&dialer_edges, &proxies);
 

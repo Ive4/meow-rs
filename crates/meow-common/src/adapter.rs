@@ -170,6 +170,15 @@ pub trait ProxyAdapter: Send + Sync {
     fn unwrap_proxy(&self, _metadata: &Metadata, _touch: bool) -> Option<Arc<dyn Proxy>> {
         None
     }
+
+    /// Bind a flow whose route requires a single selection for dialing and accounting.
+    fn prepare_connection(&self, _metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
+        None
+    }
+
+    fn prepared_chain(&self) -> Option<&[Arc<str>]> {
+        None
+    }
     /// Drop every transport session this adapter caches across dials (mux
     /// session pools, a hysteria2 QUIC connection, pooled Snell/anytls
     /// sessions, a kcptun KCP session, …) so the next dial opens fresh
@@ -225,6 +234,39 @@ pub struct AppRouteSourceOptions {
     pub name_prefix: Box<str>,
     /// Exclude this group from application-route UDP selection.
     pub disable_udp: bool,
+    /// Actual providers backing the group's live slots, even while empty.
+    pub providers: Vec<smol_str::SmolStr>,
+    pub probe_url: Option<Box<str>>,
+    pub expected_status: Option<Box<str>>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Config identity of a parsed outbound. A provider carries the incarnation
+/// only between consecutive snapshots in which this definition is present.
+pub struct AppRouteNode {
+    pub provider: Option<smol_str::SmolStr>,
+    pub digest: [u8; 32],
+    incarnation: std::sync::atomic::AtomicUsize,
+}
+
+impl AppRouteNode {
+    pub fn new(provider: Option<&str>, digest: [u8; 32]) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self {
+            provider: provider.map(Into::into),
+            digest,
+            incarnation: std::sync::atomic::AtomicUsize::new(NEXT.fetch_add(1, Ordering::Relaxed)),
+        }
+    }
+
+    pub fn incarnation(&self) -> usize {
+        self.incarnation.load(Ordering::Relaxed)
+    }
+
+    pub fn retain_incarnation(&self, prior: &Self) {
+        self.incarnation
+            .store(prior.incarnation(), Ordering::Relaxed);
+    }
 }
 
 /// Shared live proxy list owned by a `ProxyProvider`.
@@ -280,12 +322,6 @@ pub trait Proxy: ProxyAdapter {
         None
     }
 
-    /// Members to probe. Application routes check the matching leaves in
-    /// each source group, including provider nodes, instead of group wrappers.
-    fn health_check_proxies(&self) -> Option<Vec<Arc<dyn Proxy>>> {
-        self.member_proxies()
-    }
-
     /// For group adapters: the name of the currently active member
     /// (selected/fastest/first-alive depending on group kind).
     fn current(&self) -> Option<String> {
@@ -315,6 +351,28 @@ pub trait Proxy: ProxyAdapter {
 
     fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
         None
+    }
+
+    fn app_route_node(&self) -> Option<&AppRouteNode> {
+        None
+    }
+
+    fn app_route_dialer(&self) -> Option<(&str, Option<Arc<dyn Proxy>>)> {
+        None
+    }
+
+    /// Give a planned named-dialer path its own transport sessions.
+    fn app_route_transport(
+        &self,
+        _front: Arc<dyn Proxy>,
+        _path: &[usize],
+        _probe: bool,
+    ) -> Result<Option<Arc<dyn ProxyAdapter>>> {
+        Ok(None)
+    }
+
+    fn app_route_available(&self) -> bool {
+        true
     }
 
     /// Record usage when an application route dials a leaf through this group.

@@ -3,6 +3,8 @@
 //! TCP/UDP relay, rule-matching dispatch, and connection statistics.
 //! [`Tunnel`] is the shared engine listeners hand connections to.
 
+#[cfg(test)]
+mod app_route_tests;
 pub mod health_check;
 pub mod match_engine;
 pub mod relay;

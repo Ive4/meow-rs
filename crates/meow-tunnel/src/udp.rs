@@ -128,6 +128,8 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        let bound = proxy.prepare_connection(metadata);
+        let proxy = bound.as_deref().unwrap_or(proxy);
         let counted = udp_leaf_counters(&self.stats, proxy, metadata);
         let conn = with_dial_timeout(proxy.name(), proxy.dial_udp(metadata)).await?;
         let Some(leaf) = counted else {

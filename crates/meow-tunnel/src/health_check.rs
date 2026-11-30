@@ -116,11 +116,25 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         }
+        if let Some(app) = group
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>())
+        {
+            let (accepted, total) = app.probe(Duration::from_millis(spec.timeout_ms)).await;
+            if total > 0 {
+                last_probed_generation = generation;
+            }
+            info!(
+                "health-check: {} — {accepted}/{total} application-route probes accepted",
+                spec.group_name
+            );
+            continue;
+        }
         // Resolve through the group, not the route table: `use:` /
         // `include-all` provider members are not registry keys, so a
         // name lookup found zero of them and a `use:`-only group woke
         // every interval to probe nothing (issue #543 item 1).
-        let Some(member_proxies) = group.health_check_proxies() else {
+        let Some(member_proxies) = group.member_proxies() else {
             continue;
         };
 
@@ -754,14 +768,16 @@ mod tests {
                 lazy: false,
             },
         ));
-        until(Duration::from_secs(3), || old.health.alive()).await;
+        until(Duration::from_secs(3), || old.dials() > 0).await;
+        assert!(!old.health.alive());
         assert_eq!(route.current().as_deref(), Some("HK Old"));
         assert_eq!(unmatched.dials(), 0);
 
         *slot.write() = vec![Arc::<ProbeMock>::clone(&new)];
-        assert_eq!(route.current().as_deref(), Some("REJECT"));
+        assert_eq!(route.current().as_deref(), Some("HK New"));
         let old_dials = old.dials();
-        until(Duration::from_secs(3), || new.health.alive()).await;
+        until(Duration::from_secs(3), || new.dials() > 0).await;
+        assert!(!new.health.alive());
         assert_eq!(route.current().as_deref(), Some("HK New"));
         assert_eq!(old.dials(), old_dials);
         assert_eq!(source.current().as_deref(), Some("Tokyo"));

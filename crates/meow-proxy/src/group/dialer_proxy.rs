@@ -165,6 +165,18 @@ impl ProxyAdapter for DialerProxyAdapter {
 }
 
 impl Proxy for DialerProxyAdapter {
+    fn app_route_node(&self) -> Option<&meow_common::adapter::AppRouteNode> {
+        self.inner.app_route_node()
+    }
+
+    fn app_route_dialer(&self) -> Option<(&str, Option<Arc<dyn Proxy>>)> {
+        Some((self.dialer.name(), self.dialer.resolve()))
+    }
+
+    fn app_route_available(&self) -> bool {
+        self.inner.app_route_available()
+    }
+
     fn alive(&self) -> bool {
         self.inner.alive()
     }

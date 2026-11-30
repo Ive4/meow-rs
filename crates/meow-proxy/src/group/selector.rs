@@ -149,6 +149,10 @@ impl SelectorGroup {
         None
     }
 
+    pub(super) fn selected_name(&self) -> Option<SmolStr> {
+        self.selected.read().clone()
+    }
+
     pub fn proxy_names(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .static_proxies

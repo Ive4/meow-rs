@@ -76,6 +76,7 @@ regex = { workspace = true }
 parking_lot = { workspace = true }
 hickory-proto = { workspace = true }
 smol_str = { workspace = true }
+sha2 = { workspace = true }
 url = "2"
 httparse = "1"
 # Optional: only compiled when the `external-ui-download` feature is enabled.

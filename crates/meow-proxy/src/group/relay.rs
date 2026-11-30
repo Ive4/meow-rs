@@ -43,6 +43,7 @@
 
 use super::dialer_proxy::DialerProxyAdapter;
 use async_trait::async_trait;
+use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::traffic::ProxyTraffic;
 use meow_common::{
     AdapterType, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
@@ -62,7 +63,7 @@ use tracing::debug;
 /// Note: `rfind(':')` is intentional — it correctly handles IPv6 literal
 /// addresses (e.g. `[2001:db8::1]:1080`) by splitting at the *last* colon,
 /// so the port is always the suffix after the rightmost colon.
-fn metadata_for_proxy(proxy: &Arc<dyn Proxy>, internal: bool) -> Metadata {
+pub(super) fn metadata_for_proxy(proxy: &Arc<dyn Proxy>, internal: bool) -> Metadata {
     let addr = proxy.addr();
     // IP literals land in `dst_ip` so the preceding hop encodes a typed
     // address (ATYP 1/4, SocksAddr::Ip) rather than a domain name that
@@ -110,7 +111,7 @@ fn metadata_for_proxy(proxy: &Arc<dyn Proxy>, internal: bool) -> Metadata {
 /// DIRECT and COMPATIBLE hops add nothing to a chain: they pass the
 /// preceding hop's stream through unchanged. Upstream `relay.go` drops
 /// `C.Direct`/`C.Compatible` from the chain for the same reason.
-fn is_transparent_hop(proxy: &Arc<dyn Proxy>) -> bool {
+pub(super) fn is_transparent_hop(proxy: &Arc<dyn Proxy>) -> bool {
     matches!(
         proxy.adapter_type(),
         AdapterType::Direct | AdapterType::Compatible
@@ -332,16 +333,26 @@ pub(crate) async fn relay_tcp(
     );
 
     let proxies = flatten_hops(proxies, final_target, true)?;
+    dial_resolved_tcp(&proxies, None, final_target, first_hop_traffic).await
+}
+
+pub(super) async fn dial_resolved_tcp(
+    proxies: &[Arc<dyn Proxy>],
+    first: Option<&dyn ProxyAdapter>,
+    final_target: &Metadata,
+    first_hop_traffic: Option<Arc<ProxyTraffic>>,
+) -> Result<Box<dyn ProxyConn>> {
     if proxies.len() < 2 {
         return Err(MeowError::Proxy(format!(
             "relay: chain resolved to fewer than 2 hops ({})",
             proxies.len()
         )));
     }
+    let first = first.unwrap_or_else(|| proxies[0].as_ref());
 
     // proxy[0]: real TCP connect; target = the next non-DIRECT proxy's
     // server:port, or the final destination if only DIRECT hops remain.
-    let meta = metadata_for_next_hop(&proxies, 1, final_target);
+    let meta = metadata_for_next_hop(proxies, 1, final_target);
     debug!(
         relay.hop = 0,
         relay.proxy = proxies[0].name(),
@@ -349,7 +360,7 @@ pub(crate) async fn relay_tcp(
         "relay: dial_tcp hop 0"
     );
     let mut conn: Box<dyn ProxyConn> =
-        proxies[0]
+        first
             .dial_tcp(&meta)
             .await
             .map_err(|e| MeowError::RelayHopFailed {
@@ -360,7 +371,7 @@ pub(crate) async fn relay_tcp(
 
     // proxy[1..N-2]: connect_over through the previous hop's stream.
     for i in 1..proxies.len() - 1 {
-        let meta = metadata_for_next_hop(&proxies, i + 1, final_target);
+        let meta = metadata_for_next_hop(proxies, i + 1, final_target);
         debug!(
             relay.hop = i,
             relay.proxy = proxies[i].name(),
@@ -403,7 +414,7 @@ pub(crate) async fn relay_tcp(
 /// sends the UDP. With one proxy hop, that hop is the exit. With two or
 /// more, UDP would have to be chained, which no adapter supports yet.
 /// Upstream `relay.go` makes the same split before `ListenPacketWithDialer`.
-fn udp_exit(hops: &[Arc<dyn Proxy>]) -> Option<&Arc<dyn Proxy>> {
+pub(super) fn udp_exit(hops: &[Arc<dyn Proxy>]) -> Option<&Arc<dyn Proxy>> {
     let mut proxied = hops.iter().filter(|hop| !is_transparent_hop(hop));
     match (proxied.next(), proxied.next()) {
         (None, _) => hops.first(),
@@ -425,7 +436,14 @@ async fn relay_udp(
     metadata: &Metadata,
 ) -> Result<Box<dyn ProxyPacketConn>> {
     let hops = flatten_hops(proxies, metadata, true)?;
-    let Some(exit) = udp_exit(&hops) else {
+    dial_resolved_udp(&hops, metadata).await
+}
+
+pub(super) async fn dial_resolved_udp(
+    hops: &[Arc<dyn Proxy>],
+    metadata: &Metadata,
+) -> Result<Box<dyn ProxyPacketConn>> {
+    let Some(exit) = udp_exit(hops) else {
         debug!(
             relay.hops = hops.len(),
             "relay: UDP across more than one proxy hop is not supported"
@@ -453,6 +471,7 @@ pub struct RelayGroup {
     proxies: Vec<Arc<dyn Proxy>>,
     health: ProxyHealth, // for API surface; relay has no self-health-check
     display: GroupDisplay,
+    app_route_source: AppRouteSourceOptions,
 }
 
 impl RelayGroup {
@@ -471,6 +490,7 @@ impl RelayGroup {
             proxies,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
+            app_route_source: AppRouteSourceOptions::default(),
         }
     }
 
@@ -479,6 +499,12 @@ impl RelayGroup {
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
+        self
+    }
+
+    #[must_use]
+    pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
+        self.app_route_source = options;
         self
     }
 }
@@ -586,6 +612,10 @@ impl Proxy for RelayGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
+    }
+
+    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
+        Some(&self.app_route_source)
     }
 }
 

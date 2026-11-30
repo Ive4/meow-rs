@@ -280,6 +280,12 @@ impl LoadBalanceGroup {
             }
         }
     }
+
+    pub(super) fn advance_app_route(&self) {
+        if matches!(self.strategy, LbStrategy::RoundRobin) {
+            self.counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// mihomo `getKey`: the consistent-hashing key derives from the

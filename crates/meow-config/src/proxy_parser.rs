@@ -1,9 +1,10 @@
 use async_trait::async_trait;
-use meow_common::adapter::AppRouteSourceOptions;
+use meow_common::adapter::{AppRouteNode, AppRouteSourceOptions};
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
+use meow_proxy::dialer::{DialerTarget, ProxyDialer, TcpDialer};
 #[cfg(feature = "ss")]
 use meow_proxy::ShadowsocksAdapter;
 #[cfg(feature = "trojan")]
@@ -14,8 +15,9 @@ use meow_proxy::{
 };
 #[cfg(feature = "vless")]
 use meow_proxy::{TransportChain, VlessAdapter, VlessFlow};
+use sha2::{Digest, Sha256};
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 fn required_port(
@@ -36,11 +38,66 @@ fn required_port(
 /// Wraps a ProxyAdapter to implement the full Proxy trait
 pub struct WrappedProxy {
     adapter: Box<dyn ProxyAdapter>,
+    route_node: Option<AppRouteNode>,
+    route_dialer: Option<DialerTarget>,
+    route_transport: Option<Box<ChainedRouteTransport>>,
+    available: bool,
 }
 
 impl WrappedProxy {
     pub fn new(adapter: Box<dyn ProxyAdapter>) -> Self {
-        Self { adapter }
+        Self {
+            adapter,
+            route_node: None,
+            route_dialer: None,
+            route_transport: None,
+            available: true,
+        }
+    }
+
+    pub(crate) fn unavailable(adapter: Box<dyn ProxyAdapter>) -> Self {
+        Self {
+            available: false,
+            ..Self::new(adapter)
+        }
+    }
+
+    fn from_config(
+        adapter: Box<dyn ProxyAdapter>,
+        config: &HashMap<String, serde_json::Value>,
+        ipv6: bool,
+        provider: Option<&str>,
+        dialer: &dyn TcpDialer,
+        effective_dialer: Option<&str>,
+    ) -> Self {
+        let route_dialer = dialer.named_target().cloned();
+        let route_transport = route_dialer.as_ref().map(|_| {
+            Box::new(ChainedRouteTransport {
+                config: config.clone(),
+                ipv6,
+                adapters: parking_lot::Mutex::new(VecDeque::new()),
+            })
+        });
+        let mut settings = serde_json::Value::Object(
+            config
+                .iter()
+                .filter(|(key, _)| key.as_str() != "dialer-proxy")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        settings.sort_all_objects();
+        let canonical =
+            serde_json::to_vec(&(settings, ipv6, effective_dialer, route_dialer.is_some()))
+                .expect("proxy settings are JSON");
+        Self {
+            route_node: Some(AppRouteNode::new(
+                provider,
+                Sha256::digest(canonical).into(),
+            )),
+            route_dialer,
+            route_transport,
+            ..Self::new(adapter)
+        }
     }
 }
 
@@ -82,6 +139,11 @@ impl ProxyAdapter for WrappedProxy {
     /// this wrapper, so the default no-op here would hide all their pools.
     fn reset_sessions(&self) {
         self.adapter.reset_sessions();
+        if let Some(transport) = &self.route_transport {
+            for (_, adapter) in &*transport.adapters.lock() {
+                adapter.reset_sessions();
+            }
+        }
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -90,6 +152,36 @@ impl ProxyAdapter for WrappedProxy {
 }
 
 impl Proxy for WrappedProxy {
+    fn app_route_node(&self) -> Option<&AppRouteNode> {
+        self.route_node.as_ref()
+    }
+
+    fn app_route_dialer(&self) -> Option<(&str, Option<Arc<dyn Proxy>>)> {
+        self.route_dialer
+            .as_ref()
+            .map(|target| (target.name(), target.resolve()))
+    }
+
+    fn app_route_transport(
+        &self,
+        front: Arc<dyn Proxy>,
+        path: &[usize],
+        probe: bool,
+    ) -> Result<Option<Arc<dyn ProxyAdapter>>> {
+        let Some((transport, dialer)) = self
+            .route_transport
+            .as_deref()
+            .zip(self.route_dialer.as_ref())
+        else {
+            return Ok(None);
+        };
+        transport.get_or_build(front, path, probe, dialer).map(Some)
+    }
+
+    fn app_route_available(&self) -> bool {
+        self.available
+    }
+
     fn alive(&self) -> bool {
         self.adapter.health().alive()
     }
@@ -104,6 +196,53 @@ impl Proxy for WrappedProxy {
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.adapter.health().delay_history()
+    }
+}
+
+type RoutedAdapter = (Box<[usize]>, Arc<dyn ProxyAdapter>);
+
+struct ChainedRouteTransport {
+    config: HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    adapters: parking_lot::Mutex<VecDeque<RoutedAdapter>>,
+}
+
+impl ChainedRouteTransport {
+    fn get_or_build(
+        &self,
+        front: Arc<dyn Proxy>,
+        path: &[usize],
+        probe: bool,
+        target: &DialerTarget,
+    ) -> Result<Arc<dyn ProxyAdapter>> {
+        let find = |adapters: &VecDeque<RoutedAdapter>| {
+            adapters
+                .iter()
+                .find(|(key, _)| key.as_ref() == path)
+                .map(|(_, adapter)| Arc::clone(adapter))
+        };
+        if let Some(adapter) = find(&self.adapters.lock()) {
+            return Ok(adapter);
+        }
+        let traffic = if probe { None } else { target.traffic() };
+        let dialer: Arc<dyn TcpDialer> = Arc::new(ProxyDialer::new(front).counting_into(traffic));
+        let adapter = Arc::from(
+            parse_proxy_adapter(&self.config, &dialer, self.ipv6)
+                .map_err(meow_common::MeowError::Proxy)?,
+        );
+        let mut adapters = self.adapters.lock();
+        if let Some(existing) = find(&adapters) {
+            return Ok(existing);
+        }
+        // Keep a bounded set of partitions for rotating fronts. In-flight
+        // flows own their streams and can outlive the cached adapter.
+        let evicted = (adapters.len() == 8)
+            .then(|| adapters.pop_front())
+            .flatten();
+        adapters.push_back((path.into(), Arc::clone(&adapter)));
+        drop(adapters);
+        drop(evicted);
+        Ok(adapter)
     }
 }
 
@@ -219,6 +358,17 @@ pub fn parse_proxy_provider_node(
     allow_external_plugin: bool,
     dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
+    parse_proxy_provider_node_with_origin(config, ipv6, allow_external_plugin, dialer, None, None)
+}
+
+pub(crate) fn parse_proxy_provider_node_with_origin(
+    config: &HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    allow_external_plugin: bool,
+    dialer: &Arc<dyn TcpDialer>,
+    provider: Option<&str>,
+    effective_dialer: Option<&str>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
     if !allow_external_plugin && node_selects_external_plugin(config) {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
@@ -229,8 +379,15 @@ pub fn parse_proxy_provider_node(
              `allow-external-plugin: true` to opt in"
         ));
     }
-    let _ = allow_external_plugin;
-    parse_proxy_with_dialer(config, dialer, ipv6)
+    let adapter = parse_proxy_adapter(config, dialer, ipv6)?;
+    Ok(Arc::new(WrappedProxy::from_config(
+        adapter,
+        config,
+        ipv6,
+        provider,
+        dialer.as_ref(),
+        effective_dialer.or_else(|| dialer.named_target().map(DialerTarget::name)),
+    )))
 }
 
 /// Like [parse_proxy] but injects a custom [meow_proxy::dialer::TcpDialer]
@@ -243,6 +400,22 @@ pub fn parse_proxy_with_dialer(
     dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
     ipv6: bool,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
+    let adapter = parse_proxy_adapter(config, dialer, ipv6)?;
+    Ok(Arc::new(WrappedProxy::from_config(
+        adapter,
+        config,
+        ipv6,
+        None,
+        dialer.as_ref(),
+        dialer.named_target().map(DialerTarget::name),
+    )))
+}
+
+fn parse_proxy_adapter(
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn TcpDialer>,
+    ipv6: bool,
+) -> std::result::Result<Box<dyn ProxyAdapter>, String> {
     let name = config
         .get("name")
         .and_then(|v| v.as_str())
@@ -344,7 +517,7 @@ pub fn parse_proxy_with_dialer(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(feature = "trojan")]
         "trojan" => {
@@ -393,47 +566,47 @@ pub fn parse_proxy_with_dialer(
             }
             #[cfg(not(feature = "mux"))]
             parse_mux_options(name, config)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(feature = "vless")]
         "vless" => {
             let adapter = parse_vless(name, config, dialer)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         "http" => {
             let adapter = parse_http(name, config, dialer)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         "socks5" => {
             let adapter = parse_socks5(name, config, dialer)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
             let adapter = parse_direct(name, config, ipv6)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(feature = "anytls")]
         "anytls" => {
             reject_unthreaded_dialer(name, "anytls", dialer)?;
             let adapter = parse_anytls(name, config)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(feature = "hysteria2")]
         "hysteria2" => {
             reject_unthreaded_dialer(name, "hysteria2", dialer)?;
             let adapter = parse_hysteria2(name, config)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(feature = "snell")]
         "snell" => {
             let adapter = parse_snell(name, config, dialer)?;
-            Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+            Ok(Box::new(adapter))
         }
         #[cfg(not(feature = "trusttunnel"))]
         "trusttunnel" => Err(feature_gated_proxy_type("trusttunnel")),
@@ -949,7 +1122,7 @@ fn parse_trusttunnel(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
-) -> std::result::Result<Arc<dyn Proxy>, String> {
+) -> std::result::Result<Box<dyn ProxyAdapter>, String> {
     let required = |key: &str| {
         config
             .get(key)
@@ -1158,7 +1331,7 @@ fn parse_trusttunnel(
         Arc::clone(dialer),
     )
     .map_err(|error| error.to_string())?;
-    Ok(Arc::new(WrappedProxy::new(Box::new(adapter))))
+    Ok(Box::new(adapter))
 }
 
 /// Parse a `type: anytls` proxy block into an [`AnytlsAdapter`].
@@ -3190,10 +3363,13 @@ fn parse_proxy_group_inner(
     // instead of following HashMap iteration order.
     let include_all_providers =
         config.include_all.unwrap_or(false) || config.include_all_providers.unwrap_or(false);
-    let slots: Vec<meow_common::ProviderSlot> = if include_all_providers {
+    let provider_slots = if include_all_providers {
         let mut sorted: Vec<_> = providers.iter().collect();
         sorted.sort_by_key(|(name, _)| name.as_str());
-        sorted.into_iter().map(|(_, p)| provider_slot(p)).collect()
+        sorted
+            .into_iter()
+            .map(|(_, p)| (p.name.as_str(), provider_slot(p)))
+            .collect::<Vec<_>>()
     } else {
         // Dedupe `use:` entries: listing the same provider twice would
         // double-count its members in a load-balance pick space (and show
@@ -3206,7 +3382,7 @@ fn parse_proxy_group_inner(
                 continue;
             }
             match providers.get(pname.as_str()) {
-                Some(p) => slots.push(provider_slot(p)),
+                Some(p) => slots.push((p.name.as_str(), provider_slot(p))),
                 // Relay drops provider slots below anyway — an unknown
                 // `use:` name there is inert, not a defect (issue #533).
                 None if strict && config.group_type != "relay" => {
@@ -3227,13 +3403,17 @@ fn parse_proxy_group_inner(
         slots
     };
 
-    if proxies.is_empty() && slots.is_empty() {
+    if proxies.is_empty() && provider_slots.is_empty() {
         return Err(format!(
             "group '{}' has no valid proxies or providers",
             config.name
         ));
     }
 
+    let (provider_names, slots): (Vec<_>, Vec<_>) = provider_slots
+        .into_iter()
+        .map(|(name, slot)| (SmolStr::new(name), slot))
+        .unzip();
     let app_route_source_options = AppRouteSourceOptions {
         name_prefix: config
             .source_name_prefix
@@ -3241,6 +3421,22 @@ fn parse_proxy_group_inner(
             .unwrap_or_default()
             .into(),
         disable_udp: config.disable_udp.unwrap_or(false),
+        providers: if config.group_type == "relay" {
+            Vec::new()
+        } else {
+            provider_names
+        },
+        probe_url: config
+            .url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .map(Into::into),
+        expected_status: config
+            .expected_status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(Into::into),
+        timeout_ms: config.timeout.filter(|&timeout| timeout != 0),
     };
     match config.group_type.as_str() {
         "select" => {
@@ -3305,7 +3501,7 @@ fn parse_proxy_group_inner(
             // members are dropped here (upstream accepts provider members;
             // `RelayGroup` here is static-only). `parse_relay_group` warns
             // per dropped config field.
-            parse_relay_group(&config.name, proxies, config)
+            parse_relay_group(&config.name, proxies, config, app_route_source_options)
         }
         _ => Err(format!("unsupported group type: {}", config.group_type)),
     }
@@ -3341,6 +3537,18 @@ fn parse_app_route(
         ));
     }
     let keywords = config.node_name_contains.as_ref();
+    let source_ids = config.app_route_source_ids.as_ref();
+    if let Some(name) = source_ids
+        .into_iter()
+        .flat_map(|ids| ids.keys())
+        .filter(|name| !names.contains(name))
+        .min()
+    {
+        return Err(format!(
+            "group '{}': app-route-source-ids references unknown candidate '{name}'",
+            config.name
+        ));
+    }
     if let Some(name) = keywords
         .into_iter()
         .flat_map(|keywords| keywords.keys())
@@ -3370,7 +3578,10 @@ fn parse_app_route(
                 let keyword = keywords
                     .and_then(|map| map.get(name))
                     .map_or("", String::as_str);
-                candidates.push(AppRouteCandidate::new(Arc::clone(proxy), keyword));
+                candidates.push(
+                    AppRouteCandidate::new(Arc::clone(proxy), keyword)
+                        .with_source_id(source_ids.and_then(|ids| ids.get(name).copied())),
+                );
             }
         } else if strict {
             return Err(format!(
@@ -3384,17 +3595,20 @@ fn parse_app_route(
             );
         }
     }
-    Ok(Arc::new(AppRouteGroup::new(
-        &config.name,
-        candidates,
-        Arc::clone(reject),
-        config
-            .url
-            .clone()
-            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
-        config.expected_status.clone().unwrap_or_default(),
-        group_display(config),
-    )))
+    Ok(Arc::new(
+        AppRouteGroup::new(
+            &config.name,
+            candidates,
+            Arc::clone(reject),
+            config
+                .url
+                .clone()
+                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+            config.expected_status.clone().unwrap_or_default(),
+            group_display(config),
+        )
+        .with_probe_timeout(config.timeout.filter(|&timeout| timeout != 0)),
+    ))
 }
 
 /// Warn-once for each health-check field present on a group type that
@@ -3496,6 +3710,7 @@ fn parse_relay_group(
     name: &str,
     proxies: Vec<Arc<dyn Proxy>>,
     config: &crate::raw::RawProxyGroup,
+    source_options: AppRouteSourceOptions,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     // Hard-error: empty proxies list. upstream panics. NOT panic. Class A.
     // A `use:`/`include-all`-only relay reaches here on provider slots
@@ -3536,7 +3751,9 @@ fn parse_relay_group(
     warn_dropped_provider_fields("relay", name, config);
 
     Ok(Arc::new(
-        RelayGroup::new(name, proxies).with_display(group_display(config)),
+        RelayGroup::new(name, proxies)
+            .with_app_route_source_options(source_options)
+            .with_display(group_display(config)),
     ))
 }
 

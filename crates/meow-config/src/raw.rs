@@ -597,6 +597,8 @@ pub struct RawProxyGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_name_contains: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_route_source_ids: Option<HashMap<String, i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_fallback: Option<String>,
     /// mihomo `hidden:` — asks GUIs to leave the group out of their group
     /// list. Reported on the group in `GET /proxies`; routing ignores it.

@@ -1182,7 +1182,24 @@ impl ProxyProvider {
         info!(provider = %self.name, count = proxies.len(), "proxy-provider refreshed");
         // Main slot first, then the derived views — readers can never
         // observe new derived contents against a stale main slot.
-        *self.slot.write() = proxies;
+        {
+            let mut slot = self.slot.write();
+            let prior: HashMap<_, _> = slot
+                .iter()
+                .filter_map(|proxy| {
+                    let node = proxy.app_route_node()?;
+                    Some(((proxy.name(), node.digest), node))
+                })
+                .collect();
+            for proxy in &proxies {
+                if let Some(node) = proxy.app_route_node() {
+                    if let Some(before) = prior.get(&(proxy.name(), node.digest)) {
+                        node.retain_incarnation(before);
+                    }
+                }
+            }
+            *slot = proxies;
+        }
         self.update_derived(&self.slot.read());
         self.updated_at.store(
             SystemTime::now()
@@ -1255,22 +1272,26 @@ impl ProxyProvider {
             .or(self.provider_dialer.as_deref())
             .or(node_dialer)
         else {
-            return proxy_parser::parse_proxy_provider_node(
+            return proxy_parser::parse_proxy_provider_node_with_origin(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
                 &direct,
+                Some(&self.name),
+                None,
             );
         };
         // `override.dialer-proxy: ""` is the upstream "clear the chain"
         // knob — the override wrote over both lower levels, so the node
         // dials direct by operator intent, not by a missing field.
         if dialer_name.is_empty() {
-            return proxy_parser::parse_proxy_provider_node(
+            return proxy_parser::parse_proxy_provider_node_with_origin(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
                 &direct,
+                Some(&self.name),
+                None,
             );
         }
         if dialer_name == raw_name {
@@ -1280,22 +1301,26 @@ impl ProxyProvider {
         let target = meow_proxy::dialer::DialerTarget::new(dialer_name, &self.dialer_registry);
         let chained: Arc<dyn meow_proxy::dialer::TcpDialer> =
             Arc::new(meow_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(raw_name));
-        let proxy = match proxy_parser::parse_proxy_provider_node(
+        let proxy = match proxy_parser::parse_proxy_provider_node_with_origin(
             raw_map,
             self.ipv6,
             self.allow_external_plugin,
             &chained,
+            Some(&self.name),
+            Some(dialer_name),
         ) {
             Ok(proxy) => proxy,
             Err(e) => {
                 // The adapter type cannot carry an injected dialer — or the
                 // node is unparseable, in which case the direct re-parse
                 // surfaces the real error.
-                let inner = proxy_parser::parse_proxy_provider_node(
+                let inner = proxy_parser::parse_proxy_provider_node_with_origin(
                     raw_map,
                     self.ipv6,
                     self.allow_external_plugin,
                     &direct,
+                    Some(&self.name),
+                    Some(dialer_name),
                 )?;
                 warn!(
                     provider = %self.name,
