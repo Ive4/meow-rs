@@ -20,6 +20,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 
+#[cfg(feature = "encrypted")]
+pub mod preferred_doh;
+
 use meow_common::atomic::{AtomicU, Uint};
 use std::sync::atomic::Ordering;
 
@@ -261,6 +264,7 @@ pub struct DnsClient {
     /// semantics). `None` means the transport's `SocketAddr` is the dial
     /// target. See [`Resolver::build_single_resolver_with_proxy`].
     proxy_target: Option<(Arc<str>, u16)>,
+    proxy_bootstrap: Option<Arc<dyn meow_common::HostResolver>>,
     /// Extra CA roots (DER) for the DoT/DoH TLS handshake — empty in
     /// production; test code injects a self-signed chain here instead of
     /// disabling verification. See [`Self::with_tls_additional_roots`].
@@ -284,6 +288,8 @@ pub struct DnsClient {
     /// full dial + handshake.
     #[cfg(feature = "encrypted")]
     tls_pool_disabled: bool,
+    #[cfg(feature = "encrypted")]
+    preferred_doh: Option<Arc<dyn preferred_doh::PreferredDohTransport>>,
     /// Pooled conns rejected by the pre-checkout liveness probe —
     /// test/debug instrumentation separating "the probe caught the dead
     /// conn" from "the exchange-time EOF did": identical at accept-count
@@ -583,6 +589,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            proxy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -591,6 +598,8 @@ impl DnsClient {
             tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
             #[cfg(feature = "encrypted")]
             tls_pool_disabled: false,
+            #[cfg(feature = "encrypted")]
+            preferred_doh: preferred_doh::current(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -603,6 +612,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            proxy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -611,6 +621,8 @@ impl DnsClient {
             tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
             #[cfg(feature = "encrypted")]
             tls_pool_disabled: false,
+            #[cfg(feature = "encrypted")]
+            preferred_doh: preferred_doh::current(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -623,6 +635,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            proxy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -631,6 +644,8 @@ impl DnsClient {
             tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
             #[cfg(feature = "encrypted")]
             tls_pool_disabled: false,
+            #[cfg(feature = "encrypted")]
+            preferred_doh: preferred_doh::current(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -647,6 +662,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            proxy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -655,6 +671,8 @@ impl DnsClient {
             tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
             #[cfg(feature = "encrypted")]
             tls_pool_disabled: false,
+            #[cfg(feature = "encrypted")]
+            preferred_doh: preferred_doh::current(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -672,6 +690,7 @@ impl DnsClient {
             timeout: DEFAULT_QUERY_TIMEOUT,
             proxy: None,
             proxy_target: None,
+            proxy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -680,6 +699,8 @@ impl DnsClient {
             tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
             #[cfg(feature = "encrypted")]
             tls_pool_disabled: false,
+            #[cfg(feature = "encrypted")]
+            preferred_doh: preferred_doh::current(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -715,6 +736,32 @@ impl DnsClient {
     pub(crate) fn with_proxy_target(mut self, host: Arc<str>, port: u16) -> Self {
         self.proxy_target = Some((host, port));
         self
+    }
+
+    pub(crate) fn with_proxy_bootstrap(
+        mut self,
+        resolver: Arc<dyn meow_common::HostResolver>,
+    ) -> Self {
+        self.proxy_bootstrap = Some(resolver);
+        self
+    }
+
+    async fn proxy_scope<F: std::future::Future>(&self, future: F) -> F::Output {
+        if self.proxy.is_none() {
+            return future.await;
+        }
+        let future = meow_common::socket_protect::dns_via_proxy_dial_scope(future);
+        match (&self.proxy_target, &self.proxy_bootstrap) {
+            (Some((host, _)), Some(resolver)) => {
+                meow_common::socket_protect::dns_upstream_resolver_scope(
+                    Arc::clone(host),
+                    Arc::clone(resolver),
+                    future,
+                )
+                .await
+            }
+            _ => future.await,
+        }
     }
 
     /// Trust `der`-encoded CA certificates *in addition to* the webpki
@@ -1191,7 +1238,7 @@ impl DnsClient {
             internal: true,
             ..Default::default()
         };
-        meow_common::socket_protect::dns_via_proxy_dial_scope(proxy.dial_tcp(&metadata))
+        self.proxy_scope(proxy.dial_tcp(&metadata))
             .await
             // `into_io_error` keeps the innermost `Io` verbatim: an
             // errno-bearing dial failure (EMFILE under local fd pressure)
@@ -1415,6 +1462,32 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
+        #[cfg(feature = "encrypted")]
+        if let (Some(transport), Transport::Doh { addr, sni, path }) =
+            (&self.preferred_doh, &self.transport)
+        {
+            let request = preferred_doh::DohRequest {
+                address: *addr,
+                server_name: sni,
+                path,
+                wire,
+                proxy: self.proxy.as_ref(),
+                proxy_target: self
+                    .proxy_target
+                    .as_ref()
+                    .map(|(host, port)| (host.as_ref(), *port)),
+            };
+            let budget = self.timeout / 3;
+            match tokio::time::timeout(budget, self.proxy_scope(transport.exchange(request))).await
+            {
+                Ok(Ok(response)) => match decode_validated_response(&response, expected) {
+                    Ok(response) => return Ok(response),
+                    Err(error) => tracing::debug!("preferred DoH response rejected: {error}"),
+                },
+                Ok(Err(error)) => tracing::debug!("preferred DoH unavailable: {error}"),
+                Err(_) => tracing::debug!("preferred DoH timed out"),
+            }
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             match &self.transport {
                 Transport::Udp { .. } | Transport::Tcp { .. } => {

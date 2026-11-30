@@ -291,7 +291,7 @@ impl TProxyListener {
             let udp_port = bound_addr.port();
             // `run_udp` retries socket errors internally and only ends
             // via abort — there is no error return to surface here.
-            tokio::spawn(async move {
+            crate::task_scope::spawn(async move {
                 udp::run_udp(
                     udp_tunnel,
                     udp_socket,
@@ -447,7 +447,7 @@ where
         };
 
         let fut = handle(stream, src_addr);
-        tokio::spawn(async move {
+        crate::task_scope::spawn(async move {
             fut.await;
             drop(permit);
         });
@@ -604,7 +604,7 @@ async fn handle_tproxy_flow(
         rule_name,
         rule_payload,
         route,
-    }) = inner.resolve_proxy(&metadata).await
+    }) = inner.resolve_proxy_lazy(&mut metadata).await
     else {
         return Err("no matching rule".into());
     };

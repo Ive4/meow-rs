@@ -68,15 +68,6 @@ impl CountryKey {
         }
         Self(buf)
     }
-
-    /// Borrow the packed key as a `&str` (uppercase, trailing NULs stripped).
-    #[inline]
-    fn as_str(&self) -> &str {
-        let len = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
-        // Safe: `from_str_upper` only mutates ASCII letters; non-ASCII bytes
-        // come from a `&str`, so the buffer up to `len` is valid UTF-8.
-        std::str::from_utf8(&self.0[..len]).unwrap_or("")
-    }
 }
 
 impl CountryIndex {
@@ -99,7 +90,8 @@ impl CountryIndex {
         // The country count is bounded by the rule set (typically ≤ 16),
         // so a `Vec` + linear scan is faster than a HashMap probe in the
         // hot loop.
-        let allowed_keys: Vec<CountryKey> = allowed
+        let allowed_names: Vec<String> = allowed.iter().map(|s| s.to_ascii_uppercase()).collect();
+        let allowed_keys: Vec<CountryKey> = allowed_names
             .iter()
             .map(|s| CountryKey::from_str_upper(s))
             .collect();
@@ -123,11 +115,8 @@ impl CountryIndex {
         // `decode_path` on every iteration.
         let path = [PathElement::Key("country"), PathElement::Key("iso_code")];
 
-        // Memoise the resolved bucket per MMDB data offset. Many networks
-        // (often all networks of one country) share a single data record;
-        // caching by offset turns ~10⁶ decodes into ~10² decodes.
-        // `None` ⇒ checked, not in allowlist; `Some(idx)` ⇒ allowed at idx.
-        let mut offset_cache: HashMap<usize, Option<u16>> = HashMap::new();
+        // Meta-geoip0 records may carry overlapping country and service tags.
+        let mut offset_cache: HashMap<usize, Vec<u16>> = HashMap::new();
 
         for result in iter {
             let Ok(lookup) = result else {
@@ -139,49 +128,60 @@ impl CountryIndex {
                 continue;
             };
 
-            let bucket_idx = match offset_cache.get(&offset) {
-                Some(&cached) => cached,
-                None => {
-                    let resolved = match lookup.decode_path::<&str>(&path) {
-                        Ok(Some(iso)) => {
-                            let key = CountryKey::from_str_upper(iso);
-                            allowed_keys
-                                .iter()
-                                .position(|k| *k == key)
-                                .map(|idx| idx as u16)
+            let bucket_indices = offset_cache.entry(offset).or_insert_with(|| {
+                let codes = match reader.metadata.database_type.as_str() {
+                    "Meta-geoip0" => lookup
+                        .decode::<Vec<&str>>()
+                        .ok()
+                        .flatten()
+                        .or_else(|| lookup.decode::<&str>().ok().flatten().map(|s| vec![s]))
+                        .unwrap_or_default(),
+                    "sing-geoip" => lookup.decode::<&str>().ok().flatten().into_iter().collect(),
+                    _ => lookup
+                        .decode_path::<&str>(&path)
+                        .ok()
+                        .flatten()
+                        .into_iter()
+                        .collect(),
+                };
+                let mut indices = Vec::new();
+                for code in codes {
+                    let key = CountryKey::from_str_upper(code);
+                    for (idx, k) in allowed_keys.iter().enumerate() {
+                        if *k == key && allowed_names[idx].eq_ignore_ascii_case(code) {
+                            indices.push(idx as u16);
                         }
-                        _ => None,
-                    };
-                    offset_cache.insert(offset, resolved);
-                    resolved
+                    }
                 }
-            };
-
-            let Some(bucket_idx) = bucket_idx else {
+                indices
+            });
+            if bucket_indices.is_empty() {
                 continue;
-            };
+            }
 
             let Ok(net) = lookup.network() else {
                 continue;
             };
             let prefix = net.prefix();
-            let bucket = &mut buckets[bucket_idx as usize];
-            match net.network() {
-                IpAddr::V4(v4) => {
-                    if let Ok(net4) = Ipv4Net::new(v4, prefix) {
-                        bucket.add_v4(net4);
+            for &bucket_idx in bucket_indices.iter() {
+                let bucket = &mut buckets[bucket_idx as usize];
+                match net.network() {
+                    IpAddr::V4(v4) => {
+                        if let Ok(net4) = Ipv4Net::new(v4, prefix) {
+                            bucket.add_v4(net4);
+                        }
                     }
-                }
-                IpAddr::V6(v6) => {
-                    if let Ok(net6) = Ipv6Net::new(v6, prefix) {
-                        bucket.add_v6(net6);
+                    IpAddr::V6(v6) => {
+                        if let Ok(net6) = Ipv6Net::new(v6, prefix) {
+                            bucket.add_v6(net6);
+                        }
                     }
                 }
             }
         }
 
         let mut by_country = HashMap::with_capacity(allowed_keys.len());
-        for (key, bucket) in allowed_keys.iter().zip(buckets) {
+        for (key, bucket) in allowed_names.into_iter().zip(buckets) {
             if bucket.is_empty() {
                 continue;
             }

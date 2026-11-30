@@ -1173,6 +1173,7 @@ async fn run(
     // the task set (issue #514).
     tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
+        config.raw.default_delay_timeout(),
     ));
 
     // Start DNS server if configured. The handle is shared with the API

@@ -406,7 +406,7 @@ fn start_session(
 
     let last_activity_ms = Arc::new(AtomicU::new(monotonic_ms() as meow_common::atomic::Uint));
     let dead = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(run_session(
+    let task = crate::task_scope::spawn(run_session(
         Arc::clone(inner),
         Arc::clone(relay),
         metadata,
@@ -481,7 +481,7 @@ async fn run_session(
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // UDP keeps the eager pre_resolve (no lazy enrichment): the writer
+        // UDP keeps eager destination resolution: the writer
         // needs a resolved dst_ip regardless of what the rules demand.
         inner.pre_resolve(&mut metadata).await;
         if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
@@ -503,7 +503,7 @@ async fn run_session(
             rule_name,
             rule_payload,
             route: _route,
-        }) = inner.resolve_proxy(&metadata).await
+        }) = inner.resolve_proxy_lazy(&mut metadata).await
         else {
             return Err(format!(
                 "no matching rule for {}",
@@ -549,7 +549,7 @@ async fn run_session(
             self.0.abort();
         }
     }
-    let mut reply_task = tokio::spawn({
+    let mut reply_task = crate::task_scope::track({
         let conn = Arc::clone(&conn);
         let last_activity_ms = Arc::clone(&last_activity_ms);
         async move {

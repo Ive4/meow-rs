@@ -66,8 +66,7 @@
 
 mod device;
 mod dns;
-#[cfg(target_os = "windows")]
-mod local_dns;
+mod dns_tcp;
 mod outbound_binding;
 #[cfg(target_os = "linux")]
 mod policy_route;
@@ -230,6 +229,16 @@ pub struct TunListenerConfig {
     pub max_connections: usize,
 }
 
+impl TunListenerConfig {
+    pub fn default_routes(&self, fake_ip: Option<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
+        match (self.auto_route, self.route_scope) {
+            (false, _) => Vec::new(),
+            (true, TunRouteScope::Global) => global_route_nets(self.inet6_address.is_some()),
+            (true, TunRouteScope::FakeIp) => fake_ip.into_iter().collect(),
+        }
+    }
+}
+
 /// Which routes `auto_route` installs (#375; see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TunRouteScope {
@@ -353,6 +362,7 @@ pub struct TunListener {
     /// Global-scope binding installed by the caller before this listener
     /// was built (see [`Self::with_outbound_binding`]).
     outbound_binding: Option<OutboundBinding>,
+    route_plan: Option<Vec<ipnet::IpNet>>,
 }
 
 impl TunListener {
@@ -363,6 +373,7 @@ impl TunListener {
             name,
             ready: None,
             outbound_binding: None,
+            route_plan: None,
         }
     }
 
@@ -372,11 +383,51 @@ impl TunListener {
     /// (issue #695). The listener uses it instead of installing its own
     /// and owns it from here on: it is given up with the routes on
     /// teardown, or straight away if startup fails or the listener is
-    /// dropped without running. Ignored (and so given up) outside global
-    /// route scope.
+    /// dropped without running. Global scope and explicit route plans retain it.
     pub fn with_outbound_binding(mut self, binding: OutboundBinding) -> Self {
         self.outbound_binding = Some(binding);
         self
+    }
+
+    pub fn with_route_plan(mut self, routes: Vec<ipnet::IpNet>) -> io::Result<Self> {
+        if !self.cfg.auto_route {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN route plan requires auto-route",
+            ));
+        }
+        if routes
+            .iter()
+            .any(|net| net.prefix_len() == 0 || net != &net.trunc())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN route plan requires canonical CIDRs and split default routes",
+            ));
+        }
+        if self.cfg.inet6_address.is_none() && routes.iter().any(|net| net.addr().is_ipv6()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN route plan contains IPv6 without an IPv6 device address",
+            ));
+        }
+        if cfg!(target_os = "macos") && routes.iter().any(|net| net.network().is_unspecified()) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "TUN route plan would shadow the macOS physical default route; exclude 0.0.0.0/8 and ::/8"));
+        }
+        self.route_plan = Some(routes);
+        Ok(self)
+    }
+
+    pub fn route_nets(&self, policy_routed: bool) -> Vec<ipnet::IpNet> {
+        if let Some(routes) = &self.route_plan {
+            return routes.clone();
+        }
+        let fake_ip = self.tunnel.resolver().fake_ip_v4_net();
+        if self.cfg.auto_route && self.cfg.route_scope == TunRouteScope::Global && policy_routed {
+            fake_ip.into_iter().collect()
+        } else {
+            self.cfg.default_routes(fake_ip)
+        }
     }
 
     /// Attach a readiness signal. The sender will fire `TunReady::Ready`
@@ -586,7 +637,9 @@ impl TunListener {
         // reload before the reload's first dial; issue #695).
         // Fail closed — a global default route without working loop
         // avoidance would blackhole the host's connectivity.
-        let iface_guard = if cfg.auto_route && cfg.route_scope == TunRouteScope::Global {
+        let iface_guard = if cfg.auto_route
+            && (cfg.route_scope == TunRouteScope::Global || self.route_plan.is_some())
+        {
             Some(match preinstalled {
                 Some(binding) => binding,
                 None => OutboundBinding::install(cfg.outbound_interface.as_deref())?,
@@ -610,7 +663,10 @@ impl TunListener {
         // originates to (see `policy_route.rs`). Without policy routing
         // the split defaults below go in the main table instead.
         #[cfg(target_os = "linux")]
-        let policy_routes = if cfg.auto_route && cfg.route_scope == TunRouteScope::Global {
+        let policy_routes = if cfg.auto_route
+            && cfg.route_scope == TunRouteScope::Global
+            && self.route_plan.is_none()
+        {
             let (v4, v6) = (tun_net.v4, tun_net.v6);
             match tokio::task::spawn_blocking(move || {
                 policy_route::PolicyRoutes::setup(if_index, v4, v6)
@@ -643,46 +699,58 @@ impl TunListener {
 
         // auto-route: install the scope's routes in the main table (see
         // module docs).
-        let route_nets: Vec<ipnet::IpNet> = match (cfg.auto_route, cfg.route_scope) {
-            (false, _) => Vec::new(),
-            // The policy rules leave traffic the host forwards
-            // (containers, VMs, a gateway's LAN clients) to the main table,
-            // where the fake-IP range still catches its domain flows.
-            (true, TunRouteScope::Global) if policy_routed => fake_ip_net.into_iter().collect(),
-            // Split defaults: two /1s (macOS: eight routes that avoid the
-            // all-zero key) cover all IPv4 while staying more specific
-            // than the physical 0/0 default, so the original route
-            // survives untouched and restore-on-drop is trivial. The
-            // device's own /30 and the fake-IP range (if any) are inside
-            // the /1s already.
-            (true, TunRouteScope::Global) => global_route_nets(cfg.inet6_address.is_some()),
-            (true, TunRouteScope::FakeIp) => {
-                if fake_ip_net.is_none() {
-                    warn!(
-                        "tun '{}': 'auto-route: fake-ip' only routes the fake-IP range, but \
-                         DNS is not in fake-ip mode — no routes installed. Use \
-                         'auto-route: true', or add routes to '{dev_name}' manually.",
-                        self.name
-                    );
+        if cfg.auto_route
+            && cfg.route_scope == TunRouteScope::FakeIp
+            && self.route_plan.is_none()
+            && fake_ip_net.is_none()
+        {
+            warn!(
+                "tun '{}': 'auto-route: fake-ip' has no fake-IP range; no routes installed",
+                self.name
+            );
+        }
+        let route_nets = self.route_nets(policy_routed);
+        let strict_routes = self.route_plan.is_some();
+        #[cfg(target_os = "windows")]
+        let (route_nets, strict_routes) = {
+            let mut nets = route_nets;
+            let mut strict = strict_routes;
+            if cfg.auto_route && cfg.dns_hijack {
+                let server = dns::GuardAddrs::new(used_addr, used_addr).dns;
+                if !nets.iter().any(|net| net.contains(&server)) {
+                    nets.push(ipnet::IpNet::new(server, 32).map_err(io::Error::other)?);
+                    strict = true;
                 }
-                fake_ip_net.into_iter().collect()
             }
+            (nets, strict)
         };
 
         // RouteManager::add() calls into OS routing APIs that may block
         // (PowerShell on Windows), so it runs on a blocking thread. The
         // outer TUN_STARTUP_TIMEOUT guards the overall startup.
-        let route_guard = if route_nets.is_empty() {
-            None
+        let device = TunDevice {
+            #[cfg(target_os = "linux")]
+            policy_routes,
+            route_guard: None,
+            iface_guard,
+            device,
+        };
+        let device = if route_nets.is_empty() {
+            Arc::new(device)
         } else {
             let t_route = Instant::now();
-            match tokio::task::spawn_blocking(move || RouteGuard::setup(if_index, &route_nets))
-                .await
+            // The blocking install can outlive a cancelled startup; it must retain the adapter and binding.
+            match tokio::task::spawn_blocking(move || -> io::Result<Arc<TunDevice>> {
+                let mut device = device;
+                device.route_guard = Some(RouteGuard::setup(if_index, &route_nets, strict_routes)?);
+                Ok(Arc::new(device))
+            })
+            .await
             {
                 Ok(Ok(g)) => {
                     let route_ms = t_route.elapsed().as_secs_f64() * 1000.0;
                     info!("auto-route installed in {route_ms:.0}ms");
-                    Some(g)
+                    g
                 }
                 Ok(Err(e)) => {
                     return Err(Box::new(io::Error::other(format!(
@@ -697,47 +765,15 @@ impl TunListener {
             }
         };
 
-        // Wrap the device and its route guard in a single `Arc` so they share
-        // one reference-counted lifetime. Field order guarantees `route_guard`
-        // is dropped (routes deleted) **before** `device` (adapter destroyed)
-        // when the last `Arc` clone goes away — ensuring route deletion always
-        // succeeds because the adapter is still alive.
-        let device = Arc::new(TunDevice {
-            #[cfg(target_os = "linux")]
-            policy_routes,
-            route_guard,
-            iface_guard,
-            device,
-        });
-
-        // Windows: bind the loopback DNS sockets *before* DnsGuard repoints
-        // the OS resolver at them. If port 53 is already taken (ICS, Docker,
-        // another resolver), this fails startup loudly instead of silently
-        // leaving the whole machine with DNS aimed at a dead address.
-        #[cfg(target_os = "windows")]
-        let local_dns_sockets = if cfg.dns_hijack
-            && cfg.auto_route
-            && self.tunnel.resolver().fake_ip_v4_gateway().is_some()
-        {
-            Some(local_dns::bind().await.map_err(|e| {
-                io::Error::other(format!("loopback DNS server startup failed: {e}"))
-            })?)
-        } else {
-            None
-        };
-
-        // When dns-hijack is on and we're in fake-IP mode, point the OS
-        // resolver at the loopback DNS server.  The backup + set calls into
-        // PowerShell (Get-DnsClientServerAddress / Set-DnsClientServerAddress)
-        // which can take tens of seconds on Windows, so run them on a
-        // blocking thread. The outer TUN_STARTUP_TIMEOUT guards the overall
-        // startup.
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
-            let guard = match fake_ip_gateway {
-                Some(gateway) => {
-                    let addrs = dns::GuardAddrs::new(gateway, used_addr);
-                    let g = tokio::task::spawn_blocking(move || dns::DnsGuard::setup(addrs))
+            #[cfg(target_os = "windows")]
+            let addrs = Some(dns::GuardAddrs::new(used_addr, used_addr));
+            #[cfg(not(target_os = "windows"))]
+            let addrs = fake_ip_gateway.map(|gateway| dns::GuardAddrs::new(gateway, used_addr));
+            let guard = match addrs {
+                Some(addrs) => {
+                    let g = tokio::task::spawn_blocking(move || dns::DnsGuard::setup(addrs, if_index))
                         .await
                         .map_err(|join_err| {
                             Box::new(io::Error::other(format!(
@@ -746,6 +782,10 @@ impl TunListener {
                         })?;
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
                     let dns_active = g.is_some();
+                    #[cfg(target_os = "windows")]
+                    if !dns_active {
+                        return Err(Box::new(io::Error::other("TUN adapter DNS setup failed")));
+                    }
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
                     g
                 }
@@ -810,17 +850,6 @@ impl TunListener {
 
         let mut tasks = TaskGroup::new();
 
-        // Windows: start the local DNS server on the sockets bound earlier
-        // (before DnsGuard repointed system DNS at 127.0.0.1 / ::1). The
-        // server answers queries using the same DnsServer::handle_query
-        // pipeline as the TUN dns-hijack path, returning fake IPs.
-        #[cfg(target_os = "windows")]
-        if let Some(sockets) = local_dns_sockets {
-            let resolver = self.tunnel.resolver_slot();
-            tasks.spawn(async move {
-                local_dns::run(sockets, resolver).await;
-            });
-        }
 
         // Nothing past here fails: the listener is up, and its binding is
         // the running one.
@@ -881,11 +910,24 @@ impl TunListener {
             None
         };
         let warned_saturated = Arc::new(AtomicBool::new(false));
+        let dns_tcp_limit = Arc::new(Semaphore::new(64));
 
         let result = loop {
             tokio::select! {
                 accepted = tcp_listener.next() => match accepted {
                     Some((stream, src, dst)) => {
+                        if cfg.dns_hijack && dst.port() == 53 {
+                            if let Ok(permit) = Arc::clone(&dns_tcp_limit).try_acquire_owned() {
+                                let resolver = self.tunnel.resolver_slot();
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    if let Err(error) = dns_tcp::serve(stream, resolver).await {
+                                        debug!("TUN TCP DNS failed: {error}");
+                                    }
+                                });
+                            }
+                            continue;
+                        }
                         // Same loop guard as the UDP path: a dial to the
                         // TUN's own subnet routes back into the device.
                         if udp::is_looping_dst(dst.ip(), tun_net) {

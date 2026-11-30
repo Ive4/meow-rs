@@ -7,6 +7,7 @@
 //!   HTTPS  → ConnType::Https only
 //!   SOCKS5 → ConnType::Socks5
 //!   TPROXY → ConnType::TProxy
+//!   TUN    → ConnType::Tun
 //!   INNER  → ConnType::Inner
 //!
 //! Unknown value → hard parse error (Class A per ADR-0002).
@@ -24,6 +25,7 @@ pub struct InTypeRule {
     match_https: bool,
     match_socks5: bool,
     match_tproxy: bool,
+    match_tun: bool,
     match_inner: bool,
 }
 
@@ -39,6 +41,7 @@ impl InTypeRule {
             match_https: false,
             match_socks5: false,
             match_tproxy: false,
+            match_tun: false,
             match_inner: false,
         };
         match type_str.to_uppercase().as_str() {
@@ -49,10 +52,11 @@ impl InTypeRule {
             "HTTPS" => r.match_https = true,
             "SOCKS5" => r.match_socks5 = true,
             "TPROXY" => r.match_tproxy = true,
+            "TUN" => r.match_tun = true,
             "INNER" => r.match_inner = true,
             other => {
                 return Err(format!(
-                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, or INNER \
+                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, TUN, or INNER \
                      (Class A per ADR-0002, upstream: rules/common/inbound.go)"
             ))
             }
@@ -72,6 +76,7 @@ impl Rule for InTypeRule {
             ConnType::Https => self.match_https,
             ConnType::Socks5 => self.match_socks5,
             ConnType::TProxy => self.match_tproxy,
+            ConnType::Tun => self.match_tun,
             ConnType::Inner => self.match_inner,
             _ => false,
         }

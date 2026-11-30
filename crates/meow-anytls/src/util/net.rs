@@ -13,6 +13,10 @@ pub fn configure_tcp_stream(stream: &TcpStream, context: &str) {
         );
     }
 
+    if meow_common::tcp_socket_policy::tcp_socket_policy().is_some() {
+        return;
+    }
+
     #[cfg(any(unix, windows))]
     {
         use socket2::{SockRef, TcpKeepalive};

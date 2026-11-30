@@ -196,8 +196,6 @@ impl ShadowsocksListener {
             ProxyListener::from_listener(Arc::clone(&self.ctx), ss_listener, self.svr_cfg.as_ref())
         };
 
-        // The UDP relay task shares the TCP accept loop's lifetime — both
-        // run for the process lifetime, so a plain detached spawn suffices.
         if let Some(udp_sock) = udp_sock {
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
@@ -207,7 +205,7 @@ impl ShadowsocksListener {
             // session ID per relay session, so the relay draws from the
             // cipher context's CSPRNG instead of a plain counter.
             let session_ids = ServerSessionIds::new(Arc::clone(&self.ctx), self.method);
-            tokio::spawn(async move {
+            crate::task_scope::spawn(async move {
                 run_udp_relay(tunnel, udp_sock, session_ids, name, in_port, max_flows).await;
             });
         }
@@ -315,7 +313,7 @@ impl ShadowsocksListener {
 
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
-            tokio::spawn(async move {
+            crate::task_scope::spawn(async move {
                 handle_ss_conn(ss, peer, tunnel, name, in_port).await;
                 drop(permit);
             });
@@ -1064,7 +1062,7 @@ where
     let last_activity_ms = Arc::new(AtomicU::new(monotonic_ms() as Uint));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let established = Arc::new(tokio::sync::OnceCell::new());
-    let task = tokio::spawn(run_ss_udp_flow(
+    let task = crate::task_scope::spawn(run_ss_udp_flow(
         Arc::clone(inner),
         Arc::clone(sock),
         rx,
@@ -1135,7 +1133,7 @@ async fn run_ss_udp_flow<S>(
     ) {
         return;
     }
-    // UDP keeps the eager pre_resolve (no lazy enrichment): the writer
+    // UDP keeps eager destination resolution: the writer
     // needs a resolved dst_ip regardless of what the rules demand.
     inner.pre_resolve(&mut metadata).await;
     if metadata.dst_ip.is_none() && !metadata.host.is_empty() {
@@ -1164,7 +1162,7 @@ async fn run_ss_udp_flow<S>(
             rule_name,
             rule_payload,
             route: _route,
-        }) = inner.resolve_proxy(&metadata).await
+        }) = inner.resolve_proxy_lazy(&mut metadata).await
         else {
             debug!(
                 "ss udp flow: no matching rule for {}",
@@ -1203,7 +1201,7 @@ async fn run_ss_udp_flow<S>(
             self.0.abort();
         }
     }
-    let mut reply_task = tokio::spawn({
+    let mut reply_task = crate::task_scope::track({
         let sock = Arc::clone(&sock);
         let conn = Arc::clone(&conn);
         let last_activity_ms = Arc::clone(&last_activity_ms);

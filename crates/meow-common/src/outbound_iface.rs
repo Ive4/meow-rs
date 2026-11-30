@@ -373,6 +373,11 @@ pub fn apply_outbound_interface(
     socket: &socket2::Socket,
     domain: socket2::Domain,
 ) -> io::Result<()> {
+    if crate::tcp_socket_policy::tcp_socket_policy().is_some()
+        && socket.r#type()? == socket2::Type::STREAM
+    {
+        crate::tcp_socket_policy::apply_tcp_socket_policy(socket)?;
+    }
     let Some((name, index)) = OWNERS
         .read()
         .last()

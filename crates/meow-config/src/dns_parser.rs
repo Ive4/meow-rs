@@ -73,6 +73,15 @@ pub async fn parse_dns(
         parse_nameserver_entries(dns.default_nameserver.as_deref().unwrap_or(&[]))?;
     let proxy_ns_urls =
         parse_nameserver_entries(dns.proxy_server_nameserver.as_deref().unwrap_or(&[]))?;
+    let direct_ns_urls = dns
+        .direct_nameserver
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|server| {
+            parse_direct_nameserver_entry(server, |name| proxy_registry.contains_key(name))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mode = match dns.enhanced_mode.as_deref() {
         Some("fake-ip") => DnsMode::FakeIp,
@@ -177,7 +186,7 @@ pub async fn parse_dns(
     let mut resolver = Resolver::new_with_bootstrap_with_proxies(
         main_urls,
         fallback_urls,
-        default_ns_urls,
+        default_ns_urls.clone(),
         mode,
         hosts,
         use_hosts,
@@ -189,6 +198,32 @@ pub async fn parse_dns(
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if !direct_ns_urls.is_empty() {
+        let mut direct_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        if use_hosts && use_system_hosts {
+            merge_system_hosts(&mut direct_hosts).await;
+        }
+        let mut direct = Resolver::new_with_bootstrap_with_proxies(
+            direct_ns_urls,
+            vec![],
+            default_ns_urls,
+            DnsMode::Normal,
+            direct_hosts,
+            use_hosts,
+            crate::effective_ipv6(raw.ipv6),
+            None,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("direct-nameserver: {error}"))?;
+        if dns.direct_nameserver_follow_policy.unwrap_or(false) {
+            direct.follow_nameserver_policy(&resolver);
+        }
+        resolver.set_direct_resolver(Arc::new(direct));
+    }
 
     // Fake-IP wiring: only when enhanced-mode == fake-ip. Errors here are
     // fatal (Class A per ADR-0002) — a misconfigured fake-IP range would
@@ -382,6 +417,37 @@ fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, 
                 .map_err(|e| anyhow::anyhow!("failed to parse nameserver '{s}': {e}"))
         })
         .collect()
+}
+
+pub fn parse_direct_nameserver_entry(
+    server: &str,
+    proxy_exists: impl Fn(&str) -> bool,
+) -> Result<NameServerEntry, anyhow::Error> {
+    let server = server.trim();
+    if matches!(server, "system" | "system://") {
+        anyhow::bail!("system nameservers require the mobile platform DNS rewrite");
+    }
+    if server.starts_with("https://") || server.starts_with("tls://") {
+        if let Some((url, fragment)) = server.split_once('#') {
+            if !fragment.contains('?') {
+                if fragment.contains('&') || fragment.contains('=') {
+                    anyhow::bail!("unsupported encrypted nameserver fragment parameters");
+                }
+                if proxy_exists(fragment) {
+                    let mut entry = NameServerEntry::parse(url)?;
+                    if entry.proxy.is_some() {
+                        anyhow::bail!("ambiguous encrypted nameserver proxy tags");
+                    }
+                    entry.proxy = Some(fragment.to_owned());
+                    return Ok(entry);
+                }
+                if !fragment.is_empty() && !fragment.contains('.') {
+                    anyhow::bail!("unknown encrypted nameserver proxy fragment");
+                }
+            }
+        }
+    }
+    NameServerEntry::parse(server).map_err(Into::into)
 }
 
 /// Pre-`NameServerEntry` shim kept for the existing tests below that build

@@ -1699,6 +1699,7 @@ fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
         || urls_tagged(&dns.fallback)
         || urls_tagged(&dns.default_nameserver)
         || urls_tagged(&dns.proxy_server_nameserver)
+        || urls_tagged(&dns.direct_nameserver)
         || dns.nameserver_policy.as_ref().is_some_and(|m| {
             m.iter().any(|(_k, v)| {
                 v.as_urls()
@@ -1832,9 +1833,26 @@ pub async fn reconcile_dns_config(
         // keep working but miss every later `PUT /providers/rules/{name}`
         // refresh (issue #533 review). Rebuild whenever either side has
         // them, even when the raw inputs compare equal.
+        let captures_geoip = |raw: &RawConfig| {
+            raw.dns.as_ref().is_some_and(|dns| {
+                dns.enable.unwrap_or(false)
+                    && dns
+                        .fallback
+                        .as_ref()
+                        .is_some_and(|servers| !servers.is_empty())
+                    && dns
+                        .fallback_filter
+                        .as_ref()
+                        .and_then(|filter| filter.geoip)
+                        .unwrap_or(true)
+            })
+        };
+        // The MMDB can change at the same path without changing raw DNS inputs.
         dns_inputs_equal(&old, candidate)
             && !dns_uses_runtime_refs(&old)
             && !dns_uses_runtime_refs(candidate)
+            && !captures_geoip(&old)
+            && !captures_geoip(candidate)
     };
     if unchanged {
         return Ok(None);
@@ -3107,6 +3125,7 @@ async fn swap_config_and_reconcile_tun(
         // deep clone of the group section (issue #514 review).
         let specs = meow_config::extract_health_check_specs(
             candidate.proxy_groups.as_deref().unwrap_or(&[]),
+            candidate.default_delay_timeout(),
         );
         // Same for `log-level`: a full-config PUT commits raw.log_level
         // (GET /configs echoes it) — apply it so reported and effective
@@ -4290,7 +4309,11 @@ async fn provider_healthcheck(
     let Some(health) = provider.health_check.as_ref() else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    let timeout = Duration::from_millis(health.timeout.max(1));
+    let timeout = Duration::from_millis(
+        health
+            .timeout
+            .unwrap_or_else(|| state.raw_config.read().default_delay_timeout()),
+    );
     let url = health.url.clone();
     let expected = (!health.expected_status.is_empty()).then(|| health.expected_status.clone());
 

@@ -41,7 +41,7 @@ impl From<Vec<IpAddr>> for HostEntry {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BootstrapError {
-    #[error("default-nameserver entry '{entry}' must be a plain UDP/TCP nameserver (tls:// and https:// are not allowed here because they would create a bootstrap loop)")]
+    #[error("default-nameserver entry '{entry}' must use an IP literal to avoid a bootstrap loop")]
     DefaultNameserverNotPlain { entry: String },
     #[error("cannot resolve '{host}' via bootstrap nameserver: {source}")]
     CannotResolve { host: String, source: BoxError },
@@ -268,17 +268,32 @@ impl FallbackFilter {
         if self.geoip_enabled {
             if let Some(reader) = &self.geoip_reader {
                 for addr in addrs {
-                    if let Some(record) = reader
-                        .lookup(*addr)
-                        .ok()
-                        .and_then(|r| r.decode::<maxminddb::geoip2::Country>().ok())
-                        .flatten()
-                    {
-                        let code = record.country.iso_code;
-                        match code {
-                            Some(c) if c == self.geoip_code.as_str() => {}
-                            _ => return true,
-                        }
+                    let Ok(record) = reader.lookup(*addr) else {
+                        continue;
+                    };
+                    let matches = match reader.metadata.database_type.as_str() {
+                        "Meta-geoip0" | "sing-geoip" => record
+                            .decode::<&str>()
+                            .ok()
+                            .flatten()
+                            .map(|code| code.eq_ignore_ascii_case(&self.geoip_code))
+                            .or_else(|| {
+                                record.decode::<Vec<&str>>().ok().flatten().map(|codes| {
+                                    codes
+                                        .iter()
+                                        .any(|code| code.eq_ignore_ascii_case(&self.geoip_code))
+                                })
+                            }),
+                        _ => record
+                            .decode::<maxminddb::geoip2::Country>()
+                            .ok()
+                            .flatten()
+                            .map(|record| {
+                                record.country.iso_code == Some(self.geoip_code.as_str())
+                            }),
+                    };
+                    if matches == Some(false) {
+                        return true;
                     }
                 }
             }
@@ -297,7 +312,8 @@ pub struct Resolver {
     /// Singleflight registries, one per queried family set — see
     /// [`InflightMap`].
     inflight: [InflightMap; 3],
-    policy: Option<NameserverPolicy>,
+    policy: Option<Arc<NameserverPolicy>>,
+    direct_resolver: Option<Arc<Resolver>>,
     fallback_filter: Option<FallbackFilter>,
     /// IPv4 fake-IP pool (None when fake-ip mode is disabled or only v6 is configured).
     fakeip_v4: Option<Arc<Pool>>,
@@ -320,6 +336,32 @@ impl Resolver {
     /// captured.
     pub fn main_nameservers(&self) -> &[Arc<DnsClient>] {
         &self.main
+    }
+}
+
+struct BootstrapHostResolver(Resolver);
+
+#[async_trait::async_trait]
+impl meow_common::HostResolver for BootstrapHostResolver {
+    async fn resolve(&self, host: &str) -> io::Result<IpAddr> {
+        self.resolve_all(host)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "DNS bootstrap returned no address")
+            })
+    }
+
+    async fn resolve_all(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        // Bootstrap roots contain no proxy tags, so they bypass the proxy-dial recursion fence.
+        self.0
+            .resolve_ips_unscoped(host)
+            .await?
+            .filter(|ips| !ips.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "DNS bootstrap returned no address")
+            })
     }
 }
 
@@ -354,32 +396,6 @@ fn clamp_ttl(raw: Duration) -> Duration {
     const MIN_TTL: Duration = Duration::from_secs(10);
     const MAX_TTL: Duration = Duration::from_secs(3600);
     raw.clamp(MIN_TTL, MAX_TTL)
-}
-
-fn url_to_plain_socketaddr(url: &NameServerUrl) -> SocketAddr {
-    match url {
-        NameServerUrl::Udp { addr, port } | NameServerUrl::Tcp { addr, port } => {
-            let ip = match addr {
-                HostOrIp::Ip(ip) => *ip,
-                HostOrIp::Host(_) => {
-                    unreachable!("default_ns hostname entries should have been rejected")
-                }
-            };
-            SocketAddr::new(ip, *port)
-        }
-        NameServerUrl::Tls { addr, .. } | NameServerUrl::Https { addr, .. } => {
-            let ip = match addr {
-                HostOrIp::Ip(ip) => *ip,
-                HostOrIp::Host(_) => {
-                    unreachable!("default_ns hostname entries should have been rejected")
-                }
-            };
-            SocketAddr::new(ip, 53)
-        }
-        NameServerUrl::RCode { .. } => {
-            unreachable!("rcode default-nameserver does not have a socket address")
-        }
-    }
 }
 
 /// Read the platform's configured recursive resolvers, used as bootstrap
@@ -421,6 +437,30 @@ async fn system_nameservers() -> Vec<SocketAddr> {
         out.push(SocketAddr::from(([8, 8, 8, 8], 53)));
     }
     out
+}
+
+async fn bootstrap_clients(default_ns: &[NameServerUrl]) -> Vec<Arc<DnsClient>> {
+    if default_ns.is_empty() {
+        system_nameservers()
+            .await
+            .into_iter()
+            .map(|address| Arc::new(DnsClient::udp(address).with_timeout(Duration::from_secs(3))))
+            .collect()
+    } else {
+        let resolved = HashMap::new();
+        default_ns
+            .iter()
+            .map(|nameserver| {
+                Resolver::build_single_resolver_with_proxy_bootstrap(
+                    nameserver,
+                    &resolved,
+                    None,
+                    None,
+                    Some(Duration::from_secs(3)),
+                )
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -806,6 +846,7 @@ impl Resolver {
             use_hosts,
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy: None,
+            direct_resolver: None,
             fallback_filter: None,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -982,6 +1023,26 @@ impl Resolver {
             }
         }
 
+        let proxy_bootstrap = if main_urls
+            .iter()
+            .zip(&main_proxies)
+            .chain(fallback_urls.iter().zip(&fallback_proxies))
+            .any(|(url, proxy)| proxy.is_some() && url.needs_bootstrap().is_some())
+        {
+            let mut resolver = Self::new(
+                vec![],
+                vec![],
+                DnsMode::Normal,
+                DomainTrie::new(),
+                false,
+                true,
+            );
+            resolver.main = bootstrap_clients(&default_ns).await;
+            Some(Arc::new(BootstrapHostResolver(resolver)) as Arc<dyn meow_common::HostResolver>)
+        } else {
+            None
+        };
+
         // Step 3: Short-circuit if no bootstrap needed — or defer it
         // entirely under offline validation (`-t`), where no network I/O
         // is allowed. Hostname upstreams get an unreachable placeholder
@@ -1004,32 +1065,14 @@ impl Resolver {
             // Step 4: Build throwaway bootstrap clients. When `default-nameserver`
             // is configured, use it. When absent, fall back to the system
             // resolvers (mihomo reads /etc/resolv.conf here rather than erroring).
-            let bootstrap_clients: Vec<Arc<DnsClient>> = if default_ns.is_empty() {
-                let system = system_nameservers().await;
+            let bootstrap_clients = bootstrap_clients(&default_ns).await;
+            if default_ns.is_empty() {
                 tracing::warn!(
                     "default-nameserver not configured; bootstrapping '{}' via system DNS ({} server(s) from /etc/resolv.conf or hardcoded fallback)",
                     first_encrypted_with_hostname.as_deref().unwrap_or("?"),
-                    system.len(),
+                    bootstrap_clients.len(),
                 );
-                system
-                    .into_iter()
-                    .map(|addr| Arc::new(DnsClient::udp(addr).with_timeout(Duration::from_secs(3))))
-                    .collect()
-            } else {
-                default_ns
-                    .iter()
-                    .map(|ns| {
-                        let c = match ns {
-                            NameServerUrl::RCode { code, .. } => DnsClient::rcode(*code),
-                            NameServerUrl::Tcp { .. } => {
-                                DnsClient::tcp(url_to_plain_socketaddr(ns))
-                            }
-                            _ => DnsClient::udp(url_to_plain_socketaddr(ns)),
-                        };
-                        Arc::new(c.with_timeout(Duration::from_secs(3)))
-                    })
-                    .collect()
-            };
+            }
 
             // Resolve sequentially — fail-fast on first failure. Bootstrap
             // is deliberately dual-stack and **ignores the `ipv6`
@@ -1071,7 +1114,15 @@ impl Resolver {
         let main: Vec<Arc<DnsClient>> = main_urls
             .iter()
             .zip(main_proxies)
-            .map(|(url, proxy)| Self::build_single_resolver_with_proxy(url, &resolved_map, proxy))
+            .map(|(url, proxy)| {
+                Self::build_single_resolver_with_proxy_bootstrap(
+                    url,
+                    &resolved_map,
+                    proxy,
+                    proxy_bootstrap.clone(),
+                    None,
+                )
+            })
             .collect();
         let fallback = if fallback_urls.is_empty() {
             None
@@ -1081,7 +1132,13 @@ impl Resolver {
                     .iter()
                     .zip(fallback_proxies)
                     .map(|(url, proxy)| {
-                        Self::build_single_resolver_with_proxy(url, &resolved_map, proxy)
+                        Self::build_single_resolver_with_proxy_bootstrap(
+                            url,
+                            &resolved_map,
+                            proxy,
+                            proxy_bootstrap.clone(),
+                            None,
+                        )
                     })
                     .collect(),
             )
@@ -1095,7 +1152,8 @@ impl Resolver {
             hosts,
             use_hosts,
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
-            policy,
+            policy: policy.map(Arc::new),
+            direct_resolver: None,
             fallback_filter,
             fakeip_v4: None,
             fakeip_v6: None,
@@ -1113,7 +1171,19 @@ impl Resolver {
     /// `None` when the section was absent. Read-only — policy entries are
     /// immutable for the resolver's lifetime.
     pub fn nameserver_policy(&self) -> Option<&NameserverPolicy> {
-        self.policy.as_ref()
+        self.policy.as_deref()
+    }
+
+    pub fn follow_nameserver_policy(&mut self, resolver: &Self) {
+        self.policy.clone_from(&resolver.policy);
+    }
+
+    pub fn set_direct_resolver(&mut self, resolver: Arc<Self>) {
+        self.direct_resolver = Some(resolver);
+    }
+
+    pub fn direct_resolver(&self) -> Option<Arc<Self>> {
+        self.direct_resolver.clone()
     }
 
     /// Build a single `DnsClient` for one `NameServerUrl`, using `resolved`
@@ -1139,6 +1209,16 @@ impl Resolver {
         url: &NameServerUrl,
         resolved: &HashMap<String, IpAddr>,
         proxy: Option<Arc<dyn meow_common::Proxy>>,
+    ) -> Arc<DnsClient> {
+        Self::build_single_resolver_with_proxy_bootstrap(url, resolved, proxy, None, None)
+    }
+
+    fn build_single_resolver_with_proxy_bootstrap(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+        bootstrap: Option<Arc<dyn meow_common::HostResolver>>,
+        timeout: Option<Duration>,
     ) -> Arc<DnsClient> {
         let (socket_addr, proxy_target) = match url {
             NameServerUrl::Udp { addr, port }
@@ -1231,6 +1311,14 @@ impl Resolver {
             (Some(p), None) => client.with_proxy(p),
             (None, _) => client,
         };
+        let client = match bootstrap {
+            Some(resolver) => client.with_proxy_bootstrap(resolver),
+            None => client,
+        };
+        let client = match timeout {
+            Some(timeout) => client.with_timeout(timeout),
+            None => client,
+        };
         Arc::new(client)
     }
 
@@ -1270,6 +1358,10 @@ impl Resolver {
             // filtered answer is `None`, not `Some(vec![])`.
             return Ok(self.filter_enabled_ips(&ips));
         }
+        self.resolve_ips_unscoped(host).await
+    }
+
+    async fn resolve_ips_unscoped(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         let lookup_host = if self.use_hosts {
             match self.lookup_hosts_entry(host) {
                 Some(HostsLookup::Addresses(ips)) => {
@@ -2188,6 +2280,9 @@ impl Resolver {
 
     pub fn clear_cache(&self) {
         self.cache.clear();
+        if let Some(direct) = &self.direct_resolver {
+            direct.clear_cache();
+        }
     }
 
     /// Drop pooled upstream connections so the next query dials a fresh
@@ -2208,14 +2303,18 @@ impl Resolver {
         let fallback = self.fallback.as_deref().unwrap_or_default();
         let policy = self
             .policy
-            .as_ref()
+            .as_deref()
             .map_or(&[][..], NameserverPolicy::clients);
         self.main
             .iter()
             .chain(fallback)
             .chain(policy)
             .map(|client| client.reset_connections())
-            .sum()
+            .sum::<usize>()
+            + self
+                .direct_resolver
+                .as_ref()
+                .map_or(0, |direct| direct.reset_connections())
     }
 
     pub fn dns_results(&self, search: Option<&str>, limit: usize) -> Vec<DnsCacheSnapshotEntry> {
@@ -2223,8 +2322,12 @@ impl Resolver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        self.cache
-            .snapshot()
+        let mut entries = self.cache.snapshot();
+        if let Some(direct) = &self.direct_resolver {
+            entries.extend(direct.dns_results(None, usize::MAX));
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        entries
             .into_iter()
             .filter(|entry| {
                 search.as_ref().is_none_or(|needle| {
@@ -2367,7 +2470,7 @@ mod tests {
         );
         resolver.main = vec![Arc::clone(&main)];
         resolver.fallback = Some(vec![Arc::clone(&fallback)]);
-        resolver.policy = Some(policy);
+        resolver.policy = Some(Arc::new(policy));
 
         let clients = [&main, &fallback, &policy_client];
         for client in clients {

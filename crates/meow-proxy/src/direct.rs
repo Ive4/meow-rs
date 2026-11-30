@@ -99,6 +99,21 @@ impl DirectAdapter {
     /// Determine the concrete `SocketAddr` candidates to dial for `metadata`,
     /// avoiding the OS resolver whenever possible.
     async fn resolve_targets(&self, metadata: &Metadata) -> Result<Vec<SocketAddr>> {
+        if let Some(result) =
+            meow_common::socket_protect::resolve_dns_upstream(&metadata.host).await
+        {
+            let ips = result.map_err(MeowError::Io)?;
+            if ips.is_empty() {
+                return Err(MeowError::Dns("direct: no DNS upstream address".into()));
+            }
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, metadata.dst_port))
+                .collect());
+        }
+        if let Some(resolver) = self.direct_resolver(metadata) {
+            return resolve_with(&resolver, metadata).await;
+        }
         // 1. Destination already resolved (e.g. by rule-matching pre_resolve,
         //    or when the client supplied an IP literal).
         if let Some(ip) = metadata.dst_ip {
@@ -118,25 +133,7 @@ impl DirectAdapter {
         if !metadata.host.is_empty() {
             if let Some(resolver) = &self.resolver {
                 let resolver = Arc::clone(&resolver.read());
-                return match resolver.resolve_ips(&metadata.host).await {
-                    Ok(Some(ips)) if !ips.is_empty() => Ok(ips
-                        .into_iter()
-                        .map(|ip| SocketAddr::new(ip, metadata.dst_port))
-                        .collect()),
-                    // The lookup itself failed — the io error keeps its
-                    // raw_os_error, so a local EMFILE while opening the
-                    // resolver socket stays `is_local_resource_error`
-                    // instead of dead-marking this member (#682).
-                    Err(e) => Err(MeowError::Io(e)),
-                    Ok(None) => Err(MeowError::Dns(format!(
-                        "direct: failed to resolve {}",
-                        metadata.host
-                    ))),
-                    Ok(Some(_)) => Err(MeowError::Dns(format!(
-                        "direct: no address for {}",
-                        metadata.host
-                    ))),
-                };
+                return resolve_with(&resolver, metadata).await;
             }
 
             // Legacy fallback: let tokio use getaddrinfo. Only reachable when
@@ -158,6 +155,30 @@ impl DirectAdapter {
         Err(MeowError::Proxy(
             "direct: metadata has no destination".into(),
         ))
+    }
+
+    fn direct_resolver(&self, metadata: &Metadata) -> Option<Arc<Resolver>> {
+        if metadata.host.is_empty()
+            || meow_common::metadata_ip_literal(&metadata.host).is_some()
+            || meow_common::socket_protect::has_dns_upstream_resolver(&metadata.host)
+        {
+            return None;
+        }
+        self.resolver.as_ref()?.read().direct_resolver()
+    }
+}
+
+async fn resolve_with(resolver: &Resolver, metadata: &Metadata) -> Result<Vec<SocketAddr>> {
+    match resolver.resolve_ips(&metadata.host).await {
+        Ok(Some(ips)) if !ips.is_empty() => Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, metadata.dst_port))
+            .collect()),
+        Err(error) => Err(MeowError::Io(error)),
+        _ => Err(MeowError::Dns(format!(
+            "direct: no address for {}",
+            metadata.host
+        ))),
     }
 }
 
@@ -218,12 +239,14 @@ struct DirectPacketConn {
     /// (a chained `UdpTarget::Name`, issue #657): writes ignore the
     /// advisory arg and reads report the connected peer.
     bound: Option<SocketAddr>,
+    reply_as: Option<SocketAddr>,
 }
 
 #[async_trait]
 impl ProxyPacketConn for DirectPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.socket.recv_from(buf).await.map_err(MeowError::Io)
+        let (size, source) = self.socket.recv_from(buf).await.map_err(MeowError::Io)?;
+        Ok((size, self.reply_as.unwrap_or(source)))
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
@@ -377,9 +400,17 @@ impl ProxyAdapter for DirectAdapter {
         // and *connect* the socket. The conn is bound: the caller holds no
         // literal for a name target and its write arg is only an advisory
         // placeholder.
-        if metadata.domain_udp_target().is_some() {
+        let direct = self.direct_resolver(metadata);
+        if metadata.domain_udp_target().is_some()
+            || direct.is_some()
+            || meow_common::socket_protect::has_dns_upstream_resolver(&metadata.host)
+        {
+            let targets = match direct {
+                Some(resolver) => resolve_with(&resolver, metadata).await?,
+                None => self.resolve_targets(metadata).await?,
+            };
             let mut last_err = None;
-            for addr in self.resolve_targets(metadata).await? {
+            for addr in targets {
                 let bind: SocketAddr = if addr.is_ipv4() {
                     "0.0.0.0:0".parse().expect("static")
                 } else {
@@ -397,6 +428,10 @@ impl ProxyAdapter for DirectAdapter {
                         return Ok(Box::new(DirectPacketConn {
                             socket,
                             bound: Some(addr),
+                            // Replies retain the client's original destination for TUN/NAT.
+                            reply_as: metadata
+                                .dst_ip
+                                .map(|ip| SocketAddr::new(ip, metadata.dst_port)),
                         }));
                     }
                     Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
@@ -428,6 +463,7 @@ impl ProxyAdapter for DirectAdapter {
         Ok(Box::new(DirectPacketConn {
             socket,
             bound: None,
+            reply_as: None,
         }))
     }
 

@@ -46,6 +46,7 @@ meow-trie = { workspace = true }
 meow-tunnel = { workspace = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing = { workspace = true }
 libc = "0.2"
 smallvec = { workspace = true }

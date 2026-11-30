@@ -40,7 +40,7 @@ const USERINFO_SUFFIX: &str = ".subscription-userinfo";
 pub struct HealthCheckConfig {
     pub url: String,
     pub interval: u64,
-    pub timeout: u64,
+    pub timeout: Option<u64>,
     pub expected_status: String,
     pub lazy: bool,
 }
@@ -116,6 +116,7 @@ pub struct ProxyProvider {
     /// every node unconditionally; the strongest of the three levels
     /// (override > provider > node) (issue #489).
     override_dialer: Option<String>,
+    additional_prefix: String,
     /// Serializes `refresh` so `slot`, `declared_dialers`, and `derived`
     /// can never be populated from different payload generations — the
     /// provider-refresh API endpoint is not serialized by the config
@@ -162,6 +163,7 @@ pub struct GroupFilter {
     filter: Option<regex::Regex>,
     exclude_filter: Option<regex::Regex>,
     exclude_type: Vec<String>,
+    source_name_prefix: String,
 }
 
 impl GroupFilter {
@@ -178,11 +180,15 @@ impl GroupFilter {
             filter,
             exclude_filter,
             exclude_type,
+            source_name_prefix: raw.source_name_prefix.clone().unwrap_or_default(),
         }))
     }
 
     fn keep(&self, proxy: &dyn Proxy) -> bool {
-        let name = proxy.name();
+        let name = proxy
+            .name()
+            .strip_prefix(&self.source_name_prefix)
+            .unwrap_or(proxy.name());
         if let Some(re) = &self.filter {
             if !re.is_match(name) {
                 return false;
@@ -377,16 +383,21 @@ impl ProxyProvider {
             }
         };
 
-        // mihomo `override:` — provider-level node defaults. Only
-        // `dialer-proxy` is honoured; every other key warns so a config
-        // relying on, say, `override.udp` does not silently diverge.
-        // `override.Apply` writes unconditionally — it outranks both the
-        // provider-level field and node-level `dialer-proxy`.
         let mut override_dialer = None;
+        let mut additional_prefix = String::new();
         if let Some(over) = raw.override_.as_ref() {
             for key in over.keys() {
-                if key != "dialer-proxy" {
+                if !matches!(key.as_str(), "dialer-proxy" | "additional-prefix") {
                     warn!(provider = %name, "proxy-provider override key '{key}' is not supported");
+                }
+            }
+            match over.get("additional-prefix") {
+                Some(serde_json::Value::String(prefix)) => additional_prefix.clone_from(prefix),
+                Some(serde_json::Value::Null) | None => {}
+                Some(_) => {
+                    return Err(format!(
+                        "proxy-provider '{name}': override.additional-prefix must be a string"
+                    ))
                 }
             }
             match over.get("dialer-proxy") {
@@ -439,6 +450,7 @@ impl ProxyProvider {
             declared_dialers: RwLock::new(Vec::new()),
             provider_dialer,
             override_dialer,
+            additional_prefix,
             refresh_lock: tokio::sync::Mutex::new(()),
             derived: RwLock::new(Vec::new()),
             def: Self::def_identity(raw),
@@ -1098,7 +1110,7 @@ impl ProxyProvider {
 
         let mut declared = Vec::new();
         let mut result = Vec::new();
-        for raw_map in &proxy_maps {
+        for mut raw_map in proxy_maps {
             // Get raw name/type before parsing so we can filter cheaply.
             let raw_name = raw_map.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let raw_type = raw_map
@@ -1121,7 +1133,12 @@ impl ProxyProvider {
                 continue;
             }
 
-            match self.parse_node(raw_map, raw_name, &mut declared) {
+            if !self.additional_prefix.is_empty() && !raw_name.is_empty() {
+                let name = format!("{}{raw_name}", self.additional_prefix);
+                raw_map.insert("name".to_owned(), serde_json::Value::String(name));
+            }
+            let raw_name = raw_map.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match self.parse_node(&raw_map, raw_name, &mut declared) {
                 Ok(proxy) => result.push(proxy),
                 Err(e) if strict => {
                     return Err(anyhow::anyhow!(
@@ -1140,7 +1157,7 @@ impl ProxyProvider {
                 // built-in plugin transport missing from this build, stop
                 // the daemon from starting at all.
                 Err(e) => {
-                    if let Some(declared) = proxy_parser::placeholder_adapter_type(raw_map) {
+                    if let Some(declared) = proxy_parser::placeholder_adapter_type(&raw_map) {
                         let label = if raw_name.is_empty() {
                             "<unnamed>"
                         } else {
@@ -1792,14 +1809,10 @@ fn build_health_check_config(raw: Option<&RawHealthCheck>) -> Option<HealthCheck
             .clone()
             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
         interval: hc.interval.unwrap_or(300),
-        // `timeout` is milliseconds consumed by `tokio::time::timeout`
-        // (provider healthcheck API) — clamp to the shared duration
-        // ceiling so an absurd value degrades to "probe never fires"
-        // instead of wrapping Instant arithmetic (issue #648 review).
         timeout: hc
             .timeout
-            .unwrap_or(5000)
-            .min(meow_common::MAX_DURATION_SECS.saturating_mul(1000)),
+            .filter(|timeout| *timeout > 0)
+            .map(|timeout| timeout.min(meow_common::health_check::MAX_DELAY_TEST_TIMEOUT_MS)),
         expected_status: hc.expected_status.clone().unwrap_or_default(),
         lazy: hc.lazy.unwrap_or(false),
     })

@@ -115,7 +115,7 @@ pub(super) mod flow {
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // UDP keeps the eager pre_resolve (no lazy enrichment): the outbound
+        // UDP keeps eager destination resolution: the outbound
         // packet API needs a resolved dst_ip regardless of what the rules
         // demand — including after a fake-IP was rewritten back to a hostname.
         inner.pre_resolve(&mut metadata).await;
@@ -142,7 +142,7 @@ pub(super) mod flow {
             rule_name,
             rule_payload,
             route: _route,
-        }) = inner.resolve_proxy(&metadata).await
+        }) = inner.resolve_proxy_lazy(&mut metadata).await
         else {
             return Err(format!(
                 "no matching rule for {}",
@@ -175,7 +175,7 @@ pub(super) mod flow {
         // lose a partially consumed frame to a dropped mid-flight read
         // (issue #514 pattern, same as the TUN path).
         let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
-        let mut reply_task = tokio::spawn({
+        let mut reply_task = crate::task_scope::track({
             let conn = Arc::clone(&conn);
             async move {
                 let mut rbuf = vec![0u8; DATAGRAM_BUF];
@@ -192,6 +192,7 @@ pub(super) mod flow {
             }
         });
 
+        let _reply = crate::task_scope::AbortOnDrop(reply_task.abort_handle());
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
         let result = loop {
@@ -464,9 +465,6 @@ mod linux {
     }
 
     /// Spawn the per-flow task; kept separate so the recv loop stays tiny.
-    /// Dropping the returned `JoinHandle` detaches the task — eviction is
-    /// via the closed channel, not the handle, so no orphan can outlive a
-    /// dead channel entry.
     fn spawn_flow(
         tunnel: Tunnel,
         rx: mpsc::Receiver<Vec<u8>>,
@@ -476,7 +474,7 @@ mod linux {
     ) {
         let client = ctx.client;
         let orig_dst = ctx.orig_dst;
-        tokio::spawn(async move {
+        crate::task_scope::spawn(async move {
             if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, reply_tx, ctx).await {
                 debug!("tproxy UDP {client} -> {orig_dst}: {e}");
             }
@@ -837,7 +835,8 @@ mod linux {
         in_port: u16,
     ) {
         let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
-        let _dispatcher = AbortOnDrop(tokio::spawn(reply_dispatch(reply_rx)).abort_handle());
+        let _dispatcher =
+            AbortOnDrop(crate::task_scope::spawn(reply_dispatch(reply_rx)).abort_handle());
 
         let mut dispatch =
             FlowDispatch::new(reply_tx, max_flows, udp_timeout, in_name.clone(), in_port);

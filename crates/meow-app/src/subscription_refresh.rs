@@ -399,6 +399,7 @@ pub async fn run_loop(
                             tunnel.reconcile_health_checks(
                                 &meow_config::extract_health_check_specs(
                                     candidate.proxy_groups.as_deref().unwrap_or(&[]),
+                                    candidate.default_delay_timeout(),
                                 ),
                             );
                             info!("Subscription '{}' refreshed successfully", name);

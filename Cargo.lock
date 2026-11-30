@@ -2638,6 +2638,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "tun-rs",

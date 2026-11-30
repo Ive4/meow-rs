@@ -160,6 +160,44 @@ pub async fn dns_via_proxy_dial_scope<F: std::future::Future>(fut: F) -> F::Outp
     IN_DNS_VIA_PROXY_DIAL.scope((), fut).await
 }
 
+struct DnsUpstreamResolver {
+    host: Arc<str>,
+    resolver: Arc<dyn HostResolver>,
+}
+
+tokio::task_local! {
+    static DNS_UPSTREAM_RESOLVER: DnsUpstreamResolver;
+}
+
+pub async fn dns_upstream_resolver_scope<F: std::future::Future>(
+    host: Arc<str>,
+    resolver: Arc<dyn HostResolver>,
+    future: F,
+) -> F::Output {
+    DNS_UPSTREAM_RESOLVER
+        .scope(DnsUpstreamResolver { host, resolver }, future)
+        .await
+}
+
+pub fn has_dns_upstream_resolver(host: &str) -> bool {
+    DNS_UPSTREAM_RESOLVER
+        .try_with(|context| context.host.eq_ignore_ascii_case(host))
+        .unwrap_or(false)
+}
+
+pub async fn resolve_dns_upstream(host: &str) -> Option<io::Result<Vec<IpAddr>>> {
+    let resolver = DNS_UPSTREAM_RESOLVER
+        .try_with(|context| {
+            context
+                .host
+                .eq_ignore_ascii_case(host)
+                .then(|| Arc::clone(&context.resolver))
+        })
+        .ok()
+        .flatten()?;
+    Some(resolver.resolve_all(host).await)
+}
+
 // ─── System-resolver result cache (Android / iOS only) ─────────────────────
 //
 // Backstop for the path that still hits libc `getaddrinfo` (no `HostResolver`
@@ -279,6 +317,7 @@ mod android {
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         protector.protect(socket.as_raw_fd())?;
+        crate::tcp_socket_policy::apply_tcp_socket_policy(&socket)?;
         socket.set_nonblocking(true)?;
 
         match socket.connect(&dest.into()) {
@@ -351,7 +390,17 @@ pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
             return connect_tcp_iface_bound(addr).await;
         }
     }
-    TcpStream::connect(addr).await
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    crate::tcp_socket_policy::apply_tcp_socket_policy(&socket)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpSocket::from_std_stream(socket.into())
+        .connect(addr)
+        .await
 }
 
 /// Dial with the socket bound to the installed outbound interface
@@ -583,6 +632,40 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+
+    #[tokio::test]
+    async fn tcp_policy_applies_before_android_protected_connect() {
+        use crate::tcp_socket_policy::{install_tcp_socket_policy, TcpSocketPolicy};
+        use socket2::{Socket, TcpKeepalive};
+
+        struct Policy(Arc<AtomicUsize>);
+        impl TcpSocketPolicy for Policy {
+            fn apply(&self, socket: &Socket) -> io::Result<()> {
+                assert!(socket.peer_addr().is_err());
+                self.0.fetch_add(1, Ordering::Relaxed);
+                socket.set_tcp_keepalive(
+                    &TcpKeepalive::new()
+                        .with_time(std::time::Duration::from_secs(11))
+                        .with_interval(std::time::Duration::from_secs(37)),
+                )
+            }
+        }
+
+        let _lock = LOCK.lock().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _policy = install_tcp_socket_policy(Arc::new(Policy(Arc::clone(&calls))));
+        let protector = Counting::new();
+        set_socket_protector(Arc::clone(&protector) as Arc<dyn SocketProtector>);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect_tcp(listener.local_addr().unwrap()).await.unwrap();
+        clear_socket_protector();
+        assert_eq!(protector.count(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.keepalive_time().unwrap().as_secs(), 11);
+        assert_eq!(socket.keepalive_interval().unwrap().as_secs(), 37);
+    }
 
     /// Records every fd handed to it; never fails.
     struct Counting {

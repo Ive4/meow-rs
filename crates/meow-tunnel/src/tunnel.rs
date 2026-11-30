@@ -103,6 +103,13 @@ pub struct OutboundFlush {
     pub adapters: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessLookupMode {
+    Off,
+    Strict,
+    Always,
+}
+
 pub struct TunnelInner {
     pub mode: RwLock<TunnelMode>,
     /// Current route table (rules + domain index + proxies), replaced
@@ -138,6 +145,7 @@ pub struct TunnelInner {
     /// PROCESS-PATH / UID). Recomputed by `Tunnel::update_rules`. Avoids an
     /// O(n) virtual-dispatch scan of the rule list on every connection.
     pub needs_process_lookup: AtomicBool,
+    process_lookup_mode: RwLock<ProcessLookupMode>,
     /// Handle to the running TUN listener (if any). Abort + await it to
     /// stop TUN. Stored so `put_configs` can start/stop TUN at runtime.
     pub tun_handle: RwLock<Option<TunHandle>>,
@@ -216,6 +224,12 @@ async fn teardown_tun(handle: TunHandle) {
 }
 
 impl TunnelInner {
+    async fn enrich_process(&self, metadata: &mut Metadata) {
+        if let Some(enriched) = match_engine::maybe_enrich_with_process_async(metadata).await {
+            *metadata = enriched;
+        }
+    }
+
     /// Snapshot the current route table: one short read lock + `Arc` clone.
     /// The returned `Arc` is safe to hold across `.await` points.
     pub fn route(&self) -> Arc<RouteTable> {
@@ -512,7 +526,10 @@ impl TunnelInner {
                 // One route-table snapshot — rules + index + proxies all read
                 // from a consistent table. Replaces three RwLock acquisitions.
                 let route = self.route();
-                let needs_proc = route.compiled_rules.needs_process_lookup();
+                let process_mode = *self.process_lookup_mode.read();
+                let needs_proc = process_mode == ProcessLookupMode::Always
+                    || (process_mode == ProcessLookupMode::Strict
+                        && route.compiled_rules.needs_process_lookup());
                 let enriched = if needs_proc {
                     match_engine::maybe_enrich_with_process_async(metadata).await
                 } else {
@@ -534,12 +551,17 @@ impl TunnelInner {
     /// only when the rule scan actually reaches a slot that demands them —
     /// a connection matched by an earlier rule (typically a domain rule)
     /// pays for neither. Replaces the `pre_resolve` + `resolve_proxy` pair
-    /// on TCP paths; may populate `metadata.dst_ip` exactly like
-    /// `pre_resolve` did.
+    /// on TCP paths; retains process identity for tracking and may populate
+    /// `metadata.dst_ip` exactly like `pre_resolve` did. Always-mode lookup
+    /// also runs before direct/global routing.
     ///
     /// UDP paths must keep calling `pre_resolve`: their NAT session key
     /// requires a resolved `dst_ip` regardless of what the rules demand.
     pub async fn resolve_proxy_lazy(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
+        let process_mode = *self.process_lookup_mode.read();
+        if process_mode == ProcessLookupMode::Always {
+            self.enrich_process(metadata).await;
+        }
         let mode = *self.mode.read();
         if mode != TunnelMode::Rule {
             return self.resolve_proxy(metadata).await;
@@ -573,18 +595,14 @@ impl TunnelInner {
                         RuleText::new(rule.as_ref())
                     );
                 }
-                // Process enrichment matches `resolve_proxy`: the enriched
-                // copy is used for matching only, so tracked connection
-                // metadata stays byte-identical to the eager path.
-                let mut enriched = if needs_process {
-                    match_engine::maybe_enrich_with_process_async(metadata).await
-                } else {
-                    None
-                };
+                if needs_process && process_mode == ProcessLookupMode::Strict {
+                    self.enrich_process(metadata).await;
+                }
                 if needs_process {
-                    match enriched.as_ref().filter(|m| !m.process.is_empty()) {
-                        Some(m) => conn_note!(Rule, "Owning process: {}", m.process),
-                        None => conn_note!(Rule, "Owning process not found"),
+                    if metadata.process.is_empty() {
+                        conn_note!(Rule, "Owning process not found");
+                    } else {
+                        conn_note!(Rule, "Owning process: {}", metadata.process);
                     }
                 }
                 if needs_ip {
@@ -608,14 +626,10 @@ impl TunnelInner {
                         );
                     }
                 }
-                if let (Some(enriched), Some(ip)) = (enriched.as_mut(), metadata.dst_ip) {
-                    enriched.dst_ip = Some(ip);
-                }
-                let match_metadata = enriched.as_ref().unwrap_or(metadata);
                 let result = route.compiled_rules.match_rules(
-                    match_metadata,
+                    metadata,
                     route.rules.as_ref(),
-                    &Self::target_probe(&route, match_metadata),
+                    &Self::target_probe(&route, metadata),
                 );
                 Some(self.materialize_rule_match(&route, result))
             }
@@ -905,6 +919,7 @@ impl Tunnel {
                 health_checks: Mutex::new(crate::health_check::HealthCheckSupervisor::default()),
                 needs_ip_resolution: AtomicBool::new(false),
                 needs_process_lookup: AtomicBool::new(false),
+                process_lookup_mode: RwLock::new(ProcessLookupMode::Strict),
                 tun_handle: RwLock::new(None),
                 dialer_registry: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
@@ -980,6 +995,10 @@ impl Tunnel {
     pub fn set_mode(&self, mode: TunnelMode) {
         *self.inner.mode.write() = mode;
         info!("Tunnel mode set to {}", mode);
+    }
+
+    pub fn set_process_lookup_mode(&self, mode: ProcessLookupMode) {
+        *self.inner.process_lookup_mode.write() = mode;
     }
 
     pub fn mode(&self) -> TunnelMode {

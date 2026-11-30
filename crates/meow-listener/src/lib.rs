@@ -4,6 +4,8 @@
 //! inbound (feature `listener-tun`).
 
 pub mod sniffer;
+pub mod task_scope;
+pub use task_scope::ListenerTasks;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 

@@ -148,7 +148,7 @@ impl MixedListener {
             let name = self.name.clone();
             let port = bound_addr.port();
             let auth = self.auth.clone();
-            tokio::spawn(async move {
+            crate::task_scope::spawn(async move {
                 handle_connection(tunnel, stream, src_addr, sniffer, name, port, auth).await;
                 drop(permit);
             });

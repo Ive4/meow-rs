@@ -603,17 +603,11 @@ fn build_reality_client_hello(
         .duration_since(UNIX_EPOCH)
         .map_err(|e| TransportError::Tls(format!("system clock before UNIX_EPOCH: {e}")))?
         .as_secs() as u32;
-    // Auth payload layout must match the server's expectation.  The first
-    // three bytes are the REALITY ClientVer triple.  sing-box hardcodes
-    // [1, 8, 1] (common/tls/reality_client.go:186-188); xray-core uses its
-    // own version bytes (transport/internet/reality/reality.go:143-145).
-    // Neither server validates these bytes — they are part of the 16-byte
-    // AES-GCM auth payload, and the server only checks the short_id and
-    // timestamp after decryption.  Using sing-box's value is the safe
-    // interop choice: it works with both sing-box and xray servers.
+    // Servers can enforce minClientVer/maxClientVer before authenticating.
+    // Match Mihomo's 1.8.2 payload for existing FlClash REALITY profiles.
     reality_plain[0] = 1;
     reality_plain[1] = 8;
-    reality_plain[2] = 1;
+    reality_plain[2] = 2;
     reality_plain[3] = 0;
     reality_plain[4..8].copy_from_slice(&unix.to_be_bytes());
     reality_plain[8..16].copy_from_slice(&reality.short_id);
@@ -1810,7 +1804,7 @@ mod tests {
 
     /// The 32-byte session_id must decrypt, under the key/nonce/AAD a real
     /// Reality server reconstructs, to the authentication payload
-    /// (`[1, 8, 1, 0] || timestamp || short_id`). Asserting the plaintext —
+    /// (`[1, 8, 2, 0] || timestamp || short_id`). Asserting the plaintext —
     /// not just the length — is what proves the server could authenticate us.
     #[test]
     fn reality_client_hello_session_id_decrypts_to_auth_payload() {
@@ -1851,12 +1845,12 @@ mod tests {
             .decrypt_in_place_detached(nonce, &aad, &mut buf, Tag::from_slice(tag))
             .expect("session_id must decrypt under the server-derived key");
 
-        // ClientVer triple [1, 8, 1] — sing-box's hardcoded value
+        // ClientVer triple matches Mihomo's deployed authentication payload.
         // (common/tls/reality_client.go:186-188). Neither sing-box nor
         // xray servers validate these bytes; they are part of the
         // AES-GCM auth payload and the server only checks short_id
         // and timestamp after decryption.
-        assert_eq!(&buf[0..4], &[1, 8, 1, 0], "reality auth header");
+        assert_eq!(&buf[0..4], &[1, 8, 2, 0], "reality auth header");
         assert_eq!(&buf[8..16], &reality.short_id, "short_id echoed");
     }
 

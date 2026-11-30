@@ -342,7 +342,7 @@ pub async fn handle_udp(
         rule_name,
         rule_payload,
         route: _route,
-    }) = tunnel.resolve_proxy(&metadata).await
+    }) = tunnel.resolve_proxy_lazy(&mut metadata).await
     else {
         warn!("no matching rule for UDP {}", metadata.remote_address());
         return;
