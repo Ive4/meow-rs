@@ -1,7 +1,7 @@
 use super::selector_store::SelectorStore;
-use super::{DialFailureTracker, UsageTracker};
+use super::{commit_verified_pin, DialFailureTracker, LockedMembers, UsageTracker};
 use async_trait::async_trait;
-use meow_common::adapter::AppRouteSourceOptions;
+use meow_common::adapter::{AppRouteSourceOptions, VerifiedSelectionError};
 use meow_common::{
     AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection,
@@ -480,8 +480,23 @@ impl ProxySelection for UrlTestGroup {
         Ok(())
     }
 
+    async fn set_verified(&self, name: &str) -> std::result::Result<bool, VerifiedSelectionError> {
+        let member =
+            Arc::clone(LockedMembers::read(&self.static_proxies, &self.provider_slots).find(name)?);
+        let changed = self.current().as_deref() != Some(name);
+        commit_verified_pin(
+            &self.static_proxies,
+            &self.provider_slots,
+            &member,
+            &self.test_url,
+            || self.force_set(Some(name)),
+        )?;
+        Ok(changed)
+    }
+
     fn force_set(&self, name: Option<&str>) {
-        *self.fixed.write() = name.map(SmolStr::from);
+        let mut fixed = self.fixed.write();
+        *fixed = name.map(SmolStr::from);
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }

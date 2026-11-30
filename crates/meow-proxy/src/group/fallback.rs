@@ -1,7 +1,7 @@
 use super::selector_store::SelectorStore;
-use super::{DialFailureTracker, UsageTracker};
+use super::{commit_verified_pin, DialFailureTracker, LockedMembers, UsageTracker};
 use async_trait::async_trait;
-use meow_common::adapter::AppRouteSourceOptions;
+use meow_common::adapter::{AppRouteSourceOptions, VerifiedSelectionError};
 use meow_common::{
     AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection,
@@ -15,7 +15,7 @@ pub struct FallbackGroup {
     name: SmolStr,
     static_proxies: Vec<Arc<dyn Proxy>>,
     provider_slots: Vec<ProviderSlot>,
-    fixed: RwLock<Option<SmolStr>>,
+    fixed: RwLock<Option<Arc<str>>>,
     store: Option<Arc<SelectorStore>>,
     test_url: String,
     expected_status: String,
@@ -79,7 +79,7 @@ impl FallbackGroup {
         self.expected_status = expected_status;
         if let Some(store) = store {
             if let Some(prev) = store.get(&self.name).filter(|v| !v.is_empty()) {
-                *self.fixed.write() = Some(SmolStr::from(prev));
+                *self.fixed.write() = Some(Arc::from(prev));
             }
             self.store = Some(store);
         }
@@ -117,10 +117,14 @@ impl FallbackGroup {
         None
     }
 
+    fn first_alive(&self) -> Option<Arc<dyn Proxy>> {
+        self.active_member(true)
+    }
+
     /// Single-pass scan: returns the first alive proxy, or the first
     /// proxy of any kind if none are alive.  Walks `static_proxies` and
     /// each provider slot directly without building a unified `Vec`.
-    fn first_alive(&self) -> Option<Arc<dyn Proxy>> {
+    fn active_member(&self, clear_stale_pin: bool) -> Option<Arc<dyn Proxy>> {
         let fixed_name = { self.fixed.read().clone() };
         if let Some(name) = fixed_name {
             if let Some(proxy) = self.find_member(&name) {
@@ -128,9 +132,13 @@ impl FallbackGroup {
                     return Some(proxy);
                 }
             }
-            // Upstream clears a stale fallback pin in memory when it is
-            // observed dead, but leaves the persistent cache untouched.
-            *self.fixed.write() = None;
+            if clear_stale_pin {
+                let mut fixed = self.fixed.write();
+                // An in-flight observation must only clear the pin it inspected.
+                if fixed.as_ref().is_some_and(|pin| Arc::ptr_eq(pin, &name)) {
+                    *fixed = None;
+                }
+            }
         }
         let mut fallback: Option<Arc<dyn Proxy>> = None;
         for p in &self.static_proxies {
@@ -210,6 +218,18 @@ impl FallbackGroup {
             }
         }
         out
+    }
+
+    async fn probe_unavailable_member(&self, proxy: &Arc<dyn Proxy>) {
+        if !proxy.alive_for_url(&self.test_url) {
+            let _ = crate::health::probe_and_record(
+                proxy,
+                &self.test_url,
+                (!self.expected_status.is_empty()).then_some(self.expected_status.as_str()),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        }
     }
 }
 
@@ -349,20 +369,30 @@ impl ProxySelection for FallbackGroup {
             .find_member(name)
             .ok_or_else(|| MeowError::Proxy("proxy not exist".into()))?;
         self.force_set(Some(name));
-        if !proxy.alive_for_url(&self.test_url) {
-            let _ = crate::health::probe_and_record(
-                &proxy,
-                &self.test_url,
-                (!self.expected_status.is_empty()).then_some(self.expected_status.as_str()),
-                std::time::Duration::from_secs(5),
-            )
-            .await;
-        }
+        self.probe_unavailable_member(&proxy).await;
         Ok(())
     }
 
+    async fn set_verified(&self, name: &str) -> std::result::Result<bool, VerifiedSelectionError> {
+        let member =
+            Arc::clone(LockedMembers::read(&self.static_proxies, &self.provider_slots).find(name)?);
+        let changed = self
+            .active_member(false)
+            .is_none_or(|before| before.name() != name);
+        self.probe_unavailable_member(&member).await;
+        commit_verified_pin(
+            &self.static_proxies,
+            &self.provider_slots,
+            &member,
+            &self.test_url,
+            || self.force_set(Some(name)),
+        )?;
+        Ok(changed)
+    }
+
     fn force_set(&self, name: Option<&str>) {
-        *self.fixed.write() = name.map(SmolStr::from);
+        let mut fixed = self.fixed.write();
+        *fixed = name.map(Arc::from);
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }

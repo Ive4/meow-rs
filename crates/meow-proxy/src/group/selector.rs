@@ -1,6 +1,7 @@
 use super::selector_store::SelectorStore;
+use super::LockedMembers;
 use async_trait::async_trait;
-use meow_common::adapter::AppRouteSourceOptions;
+use meow_common::adapter::{AppRouteSourceOptions, VerifiedSelectionError};
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, MeowError, Metadata, ProviderSlot, Proxy,
     ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, ProxySelection, Result,
@@ -99,13 +100,17 @@ impl SelectorGroup {
     /// Selection survives provider refreshes because it is stored by name.
     pub fn select(&self, name: &str) -> bool {
         if self.contains_name(name) {
-            *self.selected.write() = Some(SmolStr::from(name));
-            if let Some(store) = &self.store {
-                store.set(&self.name, name);
-            }
+            self.force_set(Some(name));
             true
         } else {
             false
+        }
+    }
+
+    fn save_selected(&self, selected: &mut Option<SmolStr>, name: &str) {
+        *selected = Some(SmolStr::from(name));
+        if let Some(store) = &self.store {
+            store.set(&self.name, name);
         }
     }
 
@@ -290,16 +295,26 @@ impl ProxySelection for SelectorGroup {
         }
     }
 
+    async fn set_verified(&self, name: &str) -> std::result::Result<bool, VerifiedSelectionError> {
+        let members = LockedMembers::read(&self.static_proxies, &self.provider_slots);
+        let member = members.find(name)?;
+        let mut selected = self.selected.write();
+        let before = selected
+            .as_deref()
+            .and_then(|name| members.iter().find(|member| member.name() == name))
+            .or_else(|| members.iter().next());
+        let changed = before.is_none_or(|before| !Arc::ptr_eq(before, member));
+        self.save_selected(&mut selected, name);
+        Ok(changed)
+    }
+
     fn force_set(&self, name: Option<&str>) {
         // SelectorGroup is a manual-pick group with no automatic fallback.
         // Clearing (None) is intentionally a no-op — a selector without a
         // selection has no sensible routing target. Automatic groups (UrlTest,
         // Fallback) handle None by reverting to auto mode.
         if let Some(name) = name {
-            *self.selected.write() = Some(SmolStr::from(name));
-            if let Some(store) = &self.store {
-                store.set(&self.name, name);
-            }
+            self.save_selected(&mut self.selected.write(), name);
         }
     }
 

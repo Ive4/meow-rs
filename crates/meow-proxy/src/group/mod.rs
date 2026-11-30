@@ -1,12 +1,14 @@
+use meow_common::adapter::{unique_group_member, VerifiedSelectionError};
 use meow_common::atomic::AtomicU;
 use meow_common::logbook::{self, Level};
 use meow_common::{
     conn_note, failure_reason, AdapterType, Blame, CarrierChange, ChainHealth, ChainTarget,
-    ChainVerdict, MeowError, Metadata, Proxy, ProxyConn, CLOSED_BEFORE_REPLY,
+    ChainVerdict, MeowError, Metadata, ProviderSlot, Proxy, ProxyConn, CLOSED_BEFORE_REPLY,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLockReadGuard};
 use smol_str::SmolStr;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -16,6 +18,69 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info};
+
+struct LockedMembers<'a> {
+    statics: &'a [Arc<dyn Proxy>],
+    providers: Vec<RwLockReadGuard<'a, Vec<Arc<dyn Proxy>>>>,
+}
+
+impl<'a> LockedMembers<'a> {
+    fn read(statics: &'a [Arc<dyn Proxy>], providers: &'a [ProviderSlot]) -> Self {
+        let mut seen = HashSet::new();
+        let distinct: Vec<_> = providers
+            .iter()
+            .filter(|slot| seen.insert(Arc::as_ptr(slot)))
+            .collect();
+        let providers = loop {
+            let reads = distinct
+                .iter()
+                .map(|&slot| slot.try_read().ok_or(slot))
+                .collect::<Result<Vec<_>, _>>();
+            match reads {
+                Ok(guards) => break guards,
+                // A provider may hold its main slot while publishing a derived view.
+                Err(blocked) => drop(blocked.read()),
+            }
+        };
+        Self { statics, providers }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Arc<dyn Proxy>> {
+        self.statics
+            .iter()
+            .chain(self.providers.iter().flat_map(|slot| slot.iter()))
+    }
+
+    fn find(&self, name: &str) -> Result<&Arc<dyn Proxy>, VerifiedSelectionError> {
+        unique_group_member(self.iter(), name)
+    }
+}
+
+fn commit_verified_pin(
+    statics: &[Arc<dyn Proxy>],
+    providers: &[ProviderSlot],
+    candidate: &Arc<dyn Proxy>,
+    url: &str,
+    commit: impl FnOnce(),
+) -> Result<(), VerifiedSelectionError> {
+    // A nested group's liveness can read the same provider slots.
+    let alive = candidate.alive_for_url(url);
+    let members = LockedMembers::read(statics, providers);
+    let member = members
+        .find(candidate.name())
+        .map_err(|error| match error {
+            VerifiedSelectionError::MemberNotFound => VerifiedSelectionError::MemberChanged,
+            error => error,
+        })?;
+    if !Arc::ptr_eq(member, candidate) {
+        return Err(VerifiedSelectionError::MemberChanged);
+    }
+    if !alive || !member.health().alive() {
+        return Err(VerifiedSelectionError::MemberUnavailable);
+    }
+    commit();
+    Ok(())
+}
 
 /// Lock-free traffic-use generation shared by automatic proxy groups. A lazy
 /// health-check loop remembers the last generation it probed and sleeps until
@@ -767,6 +832,21 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_pin_holds_each_provider_slot_through_commit() {
+        let candidate: Arc<dyn Proxy> = test_support::MockProxy::new("candidate");
+        let first: ProviderSlot = Arc::new(parking_lot::RwLock::new(vec![Arc::clone(&candidate)]));
+        let second: ProviderSlot = Arc::new(parking_lot::RwLock::new(vec![]));
+        let slots = [Arc::clone(&first), Arc::clone(&first), Arc::clone(&second)];
+        commit_verified_pin(&[], &slots, &candidate, "http://127.0.0.1", || {
+            assert!(first.try_write().is_none());
+            assert!(second.try_write().is_none());
+        })
+        .unwrap();
+        assert!(first.try_write().is_some());
+        assert!(second.try_write().is_some());
+    }
 
     #[test]
     fn explicit_pool_pressure_never_escalates() {

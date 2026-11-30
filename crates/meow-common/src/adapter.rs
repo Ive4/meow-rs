@@ -291,6 +291,30 @@ impl AppRouteNode {
 /// the group sees the new membership on its next dial without caching.
 pub type ProviderSlot = std::sync::Arc<parking_lot::RwLock<Vec<std::sync::Arc<dyn Proxy>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedSelectionError {
+    MemberNotFound,
+    AmbiguousMember,
+    MemberChanged,
+    MemberUnavailable,
+}
+
+/// Resolve a raw name against a group's members. Multiple references to one
+/// adapter are a single selection target.
+pub fn unique_group_member<'a>(
+    members: impl IntoIterator<Item = &'a Arc<dyn Proxy>>,
+    name: &str,
+) -> std::result::Result<&'a Arc<dyn Proxy>, VerifiedSelectionError> {
+    let mut matches = members.into_iter().filter(|member| member.name() == name);
+    let first = matches
+        .next()
+        .ok_or(VerifiedSelectionError::MemberNotFound)?;
+    if matches.any(|other| !Arc::ptr_eq(first, other)) {
+        return Err(VerifiedSelectionError::AmbiguousMember);
+    }
+    Ok(first)
+}
+
 /// Runtime selection capability implemented by mihomo-compatible outbound
 /// groups. `Selector`, `URLTest`, and `Fallback` are selectable; leaf
 /// adapters and non-selectable groups return `None` from [`Proxy::selection`].
@@ -298,6 +322,11 @@ pub type ProviderSlot = std::sync::Arc<parking_lot::RwLock<Vec<std::sync::Arc<dy
 pub trait ProxySelection: Send + Sync {
     /// Validate and select a member by name.
     async fn set(&self, name: &str) -> Result<()>;
+
+    /// Commit a uniquely named member while its provider membership is stable.
+    /// The boolean reports whether the pick differed before the attempt.
+    /// An error leaves the group's selection and persisted memo untouched.
+    async fn set_verified(&self, name: &str) -> std::result::Result<bool, VerifiedSelectionError>;
 
     /// Set or clear a selection without validation. This mirrors mihomo's
     /// `SelectAble.ForceSet` and is used to unfix automatic groups before a
