@@ -14,6 +14,7 @@
 //! is committed ([`RuleProvider::spawn_initial_fetch`]).
 
 use std::collections::HashMap;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
@@ -939,11 +940,28 @@ fn http_source<'a>(
 /// The on-disk cache of an http provider, if it has a readable one.
 fn read_cache(cache_path: Option<&Path>) -> Option<Prefetched> {
     let path = cache_path?;
-    match std::fs::read(path) {
-        Ok(bytes) => {
+    let read = || -> io::Result<_> {
+        let mut file = std::fs::File::open(path)?;
+        let limit = internal_http::MAX_BODY_BYTES as u64;
+        let metadata = file.metadata()?;
+        let oversized = || io::Error::other("HTTP provider cache exceeds the payload limit");
+        if metadata.len() > limit {
+            return Err(oversized());
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(limit).read_to_end(&mut bytes)?;
+        if file.read(&mut [0])? != 0 {
+            return Err(oversized());
+        }
+        Ok(Prefetched::Cached {
+            bytes,
+            modified: metadata.modified().ok(),
+        })
+    };
+    match read() {
+        Ok(cache) => {
             debug!("rule-provider cache hit: {}", path.display());
-            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-            Some(Prefetched::Cached { bytes, modified })
+            Some(cache)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -1898,6 +1916,22 @@ mod tests {
 
     fn ctx() -> ParserContext {
         ParserContext::empty()
+    }
+
+    #[test]
+    fn an_oversized_http_cache_is_a_miss() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"payload").unwrap();
+        let Some(Prefetched::Cached { bytes, modified }) = read_cache(Some(file.path())) else {
+            panic!("ordinary cache should be available");
+        };
+        assert_eq!(bytes, b"payload");
+        assert_eq!(modified, file.as_file().metadata().unwrap().modified().ok());
+
+        file.as_file()
+            .set_len(internal_http::MAX_BODY_BYTES as u64 + 1)
+            .unwrap();
+        assert!(read_cache(Some(file.path())).is_none());
     }
 
     #[test]
