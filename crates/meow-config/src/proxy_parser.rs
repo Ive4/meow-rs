@@ -4,11 +4,11 @@ use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
+use meow_proxy::dialer::{DialerTarget, ProxyDialer, TcpDialer};
 #[cfg(feature = "ss")]
 use meow_proxy::ShadowsocksAdapter;
 #[cfg(feature = "trojan")]
 use meow_proxy::TrojanAdapter;
-use meow_proxy::dialer::{DialerTarget, ProxyDialer, TcpDialer};
 use meow_proxy::{
     AppRouteCandidate, AppRouteGroup, DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy,
     LoadBalanceGroup, RelayGroup, SelectorGroup, Socks5Adapter, UrlTestGroup,
@@ -925,7 +925,7 @@ fn parse_http(
         (Some(u), Some(p)) => Some((u.to_string(), p.to_string())),
         (None, None) => None,
         _ => {
-            return Err("http: both 'username' and 'password' must be set, or neither".to_string());
+            return Err("http: both 'username' and 'password' must be set, or neither".to_string())
         }
     };
 
@@ -998,7 +998,7 @@ fn parse_socks5(
         _ => {
             return Err(
                 "socks5: both 'username' and 'password' must be set, or neither".to_string(),
-            );
+            )
         }
     };
 
@@ -1310,10 +1310,7 @@ fn parse_trusttunnel(
             .map_err(|e| format!("trusttunnel: {e}"))?;
     options.health_check = boolean("health-check", false)?;
     if options.health_check {
-        tracing::warn!(
-            name,
-            "trusttunnel: mihomo performs idle health checks; this client currently checks only new sessions"
-        );
+        tracing::warn!(name, "trusttunnel: mihomo performs idle health checks; this client currently checks only new sessions");
     }
     #[cfg(feature = "trusttunnel-h3")]
     let transport = if quic {
@@ -2419,7 +2416,7 @@ fn parse_mux_options(
         Some(other) => {
             return Err(format!(
                 "{name}: mux option 'protocol' must be a string, got {other:?}"
-            ));
+            ))
         }
     };
     let Some(protocol) = meow_proxy::mux::Protocol::parse(protocol_str) else {
@@ -2597,7 +2594,7 @@ fn parse_vless_xhttp_config(
     servername: &str,
     tls: bool,
 ) -> std::result::Result<meow_transport::xhttp::XhttpConfig, String> {
-    use meow_transport::xhttp::{MAX_EXTRA_HEADERS, MAX_X_PADDING_BYTES, XhttpConfig};
+    use meow_transport::xhttp::{XhttpConfig, MAX_EXTRA_HEADERS, MAX_X_PADDING_BYTES};
 
     let xhttp_opts = config.get("xhttp-opts");
     let path = xhttp_opts
@@ -2789,7 +2786,7 @@ fn parse_vless_encryption(encryption: &str) -> std::result::Result<(), String> {
 #[cfg(feature = "vless")]
 fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
     use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-    use base64::{Engine, alphabet};
+    use base64::{alphabet, Engine};
     let engine = GeneralPurpose::new(
         &alphabet::URL_SAFE,
         GeneralPurposeConfig::new()
@@ -5893,16 +5890,14 @@ tls: true
             "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\npassword: p\ncipher: aes-128-gcm\n\
              plugin: gost-plugin\nplugin-opts:\n  mode: websocket\n  mux: false\n",
         );
-        assert!(
-            super::parse_proxy_provider_node(
-                &cfg,
-                true,
-                false,
-                &(std::sync::Arc::new(meow_proxy::dialer::DirectDialer)
-                    as std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>),
-            )
-            .is_ok()
-        );
+        assert!(super::parse_proxy_provider_node(
+            &cfg,
+            true,
+            false,
+            &(std::sync::Arc::new(meow_proxy::dialer::DirectDialer)
+                as std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>),
+        )
+        .is_ok());
     }
 
     /// shadow-tls is a built-in in-process plugin too — the provider gate
@@ -5915,16 +5910,14 @@ tls: true
             "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\npassword: p\ncipher: aes-128-gcm\n\
              plugin: shadow-tls\nplugin-opts:\n  host: cover.example.com\n  version: 3\n",
         );
-        assert!(
-            super::parse_proxy_provider_node(
-                &cfg,
-                true,
-                false,
-                &(std::sync::Arc::new(meow_proxy::dialer::DirectDialer)
-                    as std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>),
-            )
-            .is_ok()
-        );
+        assert!(super::parse_proxy_provider_node(
+            &cfg,
+            true,
+            false,
+            &(std::sync::Arc::new(meow_proxy::dialer::DirectDialer)
+                as std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>),
+        )
+        .is_ok());
     }
 
     /// The provider opt-in key is `allow-external-plugin` (kebab-case like

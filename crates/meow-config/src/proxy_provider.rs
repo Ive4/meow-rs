@@ -10,10 +10,12 @@ use meow_common::{ProviderSlot, Proxy};
 use meow_proxy::dialer::ProxyRegistry;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 use tracing::{info, warn};
 
 /// First retry delay for a provider whose background fetch failed (proxy-
@@ -48,6 +50,30 @@ static PROVIDER_AGE_CODEC: OnceLock<ProviderAgeCodec> = OnceLock::new();
 
 pub fn set_provider_age_codec(codec: ProviderAgeCodec) -> Result<(), ProviderAgeCodec> {
     PROVIDER_AGE_CODEC.set(codec)
+}
+
+fn is_age_payload(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"age-encryption.org/v1")
+        || bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
+}
+
+async fn read_http_cache(path: &Path) -> io::Result<Vec<u8>> {
+    let file = tokio::fs::File::open(path).await?;
+    let limit = crate::internal_http::MAX_BODY_BYTES as u64;
+    if file.metadata().await?.len() > limit {
+        return Err(io::Error::other(
+            "HTTP provider cache exceeds the payload limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut reader = file.take(limit);
+    reader.read_to_end(&mut bytes).await?;
+    if reader.into_inner().read(&mut [0]).await? != 0 {
+        return Err(io::Error::other(
+            "HTTP provider cache exceeds the payload limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub struct HealthCheckConfig {
@@ -625,6 +651,9 @@ impl ProxyProvider {
                 let userinfo = response
                     .header(subscription_userinfo::HEADER)
                     .and_then(SubscriptionUserinfo::parse);
+                if !is_age_payload(&response.body) && std::str::from_utf8(&response.body).is_err() {
+                    return Err("response body is not UTF-8".into());
+                }
                 Ok((response.body, userinfo))
             }
         }
@@ -770,8 +799,7 @@ impl ProxyProvider {
             }
             return Ok(false);
         }
-        let encrypted = content.starts_with(b"age-encryption.org/v1")
-            || content.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----");
+        let encrypted = is_age_payload(content);
         let decrypted = if encrypted {
             let identity = self
                 .def
@@ -886,7 +914,7 @@ impl ProxyProvider {
         if self.has_content() {
             return false;
         }
-        let content = match tokio::fs::read(path).await {
+        let content = match read_http_cache(path).await {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(e) => {
@@ -1063,7 +1091,21 @@ impl ProxyProvider {
             } => path,
             _ => anyhow::bail!("Proxy provider '{}' has no staged cache", self.name),
         };
-        let bytes = std::fs::read(path)?;
+        let file = std::fs::File::open(path)?;
+        let limit = if matches!(&self.vehicle, Vehicle::Http { .. }) {
+            crate::internal_http::MAX_BODY_BYTES as u64
+        } else {
+            128 * 1024 * 1024
+        };
+        if file.metadata()?.len() > limit {
+            anyhow::bail!("Proxy provider cache exceeds the payload limit");
+        }
+        let mut bytes = Vec::new();
+        let mut reader = file.take(limit);
+        reader.read_to_end(&mut bytes)?;
+        if reader.into_inner().read(&mut [0])? != 0 {
+            anyhow::bail!("Proxy provider cache exceeds the payload limit");
+        }
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -1999,7 +2041,7 @@ async fn read_cache(path: Option<&Path>, name: &str) -> Result<Vec<u8>, String> 
             "proxy-provider '{name}': fetch failed and no on-disk cache is configured"
         ));
     };
-    tokio::fs::read(path)
+    read_http_cache(path)
         .await
         .map_err(|e| format!("proxy-provider '{name}': no cache at {path:?}: {e}"))
 }
