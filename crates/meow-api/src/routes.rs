@@ -187,6 +187,14 @@ async fn require_auth_ws(
     }
 }
 
+#[derive(Clone)]
+struct EmbeddedResourceRoot(std::path::PathBuf);
+
+/// Give an embedded router its trusted resource root without enabling config persistence.
+pub fn create_embedded_router(state: Arc<AppState>, home: std::path::PathBuf) -> Router {
+    create_router(state).layer(axum::Extension(EmbeddedResourceRoot(home)))
+}
+
 pub fn create_router(state: Arc<AppState>) -> Router {
     // WS routes — accept header or ?token= query param for browser dashboard compat.
     // REST API routes gated behind the Bearer middleware (header-only).
@@ -3404,6 +3412,7 @@ struct PutConfigsBody {
 async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
+    embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
     Json(body): Json<PutConfigsBody>,
 ) -> Response {
     let force = params.get("force").is_some_and(|v| v == "true");
@@ -3539,11 +3548,16 @@ async fn put_configs(
         .iter()
         .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
         .collect();
-    let cache_dir = state
+    let embedded_config = embedded
+        .filter(|_| raw_config.flclash_require_provider_payloads == Some(true))
+        .map(|axum::Extension(root)| root.0.join("config.yaml"));
+    let embedded_path = embedded_config.as_deref().and_then(std::path::Path::to_str);
+    let resource_context = state
         .config_path
         .as_deref()
         .filter(|p| !p.is_empty())
-        .map(|path| config_cache_dir(&raw_config, path));
+        .or(embedded_path);
+    let cache_dir = resource_context.map(|path| config_cache_dir(&raw_config, path));
     // When the strict rebuild fails and `force` retries leniently, the
     // DNS reconcile below must parse with the SAME effective strictness —
     // a `#name` reference to a proxy the lenient build dropped is a hard
@@ -3694,7 +3708,7 @@ async fn put_configs(
     let dns = match reconcile_dns_config(
         &state.raw_config,
         dns_raw.as_ref().unwrap_or(&raw_config),
-        state.config_path.as_deref(),
+        resource_context,
         &proxies,
         Some(&rule_providers),
         Some(&prefetched_payloads),
@@ -3721,7 +3735,7 @@ async fn put_configs(
                     reconcile_dns_config(
                         &state.raw_config,
                         &stripped,
-                        state.config_path.as_deref(),
+                        resource_context,
                         &proxies,
                         Some(&rule_providers),
                         Some(&prefetched_payloads),
