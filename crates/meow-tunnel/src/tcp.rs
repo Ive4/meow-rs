@@ -55,7 +55,10 @@ pub(crate) const MAX_CHAIN_HOPS: usize = 16;
 /// which reports the member the next dial takes (Selector, URLTest and
 /// Fallback deterministically; round-robin while no other dial commits in
 /// between) without advancing counters or recording group use.
-fn connection_chain(adapter: &dyn ProxyAdapter, metadata: &Metadata) -> SmallVec<[Arc<str>; 1]> {
+pub(crate) fn connection_chain(
+    adapter: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> SmallVec<[Arc<str>; 1]> {
     if let Some(chain) = adapter.prepared_chain() {
         return chain.iter().cloned().collect();
     }

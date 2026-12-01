@@ -8,6 +8,12 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- With `connection-notes` enabled, the recent connection history keeps
+  completed UDP flows and UDP dial failures, including byte counts and
+  available relay or dial notes.
+
 ## [0.28.0] - 2026-10-30
 
 ### Changed

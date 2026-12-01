@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network};
-use meow_tunnel::{MatchedRule, ResolvedTarget, Tunnel, TunnelInner};
+use meow_tunnel::{MatchedRule, Tunnel, TunnelInner};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio::io::AsyncReadExt;
@@ -496,33 +496,26 @@ async fn run_session(
         let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
 
         // Client UDP follows the configured routing policy, including port 53.
-        // `_route` pins this generation's dialer registry across `dial_udp`
-        // (issue #533 review).
-        let Some(ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = inner.resolve_proxy_lazy(&mut metadata).await
-        else {
+        let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
             ));
         };
+        let proxy = target.adapter.name();
         info!(
             "UDP {} --> {} match {} using {}",
             client,
             metadata.remote_address(),
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-            proxy.name()
+            MatchedRule::new(&target.rule_name, &target.rule_payload, proxy),
+            proxy
         );
 
         let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
             inner
-                .dial_udp(proxy.as_ref(), &metadata)
+                .dial_routed_udp(&target, &metadata)
                 .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
+                .map_err(|e| format!("dial_udp via {proxy}: {e}"))?,
         );
         Ok((conn, dst_addr))
     }

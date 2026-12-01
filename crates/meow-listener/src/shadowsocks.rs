@@ -23,7 +23,7 @@
 
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network};
 use meow_transport::simple_obfs::server::{HttpObfsServer, TlsObfsServer};
-use meow_tunnel::{route_inbound_tcp, ResolvedTarget, Tunnel};
+use meow_tunnel::{route_inbound_tcp, Tunnel};
 use shadowsocks::config::{ServerConfig, ServerType};
 use shadowsocks::context::Context;
 use shadowsocks::crypto::CipherKind;
@@ -1152,37 +1152,29 @@ async fn run_ss_udp_flow<S>(
     // (issue #695): its socket may predate the new outbound binding.
     let mut flush = inner.udp_flush_watch();
     // Client UDP follows the configured routing policy, including port 53.
-    // `route` pins this generation's dialer registry across `dial_udp`
+    // `target` pins this generation's dialer registry across the dial
     // (issue #533 review) — block-scoped so a long-lived flow doesn't
     // retain a stale route table (or adapter/rule Arcs) for its whole
     // idle window.
     let conn: Arc<dyn ProxyPacketConn> = {
-        let Some(ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = inner.resolve_proxy_lazy(&mut metadata).await
-        else {
+        let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
             debug!(
                 "ss udp flow: no matching rule for {}",
                 metadata.remote_address()
             );
             return;
         };
+        let proxy = target.adapter.name();
         info!(
             "UDP {peer} --> {} match {} using {}",
             metadata.remote_address(),
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-            proxy.name()
+            MatchedRule::new(&target.rule_name, &target.rule_payload, proxy),
+            proxy
         );
-        match inner.dial_udp(proxy.as_ref(), &metadata).await {
+        match inner.dial_routed_udp(&target, &metadata).await {
             Ok(conn) => Arc::from(conn),
             Err(e) => {
-                debug!(
-                    "ss udp flow to {dst_addr}: dial_udp via {}: {e}",
-                    proxy.name()
-                );
+                debug!("ss udp flow to {dst_addr}: dial_udp via {proxy}: {e}");
                 return;
             }
         }

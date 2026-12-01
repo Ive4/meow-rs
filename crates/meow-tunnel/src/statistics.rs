@@ -153,6 +153,31 @@ pub struct ConnectionInfo {
     pub rule_payload: SmolStr,
 }
 
+impl ConnectionInfo {
+    pub(crate) fn new(
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        notes: Option<ConnNotes>,
+        proxy: Option<Arc<ProxyTraffic>>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            metadata: Arc::new(metadata),
+            counters: Arc::new(ConnCounters {
+                notes,
+                proxy,
+                ..ConnCounters::default()
+            }),
+            start: chrono_now(),
+            chains,
+            rule,
+            rule_payload,
+        }
+    }
+}
+
 /// Values exposed by the mihomo `/traffic` stream, captured together under
 /// one lock so a reader never mixes rates and totals from different sampling
 /// ticks (issue #338). Totals are the cumulative counters as observed at the
@@ -382,23 +407,12 @@ impl Statistics {
         chains: SmallVec<[Arc<str>; 1]>,
         notes: Option<ConnNotes>,
     ) -> (Uuid, Arc<ConnCounters>) {
-        let uuid = Uuid::new_v4();
-        let counters = Arc::new(ConnCounters {
-            notes,
-            proxy: chains.first().and_then(|leaf| self.proxy_counters(leaf)),
-            ..ConnCounters::default()
-        });
-        let info = ConnectionInfo {
-            id: uuid,
-            metadata: Arc::new(metadata),
-            counters: Arc::clone(&counters),
-            start: chrono_now(),
-            chains,
-            rule,
-            rule_payload,
-        };
-        self.connections.insert(uuid, info);
-        (uuid, counters)
+        let proxy = chains.first().and_then(|leaf| self.proxy_counters(leaf));
+        let info = ConnectionInfo::new(metadata, rule, rule_payload, chains, notes, proxy);
+        let id = info.id;
+        let counters = Arc::clone(&info.counters);
+        self.connections.insert(id, info);
+        (id, counters)
     }
 
     /// Select the lighter connection registry before listeners start. The
@@ -450,11 +464,10 @@ impl Statistics {
         true
     }
 
-    /// File a connection that left the live table into the recently-closed
-    /// ring, if it recorded notes. The notes stay shared with the
-    /// connection task, so a close reason noted after removal (an API
-    /// close, a reload) still shows up.
-    fn remember_closed(&self, info: ConnectionInfo) {
+    /// File a finished connection into the recently-closed ring if it
+    /// recorded notes. Notes added by the owner after an API close or reload
+    /// still show up because they are shared with its connection task.
+    pub(crate) fn remember_closed(&self, info: ConnectionInfo) {
         if info.counters.notes.is_none() {
             return;
         }

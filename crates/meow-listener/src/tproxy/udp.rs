@@ -137,22 +137,17 @@ pub(super) mod flow {
         // flow dies and the datagrams drop; a UDP-incapable outbound errors
         // at dial. Either way datagrams are never silently diverted to
         // DIRECT.
-        let Some(meow_tunnel::ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = inner.resolve_proxy_lazy(&mut metadata).await
-        else {
+        let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
             ));
         };
+        let proxy = target.adapter.name();
         info!(
             "UDP {client} --> {orig_dst} match {} using {}",
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-            proxy.name()
+            MatchedRule::new(&target.rule_name, &target.rule_payload, proxy),
+            proxy
         );
 
         // Taken before the dial so a flush landing mid-dial still ends the
@@ -160,15 +155,15 @@ pub(super) mod flow {
         let mut flush = inner.udp_flush_watch();
         let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
             inner
-                .dial_udp(proxy.as_ref(), &metadata)
+                .dial_routed_udp(&target, &metadata)
                 .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
+                .map_err(|e| format!("dial_udp via {proxy}: {e}"))?,
         );
-        // `_route` exists to pin the route-table generation across the
+        // `target` pins the route-table generation across the
         // dial only — a long-lived flow must not keep its dial-time
         // generation alive across config reloads (same contract as the
         // TCP path).
-        drop(_route);
+        drop(target);
 
         // Dedicated reader task holding one persistent buffer — reads are
         // never cancelled, so a stream-framed conn (e.g. Trojan UoT) cannot

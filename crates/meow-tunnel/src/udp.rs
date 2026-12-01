@@ -1,10 +1,14 @@
-use crate::statistics::{ProxyTraffic, Statistics};
+use crate::statistics::{ConnectionInfo, ProxyTraffic, Statistics};
+use crate::tcp::connection_chain;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner};
 use dashmap::DashMap;
 use meow_common::atomic::{AtomicU, Int};
-use meow_common::{with_dial_timeout, AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
+use meow_common::conn_notes::{ConnNotes, NoteKind};
+use meow_common::{
+    conn_note, with_dial_timeout, AdapterType, Metadata, ProxyAdapter, ProxyPacketConn,
+};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -88,22 +92,61 @@ pub fn new_nat_table() -> NatTable {
 struct CountedPacketConn {
     conn: Box<dyn ProxyPacketConn>,
     stats: Arc<Statistics>,
-    proxy: Option<Arc<ProxyTraffic>>,
+    leaf: Option<Option<Arc<ProxyTraffic>>>,
+    history: Option<Box<UdpHistory>>,
+}
+
+struct UdpHistory {
+    info: ConnectionInfo,
+    // NAT races can dial two sockets but only the winning socket carries packets.
+    used: AtomicBool,
+}
+
+impl UdpHistory {
+    fn record_packet_result<T>(&self, direction: &str, result: &meow_common::Result<T>) {
+        self.used.store(true, Ordering::Relaxed);
+        if let Err(error) = result {
+            if let Some(notes) = self.info.counters.notes() {
+                notes.push(
+                    NoteKind::Relay,
+                    format_args!("UDP {direction} failed: {error}"),
+                );
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
-        let (n, from) = self.conn.read_packet(buf).await?;
-        self.stats
-            .record_packet_download(self.proxy.as_deref(), n as Int);
+        let result = self.conn.read_packet(buf).await;
+        if let Some(history) = &self.history {
+            history.record_packet_result("read", &result);
+        }
+        let (n, from) = result?;
+        if let Some(leaf) = &self.leaf {
+            if let Some(history) = &self.history {
+                self.stats.record_download(&history.info.counters, n as Int);
+            } else {
+                self.stats.record_packet_download(leaf.as_deref(), n as Int);
+            }
+        }
         Ok((n, from))
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
-        let n = self.conn.write_packet(buf, addr).await?;
-        self.stats
-            .record_packet_upload(self.proxy.as_deref(), n as Int);
+        let result = self.conn.write_packet(buf, addr).await;
+        if let Some(history) = &self.history {
+            history.record_packet_result("write", &result);
+        }
+        let n = result?;
+        if let Some(leaf) = &self.leaf {
+            if let Some(history) = &self.history {
+                self.stats.record_upload(&history.info.counters, n as Int);
+            } else {
+                self.stats.record_packet_upload(leaf.as_deref(), n as Int);
+            }
+        }
         Ok(n)
     }
 
@@ -116,29 +159,105 @@ impl ProxyPacketConn for CountedPacketConn {
     }
 }
 
+impl Drop for CountedPacketConn {
+    fn drop(&mut self) {
+        if let Some(history) = self.history.take() {
+            if history.used.into_inner() {
+                self.stats.remember_closed(history.info);
+            }
+        }
+    }
+}
+
 impl TunnelInner {
     /// Dial a UDP flow through `proxy`, bounded like mihomo's
     /// `C.DefaultUDPTimeout`, and count what it carries toward the totals and
     /// the proxy it ends at: a group's current member, the `chains[0]` a TCP
-    /// connection records. Every inbound dials its UDP flows here. A flow
-    /// ending at REJECT or PASS is not counted: those swallow each write and
-    /// report it sent.
+    /// connection records. A flow ending at REJECT or PASS is not counted:
+    /// those swallow each write and report it sent.
     pub async fn dial_udp(
         &self,
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_counted(proxy, metadata, None).await
+    }
+
+    /// Dial a routed inbound UDP flow. When notes are enabled, a failed
+    /// dial or a finished relay enters the same bounded history as TCP.
+    pub async fn dial_routed_udp(
+        &self,
+        target: &ResolvedTarget,
+        metadata: &Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        let history = if self.stats.is_headless() {
+            None
+        } else {
+            self.connection_notes().map(|notes| (target, notes))
+        };
+        self.dial_udp_counted(target.adapter.as_ref(), metadata, history)
+            .await
+    }
+
+    async fn dial_udp_counted(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &Metadata,
+        history: Option<(&ResolvedTarget, ConnNotes)>,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let bound = proxy.prepare_connection(metadata);
         let proxy = bound.as_deref().unwrap_or(proxy);
-        let counted = udp_leaf_counters(&self.stats, proxy, metadata);
-        let conn = with_dial_timeout(proxy.name(), proxy.dial_udp(metadata)).await?;
-        let Some(leaf) = counted else {
-            return Ok(conn);
+        let leaf = udp_leaf_counters(&self.stats, proxy, metadata);
+        let info = history.map(|(target, notes)| {
+            ConnectionInfo::new(
+                metadata.pure(),
+                target.rule_name.clone(),
+                target.rule_payload.clone(),
+                connection_chain(proxy, metadata),
+                Some(notes),
+                leaf.clone().flatten(),
+            )
+        });
+        let notes = info
+            .as_ref()
+            .and_then(|info| info.counters.notes())
+            .cloned();
+        let dial = ConnNotes::scope(notes, async {
+            conn_note!(
+                Dial,
+                "Dialing UDP {} via {}",
+                metadata.remote_address(),
+                proxy.name()
+            );
+            let result = with_dial_timeout(proxy.name(), proxy.dial_udp(metadata)).await;
+            if let Err(error) = &result {
+                conn_note!(Dial, "UDP dial failed: {error}");
+            }
+            result
+        })
+        .await;
+        let conn = match dial {
+            Ok(conn) => conn,
+            Err(error) => {
+                if let Some(info) = info {
+                    self.stats.remember_closed(info);
+                }
+                return Err(error);
+            }
         };
+        if leaf.is_none() && info.is_none() {
+            return Ok(conn);
+        }
         Ok(Box::new(CountedPacketConn {
             conn,
             stats: Arc::clone(&self.stats),
-            proxy: leaf,
+            leaf,
+            history: info.map(|info| {
+                Box::new(UdpHistory {
+                    info,
+                    used: AtomicBool::new(false),
+                })
+            }),
         }))
     }
 }
@@ -339,22 +458,17 @@ pub async fn handle_udp(
     // Slow path: all client UDP, including port 53, follows routing policy.
     // `_route` pins this generation's dialer registry across the dial
     // (issue #533 review).
-    let Some(ResolvedTarget {
-        adapter: proxy,
-        rule_name,
-        rule_payload,
-        route: _route,
-    }) = tunnel.resolve_proxy_lazy(&mut metadata).await
-    else {
+    let Some(target) = tunnel.resolve_proxy_lazy(&mut metadata).await else {
         warn!("no matching rule for UDP {}", metadata.remote_address());
         return;
     };
+    let proxy = &target.adapter;
 
     info!(
         "UDP {} --> {} match {} using {}",
         src,
         dst_addr,
-        MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+        MatchedRule::new(&target.rule_name, &target.rule_payload, proxy.name()),
         proxy.name()
     );
 
@@ -364,7 +478,7 @@ pub async fn handle_udp(
     // Bounded like mihomo's `C.DefaultUDPTimeout`. An unbounded dial here is
     // worse than on TCP: the key is still unclaimed (see below), so every
     // datagram of the flow starts its own stalled dial.
-    match tunnel.dial_udp(proxy.as_ref(), &metadata).await {
+    match tunnel.dial_routed_udp(&target, &metadata).await {
         Ok(conn) if flush.is_flushed() => {
             debug!(
                 "UDP {} -> {}: sessions flushed during the dial; dropping datagram",
@@ -553,6 +667,125 @@ mod tests {
         assert!(tunnel.inner().nat_table.contains_key(&(src, dst)));
         assert_eq!(stats.snapshot(), (4, 6));
         assert_eq!(stats.proxy_traffic(), by_proxy);
+    }
+
+    #[tokio::test]
+    async fn udp_expiry_retains_closed_flow_bytes_only_with_notes() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = echo.local_addr().unwrap();
+
+        for (notes, headless) in [(true, false), (false, false), (true, true)] {
+            let tunnel = mk_tunnel();
+            let raw = serde_saphyr::from_str(
+                "proxy-groups:\n  - {name: Proxy, type: select, proxies: [DIRECT]}\n",
+            )
+            .unwrap();
+            let routing = meow_config::rebuild_from_raw(&raw).unwrap();
+            tunnel.update_routing(
+                routing.proxies,
+                vec![Box::new(meow_rules::final_rule::FinalRule::new("Proxy"))],
+                routing.dialer_registry,
+            );
+            tunnel.set_connection_notes(notes);
+            let stats = tunnel.statistics();
+            if headless {
+                stats.set_headless();
+            }
+
+            let src = "127.0.0.1:40000".parse().unwrap();
+            handle_udp(tunnel.inner(), b"ping", src, mk_metadata(src, dst)).await;
+            let mut buf = [0u8; 64];
+            let (n, peer) = tokio::time::timeout(Duration::from_secs(5), echo.recv_from(&mut buf))
+                .await
+                .expect("outbound datagram")
+                .unwrap();
+            assert_eq!(&buf[..n], b"ping");
+            echo.send_to(b"pong!!", peer).await.unwrap();
+            let table = &tunnel.inner().nat_table;
+            let session = Arc::clone(table.get(&(src, dst)).unwrap().value());
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(5), session.conn.read_packet(&mut buf))
+                    .await
+                    .expect("inbound datagram")
+                    .unwrap();
+            assert_eq!(&buf[..n], b"pong!!");
+            drop(session);
+
+            assert!(stats.recently_closed().is_empty());
+            assert_eq!(sweep_idle_sessions(table, Duration::ZERO), 1);
+            assert_eq!(stats.snapshot(), (4, 6));
+            let closed = stats.recently_closed();
+            if notes && !headless {
+                let [detail] = closed.as_slice() else {
+                    panic!(
+                        "expected exactly one expired UDP flow, got {}",
+                        closed.len()
+                    );
+                };
+                assert!(detail.closed);
+                assert!(detail.end.is_some());
+                assert_eq!(detail.info.metadata.network, Network::Udp);
+                assert_eq!(detail.info.metadata.dst_ip, Some(dst.ip()));
+                assert_eq!(detail.info.metadata.dst_port, dst.port());
+                assert_eq!(detail.info.rule, "MATCH");
+                assert_eq!(
+                    detail.info.chains.as_slice(),
+                    [Arc::from("DIRECT"), Arc::from("Proxy")]
+                );
+                assert_eq!(detail.info.counters.upload_bytes(), 4);
+                assert_eq!(detail.info.counters.download_bytes(), 6);
+            } else {
+                assert!(closed.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_failed_dial_leaves_a_zero_byte_history_entry() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw = serde_saphyr::from_str(&format!(
+            "proxies:\n  - {{name: Broken, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\n",
+            upstream.local_addr().unwrap().port(),
+        ))
+        .unwrap();
+        let upstream = tokio::spawn(async move {
+            drop(upstream.accept().await.unwrap());
+        });
+        let tunnel = mk_tunnel();
+        let routing = meow_config::rebuild_from_raw(&raw).unwrap();
+        tunnel.update_routing(
+            routing.proxies,
+            vec![Box::new(meow_rules::final_rule::FinalRule::new("Broken"))],
+            routing.dialer_registry,
+        );
+        tunnel.set_connection_notes(true);
+
+        let src = "127.0.0.1:40000".parse().unwrap();
+        let dst = "127.0.0.1:40001".parse().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_udp(tunnel.inner(), b"ping", src, mk_metadata(src, dst)),
+        )
+        .await
+        .expect("failed dial returns");
+        tokio::time::timeout(Duration::from_secs(5), upstream)
+            .await
+            .expect("dial reached the local upstream")
+            .unwrap();
+
+        assert!(tunnel.inner().nat_table.is_empty());
+        let stats = tunnel.statistics();
+        assert_eq!(stats.snapshot(), (0, 0));
+        let closed = stats.recently_closed();
+        let [detail] = closed.as_slice() else {
+            panic!("expected exactly one failed UDP flow, got {}", closed.len());
+        };
+        assert_eq!(detail.info.metadata.network, Network::Udp);
+        assert_eq!(detail.info.chains.as_slice(), [Arc::from("Broken")]);
+        assert_eq!(detail.info.counters.upload_bytes(), 0);
+        assert_eq!(detail.info.counters.download_bytes(), 0);
+        let notes = detail.info.counters.notes().unwrap().texts();
+        assert!(notes.iter().any(|note| note.starts_with("UDP dial failed")));
     }
 
     struct NoopPacketConn;
@@ -840,6 +1073,7 @@ mod tests {
     async fn concurrent_first_packets_fold_into_single_session() {
         let tunnel = mk_tunnel();
         tunnel.set_mode(TunnelMode::Global);
+        tunnel.set_connection_notes(true);
         let proxy = Arc::new(SlowDialProxy::new());
         let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
         proxies.insert(
@@ -883,6 +1117,15 @@ mod tests {
             0,
             "the losing conn must never carry traffic"
         );
+
+        assert!(tunnel.statistics().recently_closed().is_empty());
+        assert_eq!(
+            sweep_idle_sessions(&tunnel.inner().nat_table, Duration::ZERO),
+            1
+        );
+        let history = tunnel.statistics().recently_closed();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].info.counters.upload_bytes(), 12);
     }
 
     /// Conn that, when written to, first installs `replacement` at `key` —

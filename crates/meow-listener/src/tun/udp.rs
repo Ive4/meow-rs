@@ -27,7 +27,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::{ConnType, Metadata, Network};
 use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer};
-use meow_tunnel::{MatchedRule, ResolvedTarget, Tunnel};
+use meow_tunnel::{MatchedRule, Tunnel};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Instant};
 use tracing::{debug, info, warn};
@@ -357,24 +357,19 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
 
     // Non-hijacked client traffic follows the same policy on every port.
-    let Some(ResolvedTarget {
-        adapter: proxy,
-        rule_name,
-        rule_payload,
-        route: _route,
-    }) = inner.resolve_proxy_lazy(&mut metadata).await
-    else {
+    let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
         return Err(format!(
             "no matching rule for {}",
             metadata.remote_address()
         ));
     };
+    let proxy = target.adapter.name();
     info!(
         "UDP {} --> {} match {} using {}",
         src,
         metadata.remote_address(),
-        MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-        proxy.name()
+        MatchedRule::new(&target.rule_name, &target.rule_payload, proxy),
+        proxy
     );
 
     // Taken before the dial so a flush landing mid-dial still ends the flow
@@ -382,14 +377,14 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let mut flush = inner.udp_flush_watch();
     let conn: std::sync::Arc<dyn meow_common::ProxyPacketConn> = std::sync::Arc::from(
         inner
-            .dial_udp(proxy.as_ref(), &metadata)
+            .dial_routed_udp(&target, &metadata)
             .await
-            .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
+            .map_err(|e| format!("dial_udp via {proxy}: {e}"))?,
     );
-    // `_route` exists to pin the route-table generation across the dial
+    // `target` pins the route-table generation across the dial
     // only — a long-lived flow must not keep its dial-time generation
     // alive across config reloads.
-    drop(_route);
+    drop(target);
 
     // Upstream replies are pumped by a dedicated reader task holding one
     // persistent buffer: reads are never cancelled, so a stream-framed
