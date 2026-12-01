@@ -35,6 +35,7 @@ use tracing::{debug, info, warn};
 
 use crate::dropped_providers::DroppedProviders;
 use crate::internal_http;
+use crate::provider_file;
 use crate::proxy_provider::{
     BACKGROUND_RETRY_MAX, BACKGROUND_RETRY_MIN, MAX_REVALIDATION_ATTEMPTS,
 };
@@ -285,7 +286,7 @@ impl RuleProvider {
                 )
                 .await?
             }
-            ProviderType::File => tokio::fs::read(&self.vehicle)
+            ProviderType::File => provider_file::read_local_async(Path::new(&self.vehicle))
                 .await
                 .with_context(|| format!("reading provider file {}", self.vehicle))?,
             ProviderType::Inline => return Ok(()),
@@ -921,7 +922,8 @@ fn read_file_payload(
 ) -> Result<Vec<u8>> {
     let path = resolve_path(cfg, cache_dir, name, false)?
         .ok_or_else(|| anyhow!("file provider '{name}' requires a 'path'"))?;
-    std::fs::read(&path).with_context(|| format!("reading provider file {}", path.display()))
+    provider_file::read_local(&path)
+        .with_context(|| format!("reading provider file {}", path.display()))
 }
 
 /// An http provider's `url:` and resolved cache location.
@@ -1353,7 +1355,7 @@ fn load_file(
     let bytes_owned;
     let bytes: &[u8] = match prefetched {
         Some(b) => b,
-        None => match std::fs::read(&path) {
+        None => match provider_file::read_local(&path) {
             Ok(b) => {
                 bytes_owned = b;
                 &bytes_owned
@@ -2095,6 +2097,45 @@ mod tests {
         let p = out.get("test").unwrap();
         assert_eq!(p.behavior, RuleSetBehavior::Domain);
         assert_eq!(p.rule_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_file_payload_is_rejected_and_keeps_live_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        std::fs::write(&path, OLD_RULES).unwrap();
+        let raw = RawRuleProvider {
+            provider_type: "file".to_string(),
+            behavior: "domain".to_string(),
+            format: Some("yaml".to_string()),
+            url: None,
+            path: Some("rules.yaml".to_string()),
+            interval: None,
+            proxy: None,
+            header: None,
+            payload: None,
+        };
+        let providers = HashMap::from([("test".to_string(), raw.clone())]);
+        let out = load_providers(&providers, Some(dir.path()), &ctx(), None, true).unwrap();
+        let live = &out["test"];
+        let previous = live.snapshot();
+        assert!(previous.matches_domain("old.example"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(128 * 1024 * 1024 + 1)
+            .unwrap();
+
+        let err = read_file_payload("test", &raw, Some(dir.path()))
+            .err()
+            .expect("prefetch must reject the oversized file");
+        assert!(format!("{err:#}").contains("exceeds 128 MiB"), "{err:#}");
+        let cold = load_providers(&providers, Some(dir.path()), &ctx(), None, true).unwrap();
+        assert_eq!(cold["test"].rule_count(), 0);
+        let err = live.refresh().await.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds 128 MiB"), "{err:#}");
+        assert!(Arc::ptr_eq(&live.snapshot(), &previous));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::dropped_providers::DroppedProviders;
+use crate::provider_file;
 use crate::proxy_parser;
 use crate::raw::{RawConfig, RawHealthCheck, RawProxyProvider};
 use crate::subscription_userinfo::{self, SubscriptionUserinfo};
@@ -10,7 +11,7 @@ use meow_common::{ProviderSlot, Proxy};
 use meow_proxy::dialer::ProxyRegistry;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -612,7 +613,7 @@ impl ProxyProvider {
     async fn fetch_source(&self) -> Result<(Vec<u8>, Option<SubscriptionUserinfo>), String> {
         let registry = &self.dialer_registry;
         match &self.vehicle {
-            Vehicle::File(path) => tokio::fs::read(path)
+            Vehicle::File(path) => provider_file::read_local_async(path)
                 .await
                 .map(|text| (text, None))
                 .map_err(|e| {
@@ -1042,14 +1043,8 @@ impl ProxyProvider {
     /// `spawn_initial_fetch` re-parses under the full preresolve, leaving
     /// the nodes it serves identical to a boot load.
     ///
-    /// Two failure-shape notes: the file read is deliberately unbounded —
-    /// boot reads the same path inline, so a size cap here would only
-    /// fork the verdicts (operator-controlled local content, same
-    /// exposure class as the config file itself). And a panic inside the
-    /// load surfaces as `Err` via the join below, rejecting the candidate
-    /// — where the same panic in a detached fetch task used to end only
-    /// that task, here it fails the PUT loudly, which is the safer
-    /// direction for a parse bug.
+    /// The local payload size limit applies at boot and on reload.
+    /// A panic inside the load rejects the candidate via the join below.
     pub(crate) fn initial_load_blocking(&self, strict: bool) -> anyhow::Result<bool> {
         debug_assert!(
             self.is_file_vehicle(),
@@ -1083,29 +1078,18 @@ impl ProxyProvider {
     }
 
     pub(crate) fn require_runtime_cache_blocking(&self) -> anyhow::Result<()> {
-        let path = match &self.vehicle {
-            Vehicle::File(path)
-            | Vehicle::Http {
+        let bytes = match &self.vehicle {
+            Vehicle::File(path) => provider_file::read_local(path)?,
+            Vehicle::Http {
                 cache_path: Some(path),
                 ..
-            } => path,
+            } => provider_file::read_bounded(
+                path,
+                crate::internal_http::MAX_BODY_BYTES as u64,
+                "Proxy provider cache exceeds the payload limit",
+            )?,
             _ => anyhow::bail!("Proxy provider '{}' has no staged cache", self.name),
         };
-        let file = std::fs::File::open(path)?;
-        let limit = if matches!(&self.vehicle, Vehicle::Http { .. }) {
-            crate::internal_http::MAX_BODY_BYTES as u64
-        } else {
-            128 * 1024 * 1024
-        };
-        if file.metadata()?.len() > limit {
-            anyhow::bail!("Proxy provider cache exceeds the payload limit");
-        }
-        let mut bytes = Vec::new();
-        let mut reader = file.take(limit);
-        reader.read_to_end(&mut bytes)?;
-        if reader.into_inner().read(&mut [0])? != 0 {
-            anyhow::bail!("Proxy provider cache exceeds the payload limit");
-        }
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -4151,6 +4135,42 @@ header:
         .err()
         .expect("a strict file payload defect must still fail the load");
         assert!(err.to_string().contains("nosuchtype"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oversized_file_payload_is_rejected_and_keeps_live_proxies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.yaml");
+        std::fs::write(&path, ONE_NODE).unwrap();
+        let provider = ProxyProvider::new(
+            "f",
+            &raw_file_provider("nodes.yaml"),
+            Some(dir.path()),
+            false,
+            true,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(provider.initial_load(true).await.unwrap());
+        let previous = provider.proxies();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(128 * 1024 * 1024 + 1)
+            .unwrap();
+
+        let cold_error = provider
+            .fetch_content(false)
+            .await
+            .err()
+            .expect("initial acquisition must reject the oversized file");
+        assert!(cold_error.contains("exceeds 128 MiB"), "{cold_error}");
+        let refresh_error = provider.refresh().await.unwrap_err();
+        assert!(refresh_error.contains("exceeds 128 MiB"), "{refresh_error}");
+        let retained = provider.proxies();
+        assert_eq!(retained.len(), 1);
+        assert!(Arc::ptr_eq(&retained[0], &previous[0]));
     }
 
     /// A missing `file:` is an *acquisition* failure, not a payload
