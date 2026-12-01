@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
@@ -37,6 +37,18 @@ pub(crate) const MAX_REVALIDATION_ATTEMPTS: u32 = 5;
 /// the plan usage its server reported (see
 /// [`ProxyProvider::subscription_userinfo`]).
 const USERINFO_SUFFIX: &str = ".subscription-userinfo";
+
+#[derive(Clone, Copy)]
+pub struct ProviderAgeCodec {
+    pub validate: fn(&str) -> bool,
+    pub decrypt: fn(&[u8], &str) -> Option<Vec<u8>>,
+}
+
+static PROVIDER_AGE_CODEC: OnceLock<ProviderAgeCodec> = OnceLock::new();
+
+pub fn set_provider_age_codec(codec: ProviderAgeCodec) -> Result<(), ProviderAgeCodec> {
+    PROVIDER_AGE_CODEC.set(codec)
+}
 
 pub struct HealthCheckConfig {
     pub url: String,
@@ -335,6 +347,14 @@ impl ProxyProvider {
             .as_ref()
             .map(crate::raw::flatten_header_map)
             .unwrap_or_default();
+        if let Some(identity) = raw.age_secret_key.as_ref().filter(|key| !key.0.is_empty()) {
+            if !PROVIDER_AGE_CODEC
+                .get()
+                .is_some_and(|codec| (codec.validate)(&identity.0))
+            {
+                return Err(format!("proxy-provider '{name}': invalid age identity"));
+            }
+        }
 
         // `proxy:` routes this provider's fetches through a named proxy or
         // group, resolved against `dialer_registry` at fetch time so the
@@ -399,7 +419,7 @@ impl ProxyProvider {
                 Some(_) => {
                     return Err(format!(
                         "proxy-provider '{name}': override.additional-prefix must be a string"
-                    ))
+                    ));
                 }
             }
             match over.get("dialer-proxy") {
@@ -563,10 +583,10 @@ impl ProxyProvider {
     ///
     /// An HTTP fetch also returns the plan usage the response reported in
     /// its `subscription-userinfo` header.
-    async fn fetch_source(&self) -> Result<(String, Option<SubscriptionUserinfo>), String> {
+    async fn fetch_source(&self) -> Result<(Vec<u8>, Option<SubscriptionUserinfo>), String> {
         let registry = &self.dialer_registry;
         match &self.vehicle {
-            Vehicle::File(path) => tokio::fs::read_to_string(path)
+            Vehicle::File(path) => tokio::fs::read(path)
                 .await
                 .map(|text| (text, None))
                 .map_err(|e| {
@@ -605,9 +625,7 @@ impl ProxyProvider {
                 let userinfo = response
                     .header(subscription_userinfo::HEADER)
                     .and_then(SubscriptionUserinfo::parse);
-                let text = String::from_utf8(response.body)
-                    .map_err(|e| format!("response body is not UTF-8: {e}"))?;
-                Ok((text, userinfo))
+                Ok((response.body, userinfo))
             }
         }
     }
@@ -624,7 +642,7 @@ impl ProxyProvider {
     /// may still be rejected (see [`Self::initial_load_blocking`]) — the
     /// rejection itself is already reported, and the provider might never
     /// be committed under this name.
-    async fn fetch_content(&self, record_failure: bool) -> Result<(String, Source), String> {
+    async fn fetch_content(&self, record_failure: bool) -> Result<(Vec<u8>, Source), String> {
         let e = match self.fetch_source().await {
             Ok((text, userinfo)) => return Ok((text, Source::Fetched(userinfo))),
             Err(e) => e,
@@ -647,13 +665,13 @@ impl ProxyProvider {
 
     /// Persist a parsed-and-committed HTTP payload for offline fallback,
     /// atomically ([`write_atomic`]).
-    async fn write_cache(&self, text: &str) {
+    async fn write_cache(&self, bytes: &[u8]) {
         if let Vehicle::Http {
             cache_path: Some(cache_path),
             ..
         } = &self.vehicle
         {
-            write_atomic(cache_path, text.as_bytes()).await;
+            write_atomic(cache_path, bytes).await;
         }
     }
 
@@ -723,13 +741,13 @@ impl ProxyProvider {
     /// entry — the verdict belongs to the rebuild's return value.
     async fn ingest(
         &self,
-        content: String,
+        content: &[u8],
         source: Source,
         ech: EchResolution,
         record: bool,
     ) -> Result<bool, anyhow::Error> {
         let strict = self.strict.load(Ordering::Relaxed);
-        let hash = content_hash(&content);
+        let hash = content_hash(content);
         let from_remote = matches!(source, Source::Fetched(_));
         // `ech_pending` is read, not consumed: a still-owed resolve bypasses
         // the dedup so the bytes re-parse under `Resolve`, and the flag is
@@ -752,10 +770,34 @@ impl ProxyProvider {
             }
             return Ok(false);
         }
-        let (proxies, ech_resolved) = self.parse_proxies(&content, ech).await?;
+        let encrypted = content.starts_with(b"age-encryption.org/v1")
+            || content.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----");
+        let decrypted = if encrypted {
+            let identity = self
+                .def
+                .age_secret_key
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Proxy provider requires an age identity"))?;
+            Some(
+                PROVIDER_AGE_CODEC
+                    .get()
+                    .and_then(|codec| (codec.decrypt)(content, &identity.0))
+                    .ok_or_else(|| anyhow::anyhow!("Proxy provider age decryption failed"))?,
+            )
+        } else {
+            None
+        };
+        let payload = std::str::from_utf8(decrypted.as_deref().unwrap_or(content))?;
+        let (proxies, ech_resolved) = self.parse_proxies(payload, ech).await.map_err(|error| {
+            if encrypted {
+                anyhow::anyhow!("Decrypted proxy provider contains an invalid payload")
+            } else {
+                error
+            }
+        })?;
         match source {
             Source::Fetched(userinfo) => {
-                self.write_cache(&content).await;
+                self.write_cache(content).await;
                 // Rewritten with the cache whether it changed or not, so
                 // the two on disk always come from the same fetch.
                 self.set_userinfo(userinfo);
@@ -844,7 +886,7 @@ impl ProxyProvider {
         if self.has_content() {
             return false;
         }
-        let content = match tokio::fs::read_to_string(path).await {
+        let content = match tokio::fs::read(path).await {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
             Err(e) => {
@@ -853,7 +895,7 @@ impl ProxyProvider {
             }
         };
         if let Err(e) = self
-            .ingest(content, Source::Cache, EchResolution::Resolve, true)
+            .ingest(&content, Source::Cache, EchResolution::Resolve, true)
             .await
         {
             warn!(provider = %self.name, path = ?path, error = %e, "ignoring unparseable provider cache");
@@ -935,7 +977,7 @@ impl ProxyProvider {
                 return Ok(false);
             }
         };
-        match self.ingest(content, source, ech, record).await {
+        match self.ingest(&content, source, ech, record).await {
             Ok(_) => Ok(true),
             Err(e) => {
                 if record {
@@ -1007,8 +1049,7 @@ impl ProxyProvider {
     }
 
     pub async fn load_candidate_payload(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        let content = String::from_utf8(bytes.to_vec())?;
-        self.ingest(content, Source::Cache, EchResolution::Defer, false)
+        self.ingest(bytes, Source::Cache, EchResolution::Defer, false)
             .await?;
         Ok(())
     }
@@ -1053,7 +1094,7 @@ impl ProxyProvider {
         let result = match self.fetch_source().await {
             Ok((content, userinfo)) => self
                 .ingest(
-                    content,
+                    &content,
                     Source::Fetched(userinfo),
                     EchResolution::Resolve,
                     true,
@@ -1429,7 +1470,7 @@ impl ProxyProvider {
             Ok((content, userinfo)) => {
                 match self
                     .ingest(
-                        content,
+                        &content,
                         Source::Fetched(userinfo),
                         EchResolution::Resolve,
                         true,
@@ -1462,7 +1503,7 @@ impl ProxyProvider {
     pub async fn acquire_initial(&self) -> anyhow::Result<()> {
         let _generation = self.refresh_lock.lock().await;
         let (content, source) = self.fetch_content(true).await.map_err(anyhow::Error::msg)?;
-        self.ingest(content, source, EchResolution::Resolve, true)
+        self.ingest(&content, source, EchResolution::Resolve, true)
             .await
             .map(|_| ())
             .inspect_err(|e| self.logbook_failed(&e.to_string()))
@@ -1915,7 +1956,7 @@ fn compile_opt_regex(
 /// Content hash for the unchanged-payload dedup — `DefaultHasher`
 /// (SipHash) is fine here; this is a same-process dedup, not a checksum
 /// persisted or compared across trust boundaries.
-fn content_hash(content: &str) -> u64 {
+fn content_hash(content: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     content.hash(&mut h);
@@ -1952,13 +1993,13 @@ async fn write_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
-async fn read_cache(path: Option<&Path>, name: &str) -> Result<String, String> {
+async fn read_cache(path: Option<&Path>, name: &str) -> Result<Vec<u8>, String> {
     let Some(path) = path else {
         return Err(format!(
             "proxy-provider '{name}': fetch failed and no on-disk cache is configured"
         ));
     };
-    tokio::fs::read_to_string(path)
+    tokio::fs::read(path)
         .await
         .map_err(|e| format!("proxy-provider '{name}': no cache at {path:?}: {e}"))
 }
@@ -1987,11 +2028,12 @@ fn build_health_check_config(raw: Option<&RawHealthCheck>) -> Option<HealthCheck
 mod tests {
     use super::*;
     use crate::raw::RawProxyProvider;
-    use crate::test_support::{eventually, Origin, TestLogbook};
+    use crate::test_support::{Origin, TestLogbook, eventually};
 
     fn raw_file_provider(path: &str) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "file".to_string(),
+            age_secret_key: None,
             url: None,
             path: Some(path.to_string()),
             interval: None,
@@ -2060,6 +2102,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            age_secret_key: None,
             url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
             path: Some("/etc/cron.d/pwned".to_string()),
             interval: None,
@@ -2112,6 +2155,7 @@ mod tests {
             "h".to_string(),
             RawProxyProvider {
                 provider_type: "http".to_string(),
+                age_secret_key: None,
                 url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
                 path: None, // implicit cache location from the name
                 interval: None,
@@ -2141,6 +2185,7 @@ mod tests {
         );
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            age_secret_key: None,
             url: Some("https://example.com/proxies.yaml".to_string()),
             path: None,
             interval: None,
@@ -2157,9 +2202,10 @@ mod tests {
         };
         let p = ProxyProvider::new("airport", &raw, None, true, false, Default::default()).unwrap();
         assert_eq!(p.vehicle_type, "HTTP");
-        assert!(p
-            .header
-            .contains(&("X-Token".to_string(), "secret".to_string())));
+        assert!(
+            p.header
+                .contains(&("X-Token".to_string(), "secret".to_string()))
+        );
     }
 
     #[test]
@@ -2179,6 +2225,7 @@ mod tests {
         );
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            age_secret_key: None,
             url: Some("https://example.com/proxies.yaml".to_string()),
             path: None,
             interval: None,
@@ -3367,6 +3414,7 @@ header:
     fn raw_http_provider(url: &str, proxy: Option<&str>) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "http".to_string(),
+            age_secret_key: None,
             url: Some(url.to_string()),
             path: None,
             interval: None,

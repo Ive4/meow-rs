@@ -1,21 +1,21 @@
 use axum::{
+    Router,
     body::Body,
     extract::ws::{Message, WebSocketUpgrade},
     extract::{FromRequestParts, Path, Query, Request, State},
-    http::{header, request::Parts, StatusCode},
+    http::{StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::{delete, get, post, put},
-    Router,
 };
 use dashmap::DashMap;
-use meow_common::logbook::{self, Level};
 use meow_common::TunnelMode;
+use meow_common::logbook::{self, Level};
 use meow_config::{
+    NamedListener,
     proxy_provider::ProxyProvider,
     raw::{RawAutoRoute, RawConfig, RawProxyGroup, RawSubscription, RawTun},
     rule_provider::RuleProvider,
-    NamedListener,
 };
 use meow_tunnel::{TrackedTcp, Tunnel};
 use parking_lot::RwLock;
@@ -23,16 +23,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{Mutex, broadcast};
 use tower_http::cors::CorsLayer;
 use tracing::{debug, info, warn};
 
 #[cfg(feature = "listener-tun")]
 use meow_listener::TunListener;
 
-use crate::log_stream::{parse_log_level, LogMessage};
+use crate::log_stream::{LogMessage, parse_log_level};
 use crate::ui;
-use crate::{preinstall_global_route_binding, OutboundBinding, PreinstalledBinding};
+use crate::{OutboundBinding, PreinstalledBinding, preinstall_global_route_binding};
 
 struct MaybeWebSocket(Option<WebSocketUpgrade>);
 
@@ -2910,7 +2910,7 @@ async fn get_chain_health(
     Query(params): Query<DelayParams>,
     Query(ChainHealthParams { dialer }): Query<ChainHealthParams>,
 ) -> Response {
-    use meow_proxy::health::{diagnose_chain, ChainDiagnosisError};
+    use meow_proxy::health::{ChainDiagnosisError, diagnose_chain};
 
     let timeout = match parse_delay_params(&params) {
         Ok(t) => t,
@@ -3414,15 +3414,15 @@ async fn put_configs(
             Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
         },
         (_, Some(b64)) => {
-            use base64::engine::general_purpose::STANDARD;
             use base64::Engine as _;
+            use base64::engine::general_purpose::STANDARD;
             let Ok(bytes) = STANDARD.decode(&b64) else {
                 return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid base64");
             };
             match String::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(_) => {
-                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8")
+                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8");
                 }
             }
         }
@@ -3430,7 +3430,7 @@ async fn put_configs(
             return reload_rejected(
                 StatusCode::BAD_REQUEST,
                 "request body must contain 'path' or 'payload'",
-            )
+            );
         }
     };
 
@@ -3440,7 +3440,7 @@ async fn put_configs(
     let mut raw_config: RawConfig = match meow_config::parse_raw_yaml(&yaml) {
         Ok(c) => c,
         Err(e) => {
-            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"))
+            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"));
         }
     };
 
@@ -4907,6 +4907,7 @@ mod tests {
         std::fs::write(&path, "proxies: []\n").unwrap();
         let raw = RawProxyProvider {
             provider_type: "file".to_string(),
+            age_secret_key: None,
             url: None,
             path: Some("p.yaml".to_string()),
             interval: Some(1),

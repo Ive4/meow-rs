@@ -661,6 +661,8 @@ pub struct RawProxyProvider {
     )]
     pub exclude_type: Option<Vec<String>>,
     pub health_check: Option<RawHealthCheck>,
+    #[serde(default, skip_serializing)]
+    pub age_secret_key: Option<ProviderAgeIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<HashMap<String, StringOrList>>,
     /// Opt-in: allow `plugin:` fields on this provider's nodes to name
@@ -689,6 +691,16 @@ pub struct RawProxyProvider {
     /// `additional-prefix`; other keys warn at load time.
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     pub override_: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(Deserialize, Clone, PartialEq)]
+#[serde(transparent)]
+pub struct ProviderAgeIdentity(pub String);
+
+impl std::fmt::Debug for ProviderAgeIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[redacted age identity]")
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
