@@ -1,0 +1,26 @@
+[package]
+name = "flclash-profile-codec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+aes-gcm = "0.10"
+base64 = "0.22"
+meow-common = { path = "../../../crates/meow-common" }
+regex = "1"
+pbkdf2 = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = "=2.0.0"
+sha2 = "0.10"
+url = "2"
+zeroize = "1"
+age = { version = "0.11", features = ["armor"] }
+age-core = "0.11"
+bech32 = "0.11"
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "chacha", "mlkem", "x25519"] }

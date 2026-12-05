@@ -8,6 +8,8 @@ meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mi
 
 ## Build Commands
 
+For FlClash binary releases, JNI/C ABI calls, TUN descriptor ownership, or desktop IPC, read [the FlClash Core integration manual](docs/flclash-core.md).
+
 ```bash
 # Build (requires Rust 1.91+, pinned via workspace rust-version; the
 # repo pins a specific channel via rust-toolchain.toml — see its header)

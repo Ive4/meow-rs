@@ -1,0 +1,184 @@
+name: FlClash Core binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New fork release tag, for example v0.30.0-f.2
+        required: true
+        type: string
+      publish:
+        description: Publish a GitHub Release after the build matrix succeeds
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flclash-core-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TARGET_DIR: ${{ github.workspace }}/integrations/flclash/target
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc, msvc: x64 }
+          - { runner: windows-2022, target: aarch64-pc-windows-msvc, msvc: amd64_arm64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04, target: armv7-linux-androideabi, mobile: android }
+          - { runner: ubuntu-24.04, target: aarch64-linux-android, mobile: android }
+          - { runner: ubuntu-24.04, target: x86_64-linux-android, mobile: android }
+          - { runner: ubuntu-24.04, target: aarch64-unknown-linux-ohos, mobile: ohos }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-ohos, mobile: ohos }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Select release version and Rust target
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version=$(sed -nE '/^\[workspace\.package\]/,/^\[/s/^version = "([^"]+)".*/\1/p' Cargo.toml)
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-f\.[1-9][0-9]*$ ||
+                "$RELEASE_TAG" != "v$version"-f.* ]]; then
+            echo "::error::Expected release tag v$version-f.N"
+            exit 1
+          fi
+          toolchain=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' integrations/flclash/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          rustup target add --toolchain "$toolchain" "$TARGET"
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          echo "FLCLASH_ENGINE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ matrix.msvc }}
+
+      - uses: ilammy/setup-nasm@v1
+        if: matrix.msvc == 'x64'
+
+      - name: Configure Windows compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path -LiteralPath "$llvm/libclang.dll")) { throw 'Missing libclang.dll' }
+          $llvm >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          $includes = ($env:INCLUDE -split ';' | Where-Object { $_ } | ForEach-Object { '-isystem "' + $_ + '"' }) -join ' '
+          "BINDGEN_EXTRA_CLANG_ARGS_$($env:TARGET.Replace('-', '_'))=--target=$env:TARGET -fms-extensions -fms-compatibility $includes" >> $env:GITHUB_ENV
+          'RUSTFLAGS=-C target-feature=+crt-static' >> $env:GITHUB_ENV
+
+      - name: Install Linux native build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends clang libclang-dev nasm ninja-build
+
+      - name: Install macOS assembly tools
+        if: runner.os == 'macOS'
+        run: |
+          command -v nasm >/dev/null || brew install nasm
+
+      - name: Setup Android NDK
+        if: matrix.mobile == 'android'
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+
+      - name: Setup OpenHarmony native SDK
+        if: matrix.mobile == 'ohos'
+        id: ohos
+        uses: openharmony-rs/setup-ohos-sdk@cfd996a9cff9e72a7e59827cb5424fcfae4ada3e
+        with:
+          version: '7.0'
+          components: native
+          cache: false
+
+      - name: Build and check desktop executable
+        if: matrix.mobile == ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path integrations/flclash/Cargo.toml --release --locked --target "$TARGET" --bin FlClashCore
+          extension=''
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then extension='.exe'; fi
+          mkdir -p dist/flclash
+          binary="$CARGO_TARGET_DIR/$TARGET/release/FlClashCore$extension"
+          cp "$binary" "dist/flclash/FlClashCore-$TARGET$extension"
+          if [[ "$TARGET" != 'aarch64-pc-windows-msvc' ]]; then
+            test "$("$binary" --version | tr -d '\r')" = "meow-rs $FLCLASH_ENGINE_VERSION"
+          fi
+
+      - name: Build and check mobile library
+        if: matrix.mobile != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          OHOS_NDK_HOME: ${{ steps.ohos.outputs.ohos_sdk_native }}
+        run: bash integrations/flclash/build-mobile.sh "$TARGET" dist/flclash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flclash-${{ matrix.target }}
+          path: dist/flclash/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: inputs.publish && github.repository == 'Ive4/meow-rs' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flclash-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the complete build matrix
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 16
+          sha256sum * > SHA256SUMS
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Prebuilt FlClash compatibility Core from commit $GITHUB_SHA.
+
+          Desktop executables use the FlClash IPC and backup entrypoints. Android and HarmonyOS libraries target their own JNI or C ABI. Fetch the matching C++ runtime with each mobile library.
+
+          See the [binary integration manual](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/flclash-core.md) for asset names, SHA-256 verification and loading contracts.
+          EOF
+          gh release create "$RELEASE_TAG" ./* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "FlClash Core $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"

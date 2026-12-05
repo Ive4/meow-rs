@@ -2941,7 +2941,12 @@ fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
         || urls_tagged(&dns.fallback)
         || urls_tagged(&dns.default_nameserver)
         || urls_tagged(&dns.proxy_server_nameserver)
-        || urls_tagged(&dns.direct_nameserver)
+        || dns.direct_nameserver.as_deref().is_some_and(|servers| {
+            servers.iter().any(|server| {
+                meow_config::dns_parser::parse_direct_nameserver_entry(server, |_| true)
+                    .is_ok_and(|entry| entry.proxy.is_some())
+            })
+        })
         || dns
             .nameserver_policy
             .iter()

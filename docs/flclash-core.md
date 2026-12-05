@@ -1,0 +1,128 @@
+# FlClash Core binary integration
+
+The [FlClash compatibility crate](../integrations/flclash/Cargo.toml) builds
+against the engine in this repository. Its [release workflow](../.github/workflows/flclash-core.yml)
+publishes the executables and native libraries consumed by FlClash. The
+compatibility crate carries the [FlClash license](../integrations/flclash/LICENSE).
+
+## Select the Release asset
+
+Pin a fork tag such as `v0.30.0-f.2` and the SHA-256 of every asset the caller
+uses. Use `https://github.com/Ive4/meow-rs/releases/download/<tag>/<asset>`.
+
+| Platform | Target | Release assets |
+| --- | --- | --- |
+| Windows | `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc` | `FlClashCore-<target>.exe` |
+| Linux | `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu` | `FlClashCore-<target>` |
+| macOS | `x86_64-apple-darwin` or `aarch64-apple-darwin` | `FlClashCore-<target>` |
+| Android `armeabi-v7a` | `armv7-linux-androideabi` | `libflclash_rust-<target>.so` and `libc++_shared-<target>.so` |
+| Android `arm64-v8a` | `aarch64-linux-android` | same pair |
+| Android `x86_64` | `x86_64-linux-android` | same pair |
+| HarmonyOS `arm64-v8a` | `aarch64-unknown-linux-ohos` | same pair |
+| HarmonyOS `x86_64` | `x86_64-unknown-linux-ohos` | same pair |
+
+Package mobile assets as `libflclash_rust.so` and `libc++_shared.so` in the
+matching ABI directory. Android builds target API 24 with NDK r28c.
+HarmonyOS builds use the OpenHarmony API 26 native SDK.
+For desktop, install the executable with the name expected by the launcher.
+The Flutter launcher uses `FlClashCoreRust` and Tauri uses `FlClashCore`
+with the `.exe` extension on Windows.
+
+Verify the released bytes before loading, signing or renaming them:
+
+```sh
+tag=v0.30.0-f.2
+asset=libflclash_rust-aarch64-linux-android.so
+gh release download "$tag" --repo Ive4/meow-rs --pattern "$asset" --pattern SHA256SUMS
+awk -v asset="$asset" '$2 == asset { print }' SHA256SUMS | sha256sum -c -
+llvm-nm -D --defined-only "$asset" | grep Java_com_follow_clash_core_rust_Mobile_startTun
+```
+
+Repeat checksum verification for the matching C++ runtime. Application
+builds should pin the checksum in their own source tree. A missing asset,
+wrong architecture, mismatched checksum or missing required export fails
+the build.
+
+## Android JNI
+
+Load the library with `System.loadLibrary("flclash_rust")`. Native methods
+are static on `com.follow.clash.core.rust.Mobile`. Match the package, class,
+method signatures, and callback method names to
+[the JNI exports](../integrations/flclash/src/mobile.rs).
+
+| Call | Contract |
+| --- | --- |
+| `quickSetup(String init, String setup, ResultHandler result)` | Initialize the Core home and apply the profile. Wait for the callback before starting the listener. |
+| `invokeMethod(String request, ResultHandler result)` | Send the FlClash JSON method envelope. Use the result callback to correlate replies. |
+| `setEventListener(ResultHandler handler)` | Register a callback for Core event envelopes. Dispatch UI work to the UI thread. |
+| `startTun(int fd, TunHandler handler, String stack, String address, String dns, String options) → boolean` | Pass a nonnegative fd detached from the Android descriptor wrapper. Ownership transfers even if setup fails. Rust holds its own duplicate for the active TUN. |
+| `stopTun()` | Stop and join the TUN generation. Serialize start and stop in the service. |
+| `startListener()` and `stopListener()` | Control listeners when the service has no TUN. |
+| `backupCodec(byte[] request) → byte[]` | Synchronous UTF-8 JSON codec. Run on a worker. |
+
+Implement `TunHandler.protect(int fd) → boolean` with
+`VpnService.protect(fd)`. The fd passed to the callback belongs to the
+outbound dialer. Expose `resolveUid(int protocol, String local, String remote)`
+and `resolvePackage(int uid)` for connection owner lookup. Keep the callbacks
+available through TUN stop and preserve their JVM names through shrinking.
+
+## HarmonyOS C ABI
+
+Open the target library using `dlopen` with `RTLD_NOW | RTLD_LOCAL`.
+In Rust, use `libloading` with the same `extern "C"` signatures and retain
+the library handle until shutdown and the last call have returned.
+For the full implementation, see [the C exports](../integrations/flclash/src/ohos.rs).
+
+```c
+char *FlClashRun(const char *settings);
+char *FlClashStartTun(int fd, const char *settings);
+void FlClashStopTun(void);
+void FlClashStopCore(void);
+void FlClashTrimMemory(void);
+char *FlClashEnterLightweight(const char *settings);
+char *FlClashTakeOwners(void);
+void FlClashResolveOwner(unsigned int id, int uid, const char *bundle);
+char *FlClashBackupCodec(const char *request, int length);
+void FlClashFree(char *value);
+```
+
+- Call `FlClashRun` from a worker in the VPN Extension. It blocks until
+  shutdown. Pass a UTF-8, NUL-terminated JSON object with `address`
+  (`127.0.0.1:<port>`), `token` (64 hex digits), and optionally `control`
+  (an absolute path used for lightweight reattachment).
+- Pass the Extension's fd to `FlClashStartTun`. The Core duplicates it.
+  Keep the original descriptor owned by the Extension and wait for
+  `FlClashStopTun` before disposing of the VPN. Signal `FlClashStopCore` and
+  wait for `FlClashRun` to return before releasing the library.
+- `FlClashRun`, `FlClashStartTun` and `FlClashEnterLightweight` return NULL on
+  success or a UTF-8 error string. `FlClashTakeOwners` and `FlClashBackupCodec`
+  return JSON. Copy each non-NULL result before freeing it with `FlClashFree`.
+  Keep input pointers valid for the duration of the call.
+- For owner lookup, resolve each `{id, protocol, local, remote}` from
+  `FlClashTakeOwners` through NetworkKit and return the result with the same
+  id. A negative uid denotes an unknown owner.
+
+## Desktop and verification
+
+Start the executable with the private IPC address as the first argument.
+The host listens and owns the child. Use the four-byte little-endian
+length prefix and the FlClash JSON envelope from [ipc.rs](../integrations/flclash/src/ipc.rs)
+and [protocol.rs](../integrations/flclash/src/protocol.rs).
+Running `--version` prints the engine version. `--backup-codec` accepts
+one JSON request on stdin and writes a JSON result when stdin closes.
+Its version-1 operations are `compress`, `decompress`, `encrypt` and
+`decrypt`. See [backup.rs](../integrations/flclash/src/backup.rs) for the
+byte limits and base64 fields shared with Android and HarmonyOS.
+
+Run the portable contract tests from the bridge directory:
+
+```sh
+cd integrations/flclash
+cargo test --locked --test process_ipc --test methods_features -- --test-threads=1
+```
+
+The release matrix inspects each mobile ELF's exports. A device test is
+needed to prove VPN authorization, native fd ownership and socket protection.
+For the opt-in bundled geodata tests, set `FLCLASH_TEST_GEODATA_DIR` to
+FlClash's `assets/data` directory and run
+`cargo test --locked --test geodata -- --ignored --test-threads=1`.
