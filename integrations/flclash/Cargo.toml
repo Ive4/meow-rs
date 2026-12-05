@@ -67,7 +67,7 @@ ipnet = "2"
 maxminddb = "0.27"
 socket2 = { version = "0.5", features = ["all"] }
 subtle = "2"
-boring = "5"
+boring = "=5.2.0"
 quiche = "=0.30.0"
 webpki-root-certs = "1"
 
@@ -92,7 +92,7 @@ tokio = { version = "1", features = ["test-util"] }
 meow-anytls = { path = "../../crates/meow-anytls" }
 rcgen = "0.13"
 hickory-proto = "0.26"
-tokio-boring = "5"
+tokio-boring = "=5.2.0"
 
 [profile.release]
 lto = "thin"

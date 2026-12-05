@@ -117,22 +117,33 @@ jobs:
           components: native
           cache: false
 
-      - name: Build and check desktop executable
-        if: matrix.mobile == ''
+      - name: Build and check Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --manifest-path integrations/flclash/Cargo.toml --release --locked --target $env:TARGET --bin FlClashCore
+          $binary = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/FlClashCore.exe"
+          New-Item -ItemType Directory -Force -Path dist/flclash | Out-Null
+          Copy-Item -LiteralPath $binary -Destination "dist/flclash/FlClashCore-$env:TARGET.exe"
+          if ($env:TARGET -eq 'x86_64-pc-windows-msvc' -and (& $binary --version) -ne "meow-rs $env:FLCLASH_ENGINE_VERSION") {
+            throw 'Unexpected Core version'
+          }
+
+      - name: Build and check Unix executable
+        if: runner.os != 'Windows' && matrix.mobile == ''
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           cargo build --manifest-path integrations/flclash/Cargo.toml --release --locked --target "$TARGET" --bin FlClashCore
-          extension=''
-          if [[ "$RUNNER_OS" == 'Windows' ]]; then extension='.exe'; fi
           mkdir -p dist/flclash
-          binary="$CARGO_TARGET_DIR/$TARGET/release/FlClashCore$extension"
-          cp "$binary" "dist/flclash/FlClashCore-$TARGET$extension"
-          if [[ "$TARGET" != 'aarch64-pc-windows-msvc' ]]; then
-            test "$("$binary" --version | tr -d '\r')" = "meow-rs $FLCLASH_ENGINE_VERSION"
-          fi
+          binary="$CARGO_TARGET_DIR/$TARGET/release/FlClashCore"
+          cp "$binary" "dist/flclash/FlClashCore-$TARGET"
+          test "$("$binary" --version)" = "meow-rs $FLCLASH_ENGINE_VERSION"
 
       - name: Build and check mobile library
         if: matrix.mobile != ''
