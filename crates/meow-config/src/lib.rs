@@ -1790,18 +1790,27 @@ pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| anyhow::anyhow!("failed to read config file {path}: {e}"))?;
+    parse_raw_config_bytes(&bytes, &format!("config file {path}"))
+}
+
+/// Parse the bytes of a plain configuration document.
+pub fn parse_raw_config_bytes(bytes: &[u8], source: &str) -> Result<raw::RawConfig, anyhow::Error> {
     // Strip an optional UTF-8 BOM, which YAML 1.2 permits but some
     // editors (especially on Windows) leave behind.
-    let bytes = bytes
-        .strip_prefix(b"\xEF\xBB\xBF")
-        .unwrap_or(bytes.as_slice());
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let content = std::str::from_utf8(bytes).map_err(|e| {
         anyhow::anyhow!(
-            "config file {path} is not valid UTF-8 at byte {}: {e}. Re-save the file with UTF-8 encoding.",
+            "{source} is not valid UTF-8 at byte {}: {e}. Re-save the file with UTF-8 encoding.",
             e.valid_up_to()
         )
     })?;
     parse_raw_yaml(content)
+}
+
+/// Identify an age envelope in binary or ASCII armor form.
+pub fn is_age_payload(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"age-encryption.org/v1")
+        || bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
 }
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
@@ -2007,6 +2016,14 @@ pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".{}.{}.tmp", std::process::id(), n));
     PathBuf::from(name)
+}
+
+static READ_ONLY_CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Mark the standalone daemon's startup file as read-only for config write-back.
+/// Path-based cache resolution still uses the original file location.
+pub fn protect_config_write_back(path: PathBuf) {
+    let _ = READ_ONLY_CONFIG_PATH.set(path);
 }
 
 /// Save a RawConfig atomically and keep a best-effort .bak copy of the

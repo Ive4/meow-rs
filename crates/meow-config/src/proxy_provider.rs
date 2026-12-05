@@ -1,4 +1,5 @@
 use crate::dropped_providers::DroppedProviders;
+use crate::is_age_payload;
 use crate::provider_file;
 use crate::proxy_parser;
 use crate::raw::{RawConfig, RawHealthCheck, RawProxyProvider};
@@ -51,11 +52,6 @@ static PROVIDER_AGE_CODEC: OnceLock<ProviderAgeCodec> = OnceLock::new();
 
 pub fn set_provider_age_codec(codec: ProviderAgeCodec) -> Result<(), ProviderAgeCodec> {
     PROVIDER_AGE_CODEC.set(codec)
-}
-
-fn is_age_payload(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"age-encryption.org/v1")
-        || bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
 }
 
 async fn read_http_cache(path: &Path) -> io::Result<Vec<u8>> {

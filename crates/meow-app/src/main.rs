@@ -26,8 +26,8 @@ use dashmap::DashMap;
 #[cfg(feature = "listener-tun")]
 use meow_api::tun_config_to_listener_config;
 use meow_api::ApiServer;
-use meow_config::load_config;
 use meow_config::proxy_provider::ProxyProvider;
+use meow_config::raw::RawConfig;
 use meow_dns::DnsServer;
 #[cfg(feature = "listener-mixed")]
 use meow_listener::MixedListener;
@@ -47,6 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+#[cfg(feature = "age")]
+mod age_config;
 mod ntp;
 #[cfg(target_os = "windows")]
 mod windows_service;
@@ -117,7 +119,7 @@ struct Args {
     #[arg(long = "post-down")]
     post_down: Option<String>,
 
-    /// Specify age secret key to decrypt configuration
+    /// Age identity for encrypted configuration (or set CLASH_AGE_SECRET_KEY)
     #[arg(long = "age-secret-key")]
     age_secret_key: Option<String>,
 
@@ -254,9 +256,6 @@ fn main() -> Result<()> {
     }
     if args.post_down.is_some() {
         anyhow::bail!("--post-down is not yet supported");
-    }
-    if args.age_secret_key.is_some() {
-        anyhow::bail!("--age-secret-key is not yet supported");
     }
     // `--ext-ctl-{tls,unix,pipe}` map onto the `external-controller-*`
     // overrides applied after config load (issue #974).
@@ -521,6 +520,9 @@ fn run_application_inner(
 ) -> Result<()> {
     info!("meow-rs starting...");
 
+    #[cfg(feature = "age")]
+    age_config::register_provider_codec();
+
     let file_secret = args
         .secret_file
         .as_deref()
@@ -568,13 +570,14 @@ fn run_application_inner(
         runtime.block_on(async {
             // Same source as the run path: `-t --config-string` must
             // validate the string, not the file (issue #711).
-            let config = if let Some(ref cs) = args.config_string {
-                let raw = parse_config_string(cs)?;
+            let (raw, _) = load_cli_config(&args, &config_path).await?;
+            let config = if args.config_string.is_some() {
                 meow_config::build_config(raw, None)
                     .await
                     .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?
             } else {
-                load_config(&config_path).await?
+                let cache_dir = meow_config::resource_cache_dir_for_config_path(&config_path);
+                meow_config::build_config(raw, Some(&cache_dir)).await?
             };
             // An inbound this build did not compile would be
             // warn-skipped at startup — that must not pass a config test.
@@ -610,11 +613,18 @@ fn run_application_inner(
         // `tun.auto-route: global` config needs its outbound-interface
         // binding in place before the first of those sockets exists
         // (issue #695) — see `preinstall_global_route_binding`.
-        let raw = if let Some(ref cs) = args.config_string {
-            parse_config_string(cs)?
-        } else {
-            meow_config::load_raw_config(&config_path).await?
-        };
+        let (raw, encrypted) = load_cli_config(&args, &config_path).await?;
+        if args.config_string.is_none()
+            && (encrypted
+                || raw.proxy_providers.as_ref().is_some_and(|providers| {
+                    providers
+                        .values()
+                        .any(|provider| provider.age_secret_key.is_some())
+                }))
+        {
+            meow_config::protect_config_write_back(PathBuf::from(&config_path));
+            info!("Config write-back is disabled for age-protected configuration");
+        }
 
         // `log-level:` is the deployment's stated level — apply it to the
         // reloadable filter before build_config so parse/provider warnings
@@ -975,20 +985,53 @@ fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::R
 }
 
 /// Decode a `--config-string` argument (base64-encoded YAML — mihomo
-/// compat) into the raw config document. Shared by `-t` and the run path
-/// so both validate/run the same source (issue #711 — `-t` used to ignore
-/// the string and test the file).
-fn parse_config_string(cs: &str) -> anyhow::Result<meow_config::raw::RawConfig> {
+/// compat), or load the config file. Both CLI paths accept an age envelope.
+async fn load_cli_config(args: &Args, path: &str) -> Result<(RawConfig, bool)> {
     use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(cs)
-        .map_err(|e| anyhow::anyhow!("--config-string: invalid base64: {e}"))?;
-    let yaml = String::from_utf8(bytes)
-        .map_err(|e| anyhow::anyhow!("--config-string: invalid UTF-8: {e}"))?;
-    // Parity with `load_raw_config`: a UTF-8 BOM must not break parsing —
-    // libyaml otherwise reports a misleading "more than one document".
-    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(&yaml);
-    meow_config::parse_raw_yaml(yaml).map_err(|e| anyhow::anyhow!("--config-string: {e}"))
+    let (bytes, source) = if let Some(cs) = &args.config_string {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cs)
+            .context("--config-string: invalid base64")?;
+        (bytes, "--config-string".to_owned())
+    } else {
+        let source = format!("config file {path}");
+        let bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read {source}"))?;
+        (bytes, source)
+    };
+    let document = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let encrypted = meow_config::is_age_payload(document);
+    let plaintext;
+    let document = if encrypted {
+        plaintext = decrypt_cli_config(document, args.age_secret_key.as_deref())
+            .with_context(|| source.clone())?;
+        &plaintext
+    } else {
+        document
+    };
+    let raw = meow_config::parse_raw_config_bytes(document, &source);
+    if args.config_string.is_some() {
+        return raw
+            .map(|raw| (raw, encrypted))
+            .map_err(|e| anyhow::anyhow!("--config-string: {e}"));
+    }
+    Ok((raw?, encrypted))
+}
+
+#[cfg(feature = "age")]
+fn decrypt_cli_config(document: &[u8], secret: Option<&str>) -> Result<Vec<u8>> {
+    let environment_key = secret
+        .is_none()
+        .then(|| std::env::var("CLASH_AGE_SECRET_KEY").ok())
+        .flatten();
+    let secret = secret.or(environment_key.as_deref()).unwrap_or_default();
+    age_config::decrypt(document, secret)
+}
+
+#[cfg(not(feature = "age"))]
+fn decrypt_cli_config(_document: &[u8], _secret: Option<&str>) -> Result<Vec<u8>> {
+    anyhow::bail!("age decryption requires a build with the `age` feature")
 }
 
 /// `tun:` isn't a `listeners:` entry so [`listener_feature_gate`] can't

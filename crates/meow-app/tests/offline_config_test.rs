@@ -549,6 +549,89 @@ fn free_port() -> u16 {
     port
 }
 
+#[cfg(feature = "age")]
+#[tokio::test]
+async fn age_config_run_fetches_encrypted_provider_without_writing_plaintext() {
+    use age::secrecy::ExposeSecret;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.age");
+    let port = free_port();
+    let feed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_addr = feed.local_addr().unwrap();
+    let provider_key = age::pq::Identity::generate();
+    let provider_ciphertext = age::encrypt(
+        &provider_key.to_public(),
+        b"proxies:\n  - {name: from-feed, type: direct}\n",
+    )
+    .unwrap();
+    let served = provider_ciphertext.clone();
+    let serve_feed = tokio::spawn(async move {
+        let (socket, _) = feed.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        socket.read_line(&mut request).await.unwrap();
+        assert!(request.starts_with("GET /nodes "), "{request}");
+        loop {
+            request.clear();
+            if socket.read_line(&mut request).await.unwrap() == 0 || request == "\r\n" {
+                break;
+            }
+        }
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            served.len()
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        socket.write_all(&served).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    let yaml = format!(
+        "external-controller: '127.0.0.1:{port}'\nproxy-providers:\n  remote:\n    type: http\n    url: http://{feed_addr}/nodes\n    path: ./remote.age\n    age-secret-key: {}\nrules: ['MATCH,DIRECT']\n",
+        provider_key.to_string().expose_secret(),
+    );
+    let key = age::pq::Identity::generate();
+    let ciphertext = age::encrypt(&key.to_public(), yaml.as_bytes()).unwrap();
+    std::fs::write(&path, &ciphertext).unwrap();
+
+    let mut child = spawn_meow(
+        &[
+            "-f".into(),
+            "config.age".into(),
+            "--age-secret-key".into(),
+            key.to_string().expose_secret().into(),
+        ],
+        directory.path(),
+    );
+    wait_api(port, &mut child).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), serve_feed)
+        .await
+        .expect("daemon must fetch the encrypted provider")
+        .unwrap();
+    let provider_cache = directory.path().join("remote.age");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Ok(bytes) = tokio::fs::read(&provider_cache).await {
+                assert_eq!(bytes, provider_ciphertext);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a successfully decrypted provider must cache the original ciphertext");
+    let save = || tokio::time::timeout(std::time::Duration::from_secs(10), raw_http_save(port));
+    assert_eq!(save().await.unwrap().unwrap(), 500);
+    assert_eq!(std::fs::read(&path).unwrap(), ciphertext);
+    assert!(!directory.path().join("config.age.bak").exists());
+
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(save().await.unwrap().unwrap(), 500);
+    assert!(!path.exists());
+    child.kill().await.unwrap();
+}
+
 fn spawn_meow(args: &[String], cwd: &std::path::Path) -> tokio::process::Child {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_meow"));
     child

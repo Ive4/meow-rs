@@ -439,6 +439,15 @@ export https_proxy=http://127.0.0.1:7890
 export http_proxy=http://127.0.0.1:7890
 ```
 
+### Load an age-encrypted configuration
+
+Set `CLASH_AGE_SECRET_KEY` to the contents of your age identity and run `meow -f config.age`.
+The `--age-secret-key` argument overrides the environment variable. `-t` validates the decrypted configuration without contacting remote providers. `--config-string` also accepts base64-encoded age ciphertext.
+
+Both binary and ASCII-armored age files are supported with X25519 or hybrid ML-KEM-768 + X25519 identities. For an encrypted HTTP or file proxy provider, set `age-secret-key` on that provider with its own identity. The daemon keeps configs started from an encrypted file or a file containing provider identities read-only for write-back. Edit the source configuration to persist changes.
+
+Default builds include age support. For a minimal build with age, use `--no-default-features --features minimal,age`.
+
 ### Example Configuration
 
 ```yaml

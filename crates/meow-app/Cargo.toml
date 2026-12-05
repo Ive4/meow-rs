@@ -21,6 +21,8 @@ default = ["full"]
 # Compatibility alias: BoringSSL is the only TLS backend now, so this is a
 # no-op kept for existing `--features boring-tls` invocations.
 boring-tls = []
+# Decryption for the CLI's config and proxy providers, included in `full`.
+age = ["dep:age"]
 # Auto-download a third-party dashboard from `external-ui-url` (issue #223).
 # Off by default — adds the `zip` dependency (ADR-0007 binary-size caps).
 # Force-disabled at compile time on iOS/Android even if enabled.
@@ -151,6 +153,7 @@ full = [
     "logbook",
     "traffic-ledger",
     "public-suffix",
+    "age",
 ]
 
 [[bin]]
@@ -180,6 +183,7 @@ meow-dns = { workspace = true, default-features = false }
 meow-api = { workspace = true, default-features = false }
 meow-proxy = { workspace = true, default-features = false }
 base64 = { workspace = true }
+age = { version = "0.13", default-features = false, features = ["armor", "legacy-decrypt"], optional = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
@@ -220,6 +224,7 @@ windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 yamux = { workspace = true }
