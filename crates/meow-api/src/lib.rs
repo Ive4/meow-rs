@@ -47,9 +47,8 @@ use tracing::{info, warn};
 /// `stop_tun`'s 10 s reap bound even applies.
 pub const TUN_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Map a parsed `TunConfig` onto a `TunListenerConfig`. Shared between the
-/// startup path (`meow-app/src/main.rs`) and the config-reload path
-/// (`routes.rs::spawn_tun_from_raw`) so the two don't drift.
+/// Map the TUN device settings from a parsed config. Use [`new_tun_listener`]
+/// to also apply the config's route inclusion and exclusion lists.
 #[cfg(feature = "listener-tun")]
 pub fn tun_config_to_listener_config(
     tun: &meow_config::TunConfig,
@@ -75,6 +74,17 @@ pub fn tun_config_to_listener_config(
     }
 }
 
+/// Build a TUN listener from a parsed config, including its explicit routing policy.
+#[cfg(feature = "listener-tun")]
+pub fn new_tun_listener(
+    tunnel: Tunnel,
+    tun: &meow_config::TunConfig,
+    name: String,
+) -> meow_listener::TunListener {
+    meow_listener::TunListener::new(tunnel, tun_config_to_listener_config(tun), name)
+        .with_route_lists(tun.route_lists.clone())
+}
+
 /// The TUN listener's outbound-interface binding — or an uninhabited
 /// stand-in in builds without the `listener-tun` feature, where no TUN
 /// (and so no global route scope) can run.
@@ -83,7 +93,7 @@ pub(crate) type OutboundBinding = meow_listener::OutboundBinding;
 #[cfg(not(feature = "listener-tun"))]
 pub(crate) type OutboundBinding = std::convert::Infallible;
 
-/// A `tun.auto-route: global` outbound-interface binding installed for a
+/// A TUN outbound-interface binding for global or explicit routes, installed for a
 /// configuration *before* its first dial (issue #695), as returned by
 /// [`preinstall_global_route_binding`]. Holding it keeps the binding in
 /// effect; handing it to the TUN listener the configuration spawns keeps it
@@ -98,8 +108,7 @@ pub struct PreinstalledBinding {
 }
 
 impl PreinstalledBinding {
-    /// Whether a binding was installed: the configuration selects an
-    /// enabled TUN with `auto-route: global` and the install succeeded.
+    /// Whether an enabled TUN needed a binding and the install succeeded.
     pub fn is_installed(&self) -> bool {
         self.binding.is_some()
     }
@@ -147,7 +156,7 @@ pub enum PreinstallScope {
     Mutation { named_tun_running: bool },
 }
 
-/// Install the `tun.auto-route: global` outbound-interface binding for `raw`
+/// Install the outbound-interface binding for global or explicit routes in `raw`
 /// before anything dials on its behalf (issue #695).
 ///
 /// The binding is per-socket and applied at creation, so a socket opened
@@ -170,9 +179,7 @@ pub enum PreinstallScope {
 /// listener's binding is back in effect; if it commits a restart, the old
 /// listener's teardown does not disturb this one.
 ///
-/// A no-op (default value) unless `raw` and `scope` select an enabled TUN
-/// in global route scope (`auto-route` unset, `true` or `global`) —
-/// TUN-off, fake-IP-scope and `auto-route: false` configs are untouched.
+/// A no-op unless `raw` and `scope` select an enabled TUN with global or explicit routes.
 /// An install failure is not fatal here: the listener retries before it
 /// touches any route and fails closed with the same error, exactly as
 /// before, and until then no global route exists for a socket to loop on.

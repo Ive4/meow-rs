@@ -1298,9 +1298,8 @@ pub struct RawTun {
     /// (`true` = capture all traffic where supported, `false` = off) plus
     /// the #375 mode strings `fake-ip` and `global`. Default true.
     pub auto_route: Option<RawAutoRoute>,
-    /// Physical interface outbound sockets bind to in global route scope
-    /// (loop avoidance, #375). Auto-detected from the default route when
-    /// omitted. Ignored in fake-IP scope.
+    /// Physical interface outbound sockets bind to for global or explicit routes.
+    /// Auto-detected from the default route when omitted.
     pub outbound_interface: Option<String>,
     /// DNS hijack targets. meow-rs hijacks all UDP :53 flows entering the
     /// device when this is absent or lists a `:53` target; `[]` turns it
@@ -1317,14 +1316,16 @@ pub struct RawTun {
     /// hand it to the host kernel (Linux; lwIP elsewhere), anything else
     /// keeps lwIP. Free-form JSON: non-string values warn and keep lwIP.
     pub stack: Option<serde_json::Value>,
+    /// CIDRs installed by auto-route. When absent, the route scope supplies the defaults.
+    pub route_address: Option<serde_json::Value>,
+    /// CIDRs to remove from the routes installed by auto-route.
+    pub route_exclude_address: Option<serde_json::Value>,
     // Upstream-only fields accepted for forward-compat; warn and ignore.
     pub strict_route: Option<serde_json::Value>,
     pub auto_detect_interface: Option<serde_json::Value>,
     pub auto_redirect: Option<serde_json::Value>,
     pub endpoint_independent_nat: Option<serde_json::Value>,
     pub mtu_v6: Option<serde_json::Value>,
-    pub route_address: Option<serde_json::Value>,
-    pub route_exclude_address: Option<serde_json::Value>,
     pub include_uid: Option<serde_json::Value>,
     pub exclude_uid: Option<serde_json::Value>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
@@ -1430,14 +1431,17 @@ pub struct RawListener {
     /// `auto-route` — the named default is OFF, unlike the top-level
     /// `tun:` section; same bool-or-mode-string shape as `RawAutoRoute`.
     pub auto_route: Option<RawAutoRoute>,
-    /// Physical-interface binding under `auto-route: global`
-    /// (loop avoidance); ignored elsewhere.
+    /// Physical-interface binding for global or explicit routes.
     pub outbound_interface: Option<String>,
     /// Device IPv4/IPv6 addresses — a string or mihomo's list form
     /// (first entry used); the IPv4 default derives from
     /// `dns.fake-ip-range` like the top-level section.
     pub inet4_address: Option<serde_json::Value>,
     pub inet6_address: Option<serde_json::Value>,
+    /// CIDRs installed by auto-route. When absent, the route scope supplies the defaults.
+    pub route_address: Option<serde_json::Value>,
+    /// CIDRs to remove from the routes installed by auto-route.
+    pub route_exclude_address: Option<serde_json::Value>,
     // Recognized-but-unsupported named-TUN keys — modeled so their
     // presence produces a specific warn (ADR-0002) instead of landing in
     // `extra` as unknown.
@@ -1447,8 +1451,6 @@ pub struct RawListener {
     pub auto_redirect: Option<serde_json::Value>,
     pub endpoint_independent_nat: Option<serde_json::Value>,
     pub mtu_v6: Option<serde_json::Value>,
-    pub route_address: Option<serde_json::Value>,
-    pub route_exclude_address: Option<serde_json::Value>,
     pub include_uid: Option<serde_json::Value>,
     pub exclude_uid: Option<serde_json::Value>,
     pub gso: Option<serde_json::Value>,

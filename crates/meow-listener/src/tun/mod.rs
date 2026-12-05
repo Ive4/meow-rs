@@ -95,6 +95,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use ipnet::{Ipv4Net, Ipv6Net};
+use meow_common::tun_routes::TunRouteLists;
 use meow_common::{ConnType, Metadata, Network, ProxyConn};
 use meow_tunnel::Tunnel;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -396,7 +397,7 @@ pub struct TunListener {
     /// Global-scope binding installed by the caller before this listener
     /// was built (see [`Self::with_outbound_binding`]).
     outbound_binding: Option<OutboundBinding>,
-    route_plan: Option<Vec<ipnet::IpNet>>,
+    route_plan: Option<ExplicitRoutes>,
     /// The top-level `sniffer:` (TLS SNI / HTTP Host), as mihomo applies it
     /// to TUN flows too.
     sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
@@ -419,6 +420,11 @@ pub struct TunListener {
     /// flush tasks for its whole life (Codex review). Live-traffic
     /// readers keep following the tunnel slot.
     setup_geometry: Option<FakeIpGeometry>,
+}
+
+enum ExplicitRoutes {
+    Plan(Vec<ipnet::IpNet>),
+    Lists(TunRouteLists),
 }
 
 impl TunListener {
@@ -499,7 +505,19 @@ impl TunListener {
             && (self.cfg.route_scope == TunRouteScope::Global || self.route_plan.is_some())
     }
 
+    /// Apply include and exclude CIDRs to the listener's effective route scope.
+    pub fn with_route_lists(mut self, routes: TunRouteLists) -> Self {
+        self.route_plan = (!routes.is_empty()).then_some(ExplicitRoutes::Lists(routes));
+        self
+    }
+
     pub fn with_route_plan(mut self, routes: Vec<ipnet::IpNet>) -> io::Result<Self> {
+        self.validate_route_plan(&routes)?;
+        self.route_plan = Some(ExplicitRoutes::Plan(routes));
+        Ok(self)
+    }
+
+    fn validate_route_plan(&self, routes: &[ipnet::IpNet]) -> io::Result<()> {
         if !self.cfg.auto_route {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -524,25 +542,41 @@ impl TunListener {
         if cfg!(target_os = "macos") && routes.iter().any(|net| net.network().is_unspecified()) {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "TUN route plan would shadow the macOS physical default route; exclude 0.0.0.0/8 and ::/8"));
         }
-        self.route_plan = Some(routes);
-        Ok(self)
+        Ok(())
     }
 
     pub fn route_nets(&self, policy_routed: bool) -> Vec<ipnet::IpNet> {
         let geometry = self
             .setup_geometry
             .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
-        self.routes_for_geometry(policy_routed, &geometry)
+        self.explicit_route_plan(&geometry)
+            .unwrap_or_else(|| self.default_routes_for_geometry(policy_routed, &geometry))
     }
 
-    fn routes_for_geometry(
+    fn explicit_route_plan(&self, geometry: &FakeIpGeometry) -> Option<Vec<ipnet::IpNet>> {
+        match self.route_plan.as_ref()? {
+            ExplicitRoutes::Plan(routes) => Some(routes.clone()),
+            ExplicitRoutes::Lists(lists) => {
+                let defaults = self.default_routes_for_geometry(false, geometry);
+                let mut plan = Vec::new();
+                for net in lists.routes(defaults) {
+                    if net.prefix_len() == 0 {
+                        // Preserve the physical default route in the main table.
+                        plan.extend(net.subnets(1).expect("a default route can be split"));
+                    } else {
+                        plan.push(net);
+                    }
+                }
+                Some(plan)
+            }
+        }
+    }
+
+    fn default_routes_for_geometry(
         &self,
         policy_routed: bool,
         geometry: &FakeIpGeometry,
     ) -> Vec<ipnet::IpNet> {
-        if let Some(routes) = &self.route_plan {
-            return routes.clone();
-        }
         match (self.cfg.auto_route, self.cfg.route_scope) {
             (false, _) => Vec::new(),
             (true, TunRouteScope::Global) if !policy_routed => self.cfg.default_routes(None),
@@ -599,6 +633,11 @@ impl TunListener {
         let geometry = self
             .setup_geometry
             .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
+        let route_plan = self.explicit_route_plan(&geometry);
+        if let Some(routes) = &route_plan {
+            self.validate_route_plan(routes)?;
+        }
+        let strict_routes = route_plan.is_some();
 
         // Windows: sidecar wintun.dll next to the exe / in cwd, else extract
         // the official DLL embedded in this binary. Fail before the retry
@@ -829,35 +868,33 @@ impl TunListener {
         // originates to (see `policy_route.rs`). Without policy routing
         // the split defaults below go in the main table instead.
         #[cfg(target_os = "linux")]
-        let policy_routes = if cfg.auto_route
-            && cfg.route_scope == TunRouteScope::Global
-            && self.route_plan.is_none()
-        {
-            let (v4, v6) = (tun_net.v4, tun_net.v6);
-            match tokio::task::spawn_blocking(move || {
-                policy_route::PolicyRoutes::setup(if_index, v4, v6)
-            })
-            .await
-            {
-                Ok(Ok(routes)) => Some(routes),
-                Ok(Err(e)) => {
-                    warn!(
-                        "tun '{}': policy routing unavailable ({e}); routing everything \
+        let policy_routes =
+            if cfg.auto_route && cfg.route_scope == TunRouteScope::Global && !strict_routes {
+                let (v4, v6) = (tun_net.v4, tun_net.v6);
+                match tokio::task::spawn_blocking(move || {
+                    policy_route::PolicyRoutes::setup(if_index, v4, v6)
+                })
+                .await
+                {
+                    Ok(Ok(routes)) => Some(routes),
+                    Ok(Err(e)) => {
+                        warn!(
+                            "tun '{}': policy routing unavailable ({e}); routing everything \
                          through the main table instead, which also sends the replies on \
                          connections accepted from other networks into '{dev_name}'",
-                        self.name
-                    );
-                    None
+                            self.name
+                        );
+                        None
+                    }
+                    Err(join_err) => {
+                        return Err(Box::new(io::Error::other(format!(
+                            "policy-route spawn_blocking panicked: {join_err}"
+                        ))));
+                    }
                 }
-                Err(join_err) => {
-                    return Err(Box::new(io::Error::other(format!(
-                        "policy-route spawn_blocking panicked: {join_err}"
-                    ))));
-                }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         #[cfg(target_os = "linux")]
         let policy_routed = policy_routes.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -865,10 +902,11 @@ impl TunListener {
 
         // auto-route: install the scope's routes in the main table (see
         // module docs).
-        let route_nets = self.routes_for_geometry(policy_routed, &geometry);
+        let route_nets = route_plan
+            .unwrap_or_else(|| self.default_routes_for_geometry(policy_routed, &geometry));
         if cfg.auto_route
             && cfg.route_scope == TunRouteScope::FakeIp
-            && self.route_plan.is_none()
+            && !strict_routes
             && route_nets.is_empty()
         {
             warn!(
@@ -876,7 +914,6 @@ impl TunListener {
                 self.name
             );
         }
-        let strict_routes = self.route_plan.is_some();
         #[cfg(target_os = "windows")]
         let (route_nets, strict_routes) = {
             let mut nets = route_nets;

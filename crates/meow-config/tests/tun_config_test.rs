@@ -40,6 +40,31 @@ async fn expect_load_err(yaml: &str) -> String {
     }
 }
 
+#[tokio::test]
+async fn tun_route_lists_are_validated() {
+    for (yaml, field) in [
+        (
+            "tun:\n  enable: true\n  route-address: 203.0.113.0/24\n",
+            "tun.route-address",
+        ),
+        (
+            "tun:\n  enable: true\n  route-exclude-address: [203.0.113.0/33]\n",
+            "tun.route-exclude-address[0]",
+        ),
+        (
+            "tun:\n  enable: true\n  auto-route: false\n  route-address: [203.0.113.0/24]\n",
+            "tun.auto-route",
+        ),
+        (
+            "listeners:\n  - name: test\n    type: tun\n    auto-route: global\n    route-address: ['2001:db8::/32']\n",
+            "listeners[test].route-address",
+        ),
+    ] {
+        let error = expect_load_err(yaml).await;
+        assert!(error.contains(field), "{error}");
+    }
+}
+
 // ─── T1: defaults — no tun: block ─────────────────────────────────────────
 
 #[tokio::test]

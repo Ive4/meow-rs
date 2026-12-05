@@ -29,6 +29,9 @@ refresh that meow-api supplies on reload.
 The follow-up FlClashX patches in `f357b3d7`, `f3635f44`, and `379fd321` cover plain HTTP
 connection history, Windows process-name lookup when the image path is inaccessible, packaged Wintun
 verification, and an outbound-binding preflight with a typed missing-default-route error.
+The desktop route-list calculation from `core/rust/src/tun_routes.rs` is part of the kernel's
+TUN configuration. The `tun` section and named TUN listeners both accept `route-address` and
+`route-exclude-address`. Embedders can pass the parsed config to `meow_api::new_tun_listener`.
 
 meow-lwip and meow-trie travel with the same Git revision. They have no additional FlClash
 patch. The upstream [lwIP package manifest](crates/meow-lwip/Cargo.toml) records the MIT/Apache-2.0

@@ -29,9 +29,6 @@ use tokio::sync::{broadcast, Mutex};
 use tower::Layer;
 use tracing::{debug, info, warn};
 
-#[cfg(feature = "listener-tun")]
-use meow_listener::TunListener;
-
 use crate::log_stream::{parse_log_level, LogMessage};
 use crate::ui;
 use crate::{
@@ -1397,6 +1394,10 @@ struct TunFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     auto_route: Option<RawAutoRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    route_address: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_exclude_address: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     outbound_interface: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dns_hijack: Option<Vec<String>>,
@@ -1422,6 +1423,8 @@ impl TunFields {
             inet4_address: reported_inet4(tun.inet4_address),
             inet6_address: tun.inet6_address,
             auto_route: tun.auto_route,
+            route_address: tun.route_address,
+            route_exclude_address: tun.route_exclude_address,
             outbound_interface: tun.outbound_interface,
             dns_hijack: tun.dns_hijack,
             udp_timeout: tun.udp_timeout,
@@ -1444,6 +1447,8 @@ impl TunFields {
         merge(&mut tun.inet4_address, self.inet4_address);
         merge(&mut tun.inet6_address, self.inet6_address);
         merge(&mut tun.auto_route, self.auto_route);
+        merge(&mut tun.route_address, self.route_address);
+        merge(&mut tun.route_exclude_address, self.route_exclude_address);
         merge(&mut tun.outbound_interface, self.outbound_interface);
         merge(&mut tun.dns_hijack, self.dns_hijack);
         merge(&mut tun.udp_timeout, self.udp_timeout);
@@ -4415,14 +4420,10 @@ async fn spawn_tun_from_raw(
     }
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let mut listener = TunListener::new(
-        tunnel.clone(),
-        crate::tun_config_to_listener_config(&tun_cfg),
-        "meow-tun".to_string(),
-    )
-    .with_readiness_signal(ready_tx)
-    .with_tcp_dns_hijack(tun_cfg.dns_hijack)
-    .with_setup_resolver(Some(setup_resolver));
+    let mut listener = crate::new_tun_listener(tunnel.clone(), &tun_cfg, "meow-tun".to_string())
+        .with_readiness_signal(ready_tx)
+        .with_tcp_dns_hijack(tun_cfg.dns_hijack)
+        .with_setup_resolver(Some(setup_resolver));
     // A broken `sniffer:` section is a parse error like `tun:`'s above,
     // not a warn-and-continue — silently spawning a snifferless TUN while
     // the API still reports success hides the defect (review #887).

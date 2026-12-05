@@ -921,8 +921,13 @@ pub struct TunConfig {
     /// Which routes `auto-route` installs (#375). Only meaningful when
     /// `auto_route` is true.
     pub route_mode: TunRouteMode,
-    /// Physical interface outbound sockets bind to in global mode; `None`
-    /// = auto-detect from the default route at listener startup.
+    #[serde(
+        default,
+        skip_serializing_if = "meow_common::tun_routes::TunRouteLists::is_empty"
+    )]
+    pub route_lists: meow_common::tun_routes::TunRouteLists,
+    /// Physical interface outbound sockets bind to for global or explicit routes.
+    /// `None` auto-detects from the default route at listener startup.
     pub outbound_interface: Option<String>,
     /// True when `dns-hijack` is absent or contains at least one usable
     /// (`:53`) entry; an empty list turns it off.
@@ -991,6 +996,7 @@ impl Default for TunConfig {
             inet6_address: None,
             auto_route: true,
             route_mode: TunRouteMode::default(),
+            route_lists: Default::default(),
             outbound_interface: None,
             dns_hijack: true,
             udp_timeout: std::time::Duration::from_secs(60),
@@ -1087,8 +1093,6 @@ pub fn parse_tun_config(
         ("auto-redirect", &r.auto_redirect),
         ("endpoint-independent-nat", &r.endpoint_independent_nat),
         ("mtu-v6", &r.mtu_v6),
-        ("route-address", &r.route_address),
-        ("route-exclude-address", &r.route_exclude_address),
         ("include-uid", &r.include_uid),
         ("exclude-uid", &r.exclude_uid),
     ] {
@@ -1151,20 +1155,6 @@ pub fn parse_tun_config(
     let (auto_route, route_mode) = parse_auto_route(r)?;
     let global = auto_route && route_mode == TunRouteMode::Global;
 
-    let outbound_interface = raw_outbound_interface(r);
-    if outbound_interface.is_some() && !global {
-        warn!(
-            "tun.outbound-interface: only used when auto-route captures all traffic \
-             ('auto-route: true'); ignored"
-        );
-    }
-    // Normalise the ignored value out: the commit path diffs parsed
-    // `TunConfig`s to decide on a restart, and a field that does nothing
-    // must not trigger one — a PUT touching only `outbound-interface`
-    // under fake-ip scope would otherwise bounce a healthy listener
-    // (issue #543 review).
-    let outbound_interface = outbound_interface.filter(|_| global);
-
     // `inet6-address` is validated in every mode, but only global mode has
     // IPv6 routes to send into the device — elsewhere an address on the
     // device would capture nothing, so it is normalised out for the same
@@ -1177,6 +1167,19 @@ pub fn parse_tun_config(
         );
     }
     let inet6_address = inet6_address.filter(|_| global);
+    let route_lists = parse_tun_route_lists(
+        "tun",
+        r.route_address.as_ref(),
+        r.route_exclude_address.as_ref(),
+        !r.enable || auto_route,
+        !r.enable || inet6_address.is_some(),
+    )?;
+    let bind_outbound = global || (auto_route && !route_lists.is_empty());
+    let outbound_interface = raw_outbound_interface(r);
+    if outbound_interface.is_some() && !bind_outbound {
+        warn!("tun.outbound-interface: requires global auto-route or explicit routes. Ignored");
+    }
+    let outbound_interface = outbound_interface.filter(|_| bind_outbound);
 
     Ok(TunConfig {
         enable: r.enable,
@@ -1186,12 +1189,58 @@ pub fn parse_tun_config(
         inet6_address,
         auto_route,
         route_mode,
+        route_lists,
         outbound_interface,
         dns_hijack,
         udp_timeout,
         max_connections: global_max_connections.unwrap_or(defaults.max_connections),
         stack: parse_tun_stack(r.stack.as_ref()),
     })
+}
+
+fn parse_tun_route_lists(
+    section: &str,
+    include: Option<&serde_json::Value>,
+    exclude: Option<&serde_json::Value>,
+    auto_route: bool,
+    ipv6: bool,
+) -> Result<meow_common::tun_routes::TunRouteLists, anyhow::Error> {
+    let routes = meow_common::tun_routes::TunRouteLists {
+        include: parse_tun_route_cidrs(&format!("{section}.route-address"), include)?,
+        exclude: parse_tun_route_cidrs(&format!("{section}.route-exclude-address"), exclude)?,
+    };
+    anyhow::ensure!(
+        auto_route || routes.is_empty(),
+        "{section}.auto-route must be enabled when TUN routes are configured"
+    );
+    anyhow::ensure!(
+        ipv6 || routes.include.iter().all(|net| net.addr().is_ipv4()),
+        "{section}.route-address requires an IPv6 device address for IPv6 routes"
+    );
+    Ok(routes)
+}
+
+fn parse_tun_route_cidrs(
+    key: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<ipnet::IpNet>, anyhow::Error> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("{key}: expected a list of IPv4 or IPv6 CIDRs"))?;
+    let mut cidrs = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let text = entry.as_str().ok_or_else(|| {
+            anyhow::anyhow!("{key}[{index}]: expected an IPv4 or IPv6 CIDR string")
+        })?;
+        let cidr = text
+            .parse::<ipnet::IpNet>()
+            .map_err(|e| anyhow::anyhow!("{key}[{index}]: invalid CIDR '{text}': {e}"))?;
+        cidrs.push(cidr.trunc());
+    }
+    Ok(ipnet::IpNet::aggregate(&cidrs))
 }
 
 fn parse_tun_stack(raw: Option<&serde_json::Value>) -> TunStack {
@@ -1266,8 +1315,6 @@ pub fn parse_named_tun_config(
         ("auto-redirect", &raw_l.auto_redirect),
         ("endpoint-independent-nat", &raw_l.endpoint_independent_nat),
         ("mtu-v6", &raw_l.mtu_v6),
-        ("route-address", &raw_l.route_address),
-        ("route-exclude-address", &raw_l.route_exclude_address),
         ("include-uid", &raw_l.include_uid),
         ("exclude-uid", &raw_l.exclude_uid),
         ("gso", &raw_l.gso),
@@ -1310,15 +1357,6 @@ pub fn parse_named_tun_config(
         parse_auto_route_value(raw_l.auto_route.as_ref(), false, &err_key)?;
     let global = auto_route && route_mode == TunRouteMode::Global;
 
-    let outbound_interface = raw_l.outbound_interface.clone().filter(|s| !s.is_empty());
-    if outbound_interface.is_some() && !global {
-        warn!(
-            "listeners[{name}].outbound-interface: only used when auto-route \
-             captures all traffic ('auto-route: true' or 'global'); ignored"
-        );
-    }
-    let outbound_interface = outbound_interface.filter(|_| global);
-
     // Absent: on. An empty list turns it off. Only the exact wildcard
     // :53 forms enable the UDP hijack — a `tcp:` target (the pump has no
     // TCP/53 diversion), a specific address, or any other shape warns and
@@ -1358,6 +1396,19 @@ pub fn parse_named_tun_config(
         );
     }
     let inet6_address = inet6_address.filter(|_| global);
+    let route_lists = parse_tun_route_lists(
+        &format!("listeners[{name}]"),
+        raw_l.route_address.as_ref(),
+        raw_l.route_exclude_address.as_ref(),
+        auto_route,
+        inet6_address.is_some(),
+    )?;
+    let bind_outbound = global || (auto_route && !route_lists.is_empty());
+    let outbound_interface = raw_l.outbound_interface.clone().filter(|s| !s.is_empty());
+    if outbound_interface.is_some() && !bind_outbound {
+        warn!("listeners[{name}].outbound-interface: requires global auto-route or explicit routes. Ignored");
+    }
+    let outbound_interface = outbound_interface.filter(|_| bind_outbound);
 
     Ok(TunConfig {
         enable: true,
@@ -1367,6 +1418,7 @@ pub fn parse_named_tun_config(
         inet6_address,
         auto_route,
         route_mode,
+        route_lists,
         outbound_interface,
         dns_hijack,
         udp_timeout,
@@ -1538,11 +1590,8 @@ fn raw_outbound_interface(r: &raw::RawTun) -> Option<String> {
     r.outbound_interface.clone().filter(|s| !s.is_empty())
 }
 
-/// Whether a `listeners:` `type: tun` entry selects global route scope,
-/// and if so its configured `outbound-interface` (`Some(None)` =
-/// auto-detect). `None` when the entry is absent, its `auto-route` is
-/// unset/`false`/fake-IP, or it fails [`parse_named_tun_config`]'s
-/// mode check.
+/// Whether a named TUN selects global or explicit routes, and if so its
+/// `outbound-interface` (`Some(None)` = auto-detect).
 ///
 /// Side-effect free, like [`global_route_outbound_interface`]: the binary
 /// calls it on the raw document *before* [`build_config`] so a named
@@ -1556,17 +1605,21 @@ pub fn named_tun_global_route_interface(raw: &raw::RawConfig) -> Option<Option<S
         .iter()
         .find(|l| l.listener_type.eq_ignore_ascii_case("tun"))?;
     match parse_auto_route_value(l.auto_route.as_ref(), false, "") {
-        Ok((true, TunRouteMode::Global)) => {
+        Ok((true, mode))
+            if mode == TunRouteMode::Global
+                || has_explicit_tun_routes(
+                    l.route_address.as_ref(),
+                    l.route_exclude_address.as_ref(),
+                ) =>
+        {
             Some(l.outbound_interface.clone().filter(|s| !s.is_empty()))
         }
         _ => None,
     }
 }
 
-/// Whether `raw` selects an enabled TUN in global route scope, and if so
+/// Whether `raw` selects an enabled TUN with global or explicit routes, and if so
 /// the configured `outbound-interface` (`Some(None)` = auto-detect).
-/// `None` for a disabled TUN, fake-IP scope, `auto-route: false`, or a
-/// section [`parse_tun_config`] would reject.
 ///
 /// Side-effect free — no validation warnings — so the binary can call it
 /// on the raw document *before* [`build_config`] to install the outbound
@@ -1577,9 +1630,27 @@ pub fn named_tun_global_route_interface(raw: &raw::RawConfig) -> Option<Option<S
 pub fn global_route_outbound_interface(raw: Option<&raw::RawTun>) -> Option<Option<String>> {
     let r = raw.filter(|r| r.enable)?;
     match parse_auto_route(r) {
-        Ok((true, TunRouteMode::Global)) => Some(raw_outbound_interface(r)),
+        Ok((true, mode))
+            if mode == TunRouteMode::Global
+                || has_explicit_tun_routes(
+                    r.route_address.as_ref(),
+                    r.route_exclude_address.as_ref(),
+                ) =>
+        {
+            Some(raw_outbound_interface(r))
+        }
         _ => None,
     }
+}
+
+fn has_explicit_tun_routes(
+    include: Option<&serde_json::Value>,
+    exclude: Option<&serde_json::Value>,
+) -> bool {
+    [include, exclude]
+        .into_iter()
+        .flatten()
+        .any(|value| value.as_array().is_some_and(|routes| !routes.is_empty()))
 }
 
 pub struct ListenerConfig {

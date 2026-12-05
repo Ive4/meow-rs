@@ -24,7 +24,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use dashmap::DashMap;
 #[cfg(feature = "listener-tun")]
-use meow_api::tun_config_to_listener_config;
+use meow_api::new_tun_listener;
 use meow_api::ApiServer;
 use meow_config::proxy_provider::ProxyProvider;
 use meow_config::raw::RawConfig;
@@ -36,8 +36,6 @@ use meow_listener::ShadowsocksListener;
 use meow_listener::SnifferRuntime;
 #[cfg(feature = "listener-tproxy")]
 use meow_listener::TProxyListener;
-#[cfg(feature = "listener-tun")]
-use meow_listener::TunListener;
 #[cfg(feature = "listener-wireguard")]
 use meow_listener::WireGuardListener;
 use meow_tunnel::Tunnel;
@@ -2650,14 +2648,11 @@ async fn run(
             // Ready arm re-validates against the *committed* config.
             let startup_tun = config.tun.clone();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let mut listener = TunListener::new(
-                tunnel.clone(),
-                tun_config_to_listener_config(&config.tun),
-                "meow-tun".to_string(),
-            )
-            .with_readiness_signal(ready_tx)
-            .with_sniffer(Arc::clone(&sniffer_runtime))
-            .with_tcp_dns_hijack(config.tun.dns_hijack);
+            let mut listener =
+                new_tun_listener(tunnel.clone(), &config.tun, "meow-tun".to_string())
+                    .with_readiness_signal(ready_tx)
+                    .with_sniffer(Arc::clone(&sniffer_runtime))
+                    .with_tcp_dns_hijack(config.tun.dns_hijack);
             // The global-route binding installed before the config build
             // moves into the listener, which clears it with its routes —
             // or right away if startup fails (issue #695).
@@ -2965,15 +2960,11 @@ async fn spawn_named_tun(
     binding: Option<meow_listener::OutboundBinding>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let mut listener = TunListener::new(
-        tunnel.clone(),
-        tun_config_to_listener_config(cfg),
-        name.to_string(),
-    )
-    .with_readiness_signal(ready_tx)
-    .with_sniffer(sniffer)
-    .with_tcp_dns_hijack(false)
-    .with_route_override(route_override);
+    let mut listener = new_tun_listener(tunnel.clone(), cfg, name.to_string())
+        .with_readiness_signal(ready_tx)
+        .with_sniffer(sniffer)
+        .with_tcp_dns_hijack(false)
+        .with_route_override(route_override);
     if let Some(binding) = binding {
         listener = listener.with_outbound_binding(binding);
     }

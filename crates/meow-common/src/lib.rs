@@ -52,6 +52,7 @@ pub mod tcp_opts;
 pub mod tcp_socket_policy;
 pub mod traffic;
 pub mod traffic_ledger;
+pub mod tun_routes;
 pub mod tunnel_mode;
 pub mod vless_reality;
 // Shared YAML-ingest guard used by meow-config and meow-cli — internal

@@ -11010,7 +11010,11 @@ async fn patch_configs_tun_merges_over_committed_section() {
 
     let resp = patch_configs(
         &state,
-        serde_json::json!({"tun": {"mtu": 1400, "device": null, "auto-route": "global"}}),
+        serde_json::json!({"tun": {
+            "mtu": 1400, "device": null, "auto-route": "global",
+            "route-address": ["203.0.113.0/24"],
+            "route-exclude-address": ["203.0.113.64/26"],
+        }}),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -11027,8 +11031,61 @@ async fn patch_configs_tun_merges_over_committed_section() {
             "mtu": 1400,
             "auto-route": "global",
             "dns-hijack": ["any:53"],
+            "route-address": ["203.0.113.0/24"],
+            "route-exclude-address": ["203.0.113.64/26"],
         })
     );
+}
+
+#[cfg(feature = "listener-tun")]
+#[tokio::test]
+async fn tun_listener_plans_top_level_and_named_routes_from_config() {
+    let state = test_state_default();
+    let yaml = "tun:\n  enable: true\n  auto-route: global\n  inet6-address: 'fd00::1/126'\n  route-address: [203.0.113.8/24, '2001:db8::/124']\n  route-exclude-address: [203.0.113.64/26, '2001:db8::4/126']\n";
+    let config = meow_config::load_config_from_str(yaml).await.unwrap();
+    let listener = meow_api::new_tun_listener(state.tunnel.clone(), &config.tun, "top".into());
+    let plan: Vec<_> = listener
+        .route_nets(false)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        plan,
+        [
+            "203.0.113.0/26",
+            "203.0.113.128/25",
+            "2001:db8::/126",
+            "2001:db8::8/125"
+        ]
+    );
+
+    let yaml = "listeners:\n  - name: named\n    type: tun\n    auto-route: fake-ip\n    outbound-interface: test-egress\n    route-address: [198.51.100.0/24]\n    route-exclude-address: [198.51.100.128/25]\n";
+    let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+    assert_eq!(
+        meow_config::named_tun_global_route_interface(&raw),
+        Some(Some("test-egress".into()))
+    );
+    let config = meow_config::load_config_from_str(yaml).await.unwrap();
+    let meow_config::ListenerSpec::Tun(tun) = &config.listeners.named[0].spec else {
+        panic!("named TUN config was not built");
+    };
+    assert_eq!(tun.outbound_interface.as_deref(), Some("test-egress"));
+    let listener = meow_api::new_tun_listener(state.tunnel.clone(), tun, "named".into());
+    assert_eq!(
+        listener.route_nets(false),
+        ["198.51.100.0/25".parse().unwrap()]
+    );
+
+    let yaml =
+        "tun:\n  enable: true\n  auto-route: global\n  route-exclude-address: [203.0.113.0/24]\n";
+    let config = meow_config::load_config_from_str(yaml).await.unwrap();
+    let listener = meow_api::new_tun_listener(state.tunnel.clone(), &config.tun, "excluded".into());
+    let plan = listener.route_nets(false);
+    let contains = |addr: IpAddr| plan.iter().any(|net| net.contains(&addr));
+    assert!(contains("198.51.100.1".parse().unwrap()));
+    assert!(!contains("203.0.113.1".parse().unwrap()));
+    assert!(plan.iter().all(|net| net.prefix_len() > 0));
+    assert_eq!(plan, listener.route_nets(true));
 }
 
 /// `inet4-address` may be committed in mihomo's list form (#885), but
