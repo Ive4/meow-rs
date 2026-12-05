@@ -2,7 +2,11 @@ use crate::protocol::{self, MethodError};
 use anyhow::{bail, Context, Result};
 use boring::{
     ssl::{SslContextBuilder, SslMethod, SslVerifyMode},
-    x509::{store::X509StoreBuilder, verify::X509CheckFlags, X509},
+    x509::{
+        store::X509StoreBuilder,
+        verify::{X509CheckFlags, X509VerifyParam},
+        X509,
+    },
 };
 use meow_common::{ConnType, Metadata, Network, ProxyPacketConn};
 use meow_dns::client::preferred_doh::{self, DohRequest, PreferredDohTransport};
@@ -97,7 +101,7 @@ impl Http3Transport {
         let socket = Datagram::connect(&request).await?;
         let local = socket.local_addr()?;
         let peer = request.address;
-        let mut config = self.configuration()?;
+        let mut config = self.configuration(&server_name)?;
         let scid = rand::random::<[u8; 20]>();
         let mut connection = quiche::connect(
             server_name
@@ -119,7 +123,6 @@ impl Http3Transport {
         let mut outgoing = [0_u8; 1350];
         loop {
             if connection.is_established() && http3.is_none() {
-                verify_peer_name(&connection, &server_name)?;
                 http3 = Some(quiche::h3::Connection::with_transport(
                     &mut connection,
                     &h3_config,
@@ -217,8 +220,16 @@ impl Http3Transport {
         }
     }
 
-    fn configuration(&self) -> Result<quiche::Config> {
+    fn configuration(&self, server_name: &str) -> Result<quiche::Config> {
         let mut store = X509StoreBuilder::new()?;
+        let mut verification = X509VerifyParam::new()?;
+        verification.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
+        if let Ok(ip) = server_name.parse::<IpAddr>() {
+            verification.set_ip(ip)?;
+        } else {
+            verification.set_host(server_name)?;
+        }
+        store.set_param(&verification)?;
         static ROOTS: OnceLock<std::result::Result<Vec<X509>, String>> = OnceLock::new();
         let roots = ROOTS.get_or_init(|| {
             webpki_root_certs::TLS_SERVER_ROOT_CERTS
@@ -255,23 +266,6 @@ impl Http3Transport {
         config.set_disable_active_migration(true);
         Ok(config)
     }
-}
-
-fn verify_peer_name(connection: &quiche::Connection, name: &str) -> Result<()> {
-    let cert = X509::from_der(
-        connection
-            .peer_cert()
-            .context("HTTP/3 peer certificate missing")?,
-    )?;
-    let valid = if let Ok(ip) = name.parse::<IpAddr>() {
-        cert.check_ip_asc(&ip.to_string())?
-    } else {
-        cert.check_host_with_flags(name, X509CheckFlags::NO_PARTIAL_WILDCARDS)?
-    };
-    if !valid {
-        bail!("HTTP/3 certificate does not match upstream name");
-    }
-    Ok(())
 }
 
 enum Datagram {
