@@ -92,6 +92,55 @@ async fn read_response_and_wait_for_close(client: &mut TcpStream) -> Vec<u8> {
 const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
 
 #[tokio::test]
+async fn completed_plain_http_respects_connection_notes() {
+    for notes in [false, true] {
+        let tunnel = direct_tunnel();
+        tunnel.set_connection_notes(notes);
+        let (origin, received) = spawn_capturing_origin(b"", OK_RESPONSE).await;
+        let (inbound, mut client) = loopback_pair().await;
+        let peer = inbound.peer_addr().unwrap();
+        let handler_tunnel = tunnel.clone();
+        let handler = tokio::spawn(async move {
+            meow_listener::http_proxy::handle_http(
+                &handler_tunnel,
+                inbound,
+                peer,
+                None,
+                None,
+                "test",
+                0,
+                None,
+            )
+            .await;
+        });
+        client
+            .write_all(
+                format!("GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(read_response_and_wait_for_close(&mut client)
+            .await
+            .ends_with(b"OK"));
+        assert!(received.await.unwrap().starts_with(b"GET / HTTP/1.1\r\n"));
+        handler.await.unwrap();
+
+        let closed = tunnel.statistics().recently_closed();
+        assert_eq!(
+            closed.len(),
+            usize::from(notes),
+            "connection-notes: {notes}"
+        );
+        if let [flow] = closed.as_slice() {
+            assert_eq!(flow.info.metadata.conn_type, meow_common::ConnType::Http);
+            assert_eq!(flow.info.metadata.dst_port, origin.port());
+            assert_eq!(flow.info.chains[0].as_ref(), "DIRECT");
+            assert!(flow.info.counters.download_bytes() > 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn pipelined_second_origin_is_not_sent_on_first_connection() {
     let (first_addr, first_request) = spawn_capturing_origin(b"", OK_RESPONSE).await;
     let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

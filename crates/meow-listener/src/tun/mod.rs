@@ -129,6 +129,10 @@ const TUN_SNIFF_WINDOW: Duration = crate::stream_sniff::STREAM_SNIFF_WINDOW;
 use route::RouteGuard;
 
 pub use outbound_binding::OutboundBinding;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub use route::MissingIpv4DefaultRoute;
+#[cfg(target_os = "windows")]
+pub use wintun::require_packaged_wintun;
 
 /// Process-global serialization point for lwIP generations (issue #514).
 /// `NetStack::new` must not run while a previous core is still tearing
@@ -479,6 +483,22 @@ impl TunListener {
         self
     }
 
+    /// Prepare loop avoidance before starting the listener task, after setting
+    /// the route plan. Hosts can report a missing IPv4 default route directly.
+    pub fn prepare_outbound_binding(&mut self) -> io::Result<()> {
+        if self.needs_outbound_binding() && self.outbound_binding.is_none() {
+            self.outbound_binding = Some(OutboundBinding::install(
+                self.cfg.outbound_interface.as_deref(),
+            )?);
+        }
+        Ok(())
+    }
+
+    fn needs_outbound_binding(&self) -> bool {
+        self.cfg.auto_route
+            && (self.cfg.route_scope == TunRouteScope::Global || self.route_plan.is_some())
+    }
+
     pub fn with_route_plan(mut self, routes: Vec<ipnet::IpNet>) -> io::Result<Self> {
         if !self.cfg.auto_route {
             return Err(io::Error::new(
@@ -776,9 +796,7 @@ impl TunListener {
         // reload before the reload's first dial; issue #695).
         // Fail closed — a global default route without working loop
         // avoidance would blackhole the host's connectivity.
-        let iface_guard = if cfg.auto_route
-            && (cfg.route_scope == TunRouteScope::Global || self.route_plan.is_some())
-        {
+        let iface_guard = if self.needs_outbound_binding() {
             Some(match preinstalled {
                 Some(binding) => binding,
                 None => OutboundBinding::install(cfg.outbound_interface.as_deref())?,
@@ -1827,6 +1845,50 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn outbound_binding_preflight_checks_global_and_explicit_routes() {
+        use super::{TunListener, TunListenerConfig, TunRouteScope, TunStack};
+
+        let listener = |auto_route, route_scope| {
+            TunListener::new(
+                crate::test_rule_tunnel(),
+                TunListenerConfig {
+                    device: None,
+                    mtu: 1500,
+                    inet4_address: "172.19.0.1/30".parse().unwrap(),
+                    inet6_address: None,
+                    auto_route,
+                    route_scope,
+                    outbound_interface: Some("no-such-iface-zz9".into()),
+                    dns_hijack: false,
+                    udp_timeout: Duration::from_secs(60),
+                    max_connections: 0,
+                    stack: TunStack::Lwip,
+                },
+                "test".into(),
+            )
+        };
+        listener(false, TunRouteScope::Global)
+            .prepare_outbound_binding()
+            .unwrap();
+        let mut scoped = listener(true, TunRouteScope::FakeIp);
+        scoped.prepare_outbound_binding().unwrap();
+        let mut scoped = scoped
+            .with_route_plan(vec!["203.0.113.0/24".parse().unwrap()])
+            .unwrap();
+        for error in [
+            listener(true, TunRouteScope::Global)
+                .prepare_outbound_binding()
+                .unwrap_err(),
+            scoped.prepare_outbound_binding().unwrap_err(),
+        ] {
+            assert!(error
+                .to_string()
+                .contains("outbound interface binding failed"));
+        }
+    }
 
     #[test]
     fn forwarded_fake_ip_routes_include_the_configured_ipv6_pool() {

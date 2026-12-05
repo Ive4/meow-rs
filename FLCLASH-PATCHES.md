@@ -26,6 +26,10 @@ portable socket2 in meow-common and tokio-util with rt in meow-listener.
 The standalone meow-app supplies the same configured health-check timeout at startup and subscription
 refresh that meow-api supplies on reload.
 
+The follow-up FlClashX patches in `f357b3d7`, `f3635f44`, and `379fd321` cover plain HTTP
+connection history, Windows process-name lookup when the image path is inaccessible, packaged Wintun
+verification, and an outbound-binding preflight with a typed missing-default-route error.
+
 meow-lwip and meow-trie travel with the same Git revision. They have no additional FlClash
 patch. The upstream [lwIP package manifest](crates/meow-lwip/Cargo.toml) records the MIT/Apache-2.0
 Rust notice and BSD-3-Clause C sources. The workspace MIT notice also covers meow-trie.

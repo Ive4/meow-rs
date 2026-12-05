@@ -86,6 +86,11 @@ pub use sniffer::SnifferRuntime;
 pub(crate) mod sniffer_quic;
 #[cfg(feature = "listener-tproxy")]
 pub use tproxy::TProxyListener;
+#[cfg(all(
+    feature = "listener-tun",
+    any(target_os = "macos", target_os = "windows")
+))]
+pub use tun::MissingIpv4DefaultRoute;
 #[cfg(feature = "listener-tun")]
 pub use tun::{OutboundBinding, TunListener, TunListenerConfig, TunReady, TunRouteScope, TunStack};
 #[cfg(feature = "listener-vless")]

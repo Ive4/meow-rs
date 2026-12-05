@@ -68,12 +68,7 @@ impl OutboundBinding {
         }
         let iface = match outbound_interface {
             Some(name) => name.to_owned(),
-            None => super::route::default_interface().map_err(|e| {
-                io::Error::other(format!(
-                    "tun auto-route (global scope): could not auto-detect the physical \
-                     interface ({e}); set tun.outbound-interface explicitly"
-                ))
-            })?,
+            None => super::route::default_interface().map_err(default_interface_error)?,
         };
         let guard = meow_common::install_outbound_interface(&iface).map_err(|e| {
             io::Error::other(format!(
@@ -96,6 +91,33 @@ impl OutboundBinding {
     pub fn commit(&self) {
         self.0.commit();
     }
+}
+
+fn default_interface_error(error: io::Error) -> io::Error {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<super::MissingIpv4DefaultRoute>())
+    {
+        return error;
+    }
+    io::Error::other(format!(
+        "tun auto-route (global scope): could not auto-detect the physical \
+         interface ({error}); set tun.outbound-interface explicitly"
+    ))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn missing_default_route_is_preserved_for_the_host() {
+    let error = default_interface_error(io::Error::new(
+        io::ErrorKind::NotFound,
+        super::MissingIpv4DefaultRoute,
+    ));
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<crate::MissingIpv4DefaultRoute>()));
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -190,6 +190,8 @@ windows-sys = { version = "0.60", optional = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
 ] }
 
 # listener-tun: global auto-route installs policy rules and a routing table

@@ -110,10 +110,7 @@ pub(super) fn default_interface() -> std::io::Result<String> {
     {
         let routes = RouteManager::new()?.list()?;
         pick_default_interface(routes.iter().map(default_candidate)).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no IPv4 default route found in the routing table",
-            )
+            std::io::Error::new(std::io::ErrorKind::NotFound, MissingIpv4DefaultRoute)
         })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -125,6 +122,23 @@ pub(super) fn default_interface() -> std::io::Result<String> {
         ))
     }
 }
+
+/// Automatic outbound binding found no usable IPv4 default route.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug)]
+pub struct MissingIpv4DefaultRoute;
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl std::fmt::Display for MissingIpv4DefaultRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "no IPv4 default route found in the routing table. Set tun.outbound-interface explicitly.",
+        )
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl std::error::Error for MissingIpv4DefaultRoute {}
 
 /// The fields of a routing-table entry that decide default-interface
 /// detection on macOS and Windows, lifted out of `route_manager::Route`
