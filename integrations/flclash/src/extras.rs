@@ -190,6 +190,7 @@ pub fn validate(document: &Value) -> protocol::Result<()> {
                 | "external-controller-cors"
                 | "tls"
                 | "ntp"
+                | "geodata-mode"
         );
         if (schema.get(key).is_some() && !wrapper_owned)
             || key.starts_with("x-")

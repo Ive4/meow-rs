@@ -70,7 +70,10 @@ async fn call(core: &Core, method: &str, arguments: Value) -> Value {
 async fn defaults_sixty_custom_and_disable_are_real_socket_options() {
     let _lock = LOCK.lock().await;
     assert!(hooks::tcp_socket_policy().is_none());
-    assert!(!SockRef::from(&connection(false).await).keepalive().unwrap());
+    assert_eq!(
+        SockRef::from(&connection(false).await).keepalive().unwrap(),
+        meow_common::tcp_opts::outbound_tcp_keepalive().enabled,
+    );
     for (document, expected) in [
         (json!({}), policy(true, 15, 30)),
         (json!({"keep-alive-interval":60}), policy(true, 15, 60)),

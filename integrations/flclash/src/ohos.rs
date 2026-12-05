@@ -138,6 +138,38 @@ impl crate::mobile_tun::OwnerResolver for OwnerBroker {
 static OWNERS: LazyLock<Arc<OwnerBroker>> = LazyLock::new(|| Arc::new(OwnerBroker::default()));
 static CONTROLLER: RwLock<Option<Arc<Controller>>> = RwLock::new(None);
 
+#[cfg(target_env = "ohos")]
+struct ProtectedProcessNetwork;
+
+#[cfg(target_env = "ohos")]
+impl meow_common::socket_protect::SocketProtector for ProtectedProcessNetwork {
+    fn protect(&self, _fd: i32) -> std::io::Result<()> {
+        // The VPN Extension awaits VpnConnection.protectProcessNet before FlClashRun.
+        Ok(())
+    }
+}
+
+#[cfg(target_env = "ohos")]
+#[async_trait]
+impl meow_common::socket_protect::HostResolver for ProtectedProcessNetwork {
+    async fn resolve(&self, host: &str) -> std::io::Result<std::net::IpAddr> {
+        self.resolve_all(host)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "No addresses for hostname")
+            })
+    }
+
+    async fn resolve_all(&self, host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+        Ok(tokio::net::lookup_host((host, 0))
+            .await?
+            .map(|address| address.ip())
+            .collect())
+    }
+}
+
 #[derive(Deserialize)]
 pub struct RunSettings {
     pub address: String,
@@ -290,6 +322,12 @@ pub async fn run(raw: &str) -> Result<()> {
         }
         *current = Some(controller.clone());
     }
+    #[cfg(target_env = "ohos")]
+    {
+        use meow_common::socket_protect::{set_bootstrap_host_resolver, set_socket_protector};
+        set_socket_protector(Arc::new(ProtectedProcessNetwork));
+        set_bootstrap_host_resolver(Arc::new(ProtectedProcessNetwork));
+    }
     let result = run_controller(controller.clone(), listener, endpoint).await;
     controller.connected.store(false, Ordering::Release);
     controller.cancel.cancel();
@@ -299,6 +337,12 @@ pub async fn run(raw: &str) -> Result<()> {
     }
     OWNERS.clear();
     crate::shared_core().shutdown().await;
+    #[cfg(target_env = "ohos")]
+    {
+        use meow_common::socket_protect::{clear_bootstrap_host_resolver, clear_socket_protector};
+        clear_bootstrap_host_resolver();
+        clear_socket_protector();
+    }
     controller.remove_metadata();
     let mut current = CONTROLLER.write();
     if current

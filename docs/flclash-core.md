@@ -86,8 +86,10 @@ char *FlClashBackupCodec(const char *request, int length);
 void FlClashFree(char *value);
 ```
 
-- Call `FlClashRun` from a worker in the VPN Extension. It blocks until
-  shutdown. Pass a UTF-8, NUL-terminated JSON object with `address`
+- Await `VpnConnection.protectProcessNet()` in the VPN Extension before
+  calling `FlClashRun`. The Core uses that process-wide exemption for outbound
+  sockets and bootstrap DNS. Call `FlClashRun` from a worker because it blocks
+  until shutdown. Pass a UTF-8, NUL-terminated JSON object with `address`
   (`127.0.0.1:<port>`), `token` (64 hex digits), and optionally `control`
   (an absolute path used for lightweight reattachment).
 - Pass the Extension's fd to `FlClashStartTun`. The Core duplicates it.
@@ -118,7 +120,7 @@ Run the portable contract tests from the bridge directory:
 
 ```sh
 cd integrations/flclash
-cargo test --locked --test process_ipc --test methods_features -- --test-threads=1
+RUST_MIN_STACK=16777216 cargo test --locked --test process_ipc --test methods_features -- --test-threads=1
 ```
 
 The release matrix inspects each mobile ELF's exports. A device test is
