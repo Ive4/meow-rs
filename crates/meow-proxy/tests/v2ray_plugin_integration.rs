@@ -1,4 +1,4 @@
-#![cfg(feature = "ss")]
+#![cfg(feature = "ss-v2ray-plugin")]
 //! The server fixture accepts WebSocket or TLS WebSocket, validates Mux.Cool
 //! wire records, then relays through a Shadowsocks server to a local echo.
 

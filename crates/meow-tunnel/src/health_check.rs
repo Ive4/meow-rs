@@ -877,6 +877,7 @@ mod tests {
                 HashMap::from([("app".into(), Arc::clone(&route) as Arc<dyn Proxy>)]),
                 Vec::new(),
                 Default::default(),
+                Default::default(),
             );
             route
         };

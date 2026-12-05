@@ -3,9 +3,9 @@ name: Test
 on:
   push:
     branches: [main]
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**"]
   pull_request:
-    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".github/workflows/**"]
+    paths: ["crates/**", "tests/**", "openwrt/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".github/workflows/**"]
 
 # One active run per ref: a superseded push to the same PR/branch cancels the
 # in-flight run instead of racing it to completion. `push` is limited to
@@ -67,6 +67,18 @@ jobs:
           path: tests/dashboard/test-results/
           retention-days: 7
 
+  reality-vector-oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify REALITY independent vectors reproduce byte-for-byte
+        run: |
+          python3 -m pip install cryptography==50.0.0
+          python3 crates/meow-transport/tests/generate_reality_independent_vectors.py --check
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -113,6 +125,9 @@ jobs:
     # `ubuntu-latest` once it is built some other way.
     runs-on: ubuntu-24.04
     needs: lint
+    env:
+      # Pin the gost peer for both its download URL and cache key.
+      GOST_VERSION: "3.3.0"
     steps:
       - uses: actions/checkout@v5
 
@@ -125,7 +140,34 @@ jobs:
       # cargo-nextest: per-test process isolation + `--retries 2 --no-fail-fast` absorbs
       # the tail-latency/UDP-drop flakes these real-I/O suites are prone to
       # on shared runners (e.g. snell_v3_docker_udp read timeouts).
+      # The release-asset download is itself a flake edge (GitHub CDN 504s)
+      # — cache the installed binary; install-action drops it in
+      # ~/.cargo/bin when that is on PATH, else ~/.install-action/bin.
+      # Bump the -v1 suffix to refresh the cached binary.
+      - name: Cache cargo-nextest
+        id: cache-nextest
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.install-action/bin/cargo-nextest*
+            ~/.cargo/bin/cargo-nextest*
+          key: install-action-nextest-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Restore cargo-nextest PATH
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os != 'Windows'
+        # Either install dir may hold the binary depending on whether
+        # ~/.cargo/bin was already on PATH — add both.
+        run: |
+          echo "$HOME/.install-action/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cargo-nextest PATH (Windows)
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os == 'Windows'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.install-action\bin"
+
       - name: Install cargo-nextest
+        if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
 
       - name: Cache ssserver binary
@@ -151,23 +193,41 @@ jobs:
           command -v obfs-local
           command -v obfs-server
 
+      - name: Cache gost binary
+        id: cache-gost
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ci-peers/gost
+          key: gost-${{ env.GOST_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
       # Real-peer gost-plugin interop (gost_plugin_integration) runs against
       # this pinned gost binary — with it on PATH the suite exercises a real
       # `ss+mws` server instead of printing SKIP.
       - name: Install gost (gost-plugin interop E2E)
         run: |
           set -euo pipefail
-          GOST_VERSION=3.3.0
-          curl -fsSL -o /tmp/gost.tar.gz \
-            "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz"
-          tar -xzf /tmp/gost.tar.gz -C /tmp gost
-          sudo install -m 755 /tmp/gost /usr/local/bin/gost
+          if [ ! -x "$RUNNER_TEMP/ci-peers/gost" ]; then
+            curl -fsSL -o /tmp/gost.tar.gz \
+              "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_amd64.tar.gz"
+            tar -xzf /tmp/gost.tar.gz -C /tmp gost
+            mkdir -p "$RUNNER_TEMP/ci-peers"
+            cp /tmp/gost "$RUNNER_TEMP/ci-peers/gost"
+          fi
+          sudo install -m 755 "$RUNNER_TEMP/ci-peers/gost" /usr/local/bin/gost
           command -v gost
 
       - name: Build
         run: cargo build --tests
 
+      - name: Cache TrustTunnel endpoint
+        id: cache-trusttunnel
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/trusttunnel
+          key: trusttunnel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-trusttunnel-endpoint.sh') }}
+
       - name: Fetch official TrustTunnel endpoint (pinned, SHA256 verified)
+        if: steps.cache-trusttunnel.outputs.cache-hit != 'true'
         run: bash scripts/fetch-trusttunnel-endpoint.sh "$RUNNER_TEMP/trusttunnel"
 
       - name: TrustTunnel opt-in protocol and configuration tests
@@ -191,6 +251,81 @@ jobs:
           # this scope compiles them with every TrustTunnel transport on.
           cargo nextest run -p meow-config --features trusttunnel-h3 --lib --retries 2 --no-fail-fast
 
+      # WireGuard (issue #899) is opt-in behind `wireguard` (meow-app `full`
+      # only, never `minimal`): the vendored boringtun crate, the smoltcp
+      # pump, the loopback adapter integration and both parser legs compile
+      # only under explicit feature runs. The first two lines pin the crypto
+      # boundary — boringtun's ring backend was replaced by crypto.rs and
+      # must never creep back through a dependency bump.
+      - name: WireGuard opt-in protocol and configuration tests
+        run: |
+          cargo clippy -p meow-wireguard --all-targets -- -D warnings
+          cargo clippy -p meow-proxy --no-default-features --features wireguard --all-targets -- -D warnings
+          # Assign first so bash -e catches a cargo-tree failure. The
+          # assertion must be `if …; then exit 1`, never `! grep …`:
+          # under -e a `!`-inverted status is exempt, so `! grep` mid-
+          # script would print the offending dep and still pass.
+          wgdeps="$(cargo tree -p meow-wireguard --edges normal)"
+          if grep -wE 'ring|ring_compat|aws-lc' <<<"$wgdeps"; then
+            echo "::error::ring-family dep crept into meow-wireguard"
+            exit 1
+          fi
+          # No --lib: tests/wg_vectors.rs (the two-Tunn wire roundtrip) is
+          # an integration target a --lib run would silently skip.
+          cargo nextest run -p meow-wireguard --retries 2 --no-fail-fast
+          # `mock-instant` un-gates the vendored rekey/retransmission timer
+          # tests — dead code under every other invocation.
+          cargo nextest run -p meow-wireguard --features mock-instant --lib --retries 2 --no-fail-fast
+          cargo nextest run -p meow-wireguard --features wireguard-boring --retries 2 --no-fail-fast  # no --lib: keeps the wg_vectors integration target under the boring backend too
+          cargo nextest run -p meow-config --features wireguard --test wireguard_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --no-default-features --test wireguard_config_test --retries 2 --no-fail-fast
+          # `--lib` pulls in the wireguard::pump unit tests a --test-only
+          # run would silently skip.
+          cargo nextest run -p meow-proxy --features wireguard --lib --test wireguard_integration --retries 2 --no-fail-fast
+          # `minimal` must not pull the WG stack into its dep tree at all;
+          # grep prints the offending lines on failure. Same `if` form —
+          # positional luck is the only thing that made `! grep` work
+          # here before (last command in the script).
+          mindeps="$(cargo tree -p meow-app --no-default-features --features minimal --edges normal)"
+          if grep -wE 'meow-wireguard|meow-wgstack|smoltcp' <<<"$mindeps"; then
+            echo "::error::minimal feature tree pulled the WG stack"
+            exit 1
+          fi
+
+      # The WireGuard *inbound* (`listeners: - type: wireguard`) is opt-in
+      # behind meow-listener's `listener-wireguard` (meow-app `full`,
+      # never `minimal`): the responder demux, the AnyIP smoltcp stack and
+      # the inner UDP reply builder compile only under the feature run.
+      # The dep-tree assertions reuse the ring-free contract — the
+      # listener links the same vendored noise crate as the outbound.
+      - name: WireGuard inbound listener (listener-wireguard)
+        run: |
+          cargo clippy -p meow-listener --no-default-features --features listener-wireguard --all-targets -- -D warnings
+          cargo clippy -p meow-wgstack --all-targets -- -D warnings
+          ldeps="$(cargo tree -p meow-listener --no-default-features --features listener-wireguard --edges normal)"
+          if grep -wE 'ring|ring_compat|aws-lc' <<<"$ldeps"; then
+            echo "::error::ring-family dep crept into the WG listener tree"
+            exit 1
+          fi
+          sdeps="$(cargo tree -p meow-wgstack --edges normal)"
+          if grep -wE 'ring|ring_compat|aws-lc' <<<"$sdeps"; then
+            echo "::error::ring-family dep crept into meow-wgstack"
+            exit 1
+          fi
+          cargo nextest run -p meow-listener --features listener-wireguard --lib --test wireguard_listener --retries 2 --no-fail-fast
+          # `--features wireguard`: meow-config's default set excludes it,
+          # and the x25519 self-peer test (`wg_peer_public_key_equal_own_errors`)
+          # compiles only under it — same shape as the outbound leg above.
+          cargo nextest run -p meow-config --features wireguard --test wireguard_listener_config_test --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --no-default-features --test wireguard_listener_config_test --retries 2 --no-fail-fast
+
+      # The QUIC DNS transports live behind meow-dns's `quic-dns` feature
+      # (meow-app's `dns-quic` forwards it, and `full` carries that), so no
+      # default-features invocation compiles them. The peer is an in-process
+      # quiche server, so this needs no network.
+      - name: DNS over QUIC / DoH3 (in-process QUIC peer)
+        run: cargo nextest run -p meow-dns --features quic-dns --test quic_dns_integration --retries 2 --no-fail-fast
+
       # One workspace-scoped invocation for every default-features test
       # target. A single invocation keeps a single feature-resolution scope,
       # so default targets share artifacts within this invocation instead
@@ -200,18 +335,25 @@ jobs:
       # runs every crate's lib tests, meow-dns included.
       - name: Unit + integration tests (default features)
         run: |
+          export MEOW_TEST_OUTBOUND_INTERFACE="$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+          test -n "$MEOW_TEST_OUTBOUND_INTERFACE"
+          # `proxy_routed_dns` covers `?proxy=` upstream routing, DoT/DoH
+          # conn pooling and (#968) the DoH h2 shared-conn paths; it was
+          # never named here, so it never ran. Loopback-only, CI-safe.
           cargo nextest run --lib --bin meow --bin meow-bench --bin meow-cli \
+            --test direct_udp_binding \
             --test common_test \
             --test socks5_udp_user \
             --test host_validation \
             --test ss_listener_integration \
-            --test dns_cache_test \
+            --test dns_cache_test --test dns_response_rules \
+            --test proxy_routed_dns \
             --test config_test \
-            --test tun_config_test \
+            --test tun_config_test --test sniffer_config_test \
             --test dialer_proxy_group \
             --test statistics_test \
             --test rules_test \
-            --test api_test \
+            --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meow_cli_test \
             --test raii_guard_test \
             --test http_connection_close \
@@ -260,11 +402,11 @@ jobs:
       - name: YAML boundary contract tests (meow-config)
         run: cargo nextest run -p meow-config --test yaml_boundary_test --retries 2 --no-fail-fast
 
-      # `minimal` leaves out `logbook`, which every run above unifies on;
-      # `-p meow-common` alone builds the stub that stands in for it
-      # (`meow-common/src/logbook/disabled.rs`).
-      - name: Logbook stub tests (meow-common without logbook)
-        run: cargo nextest run -p meow-common --lib logbook --retries 2 --no-fail-fast
+      # `minimal` leaves out `logbook` and `traffic-ledger`, which every run
+      # above unifies on; `-p meow-common` alone builds the stubs that stand
+      # in for them (`meow-common/src/{logbook,traffic_ledger}/disabled.rs`).
+      - name: Logbook and traffic ledger stub tests (meow-common without them)
+        run: cargo nextest run -p meow-common --lib logbook traffic_ledger --retries 2 --no-fail-fast
 
       - name: UDP routing regression (SOCKS5, Shadowsocks, TUN)
         run: cargo nextest run -p meow-listener --all-features --lib udp_port_53 --retries 2 --no-fail-fast
@@ -295,6 +437,22 @@ jobs:
             --test hysteria2_integration \
             --test snell_server_docker_integration \
             --test xray_server_docker_integration --retries 2 --no-fail-fast
+
+      - name: VLESS Vision hermetic suites (wire fixtures, allocation bounds, listener integration)
+        run: |
+          cargo nextest run -p meow-proxy --features vless-vision             --test vision_direct_wire --test vision_server_alloc --test vless_integration             --retries 2 --no-fail-fast
+          cargo nextest run -p meow-listener --features listener-vless             --test vless_listener_integration --test vless_reality_mimic_finished --retries 2 --no-fail-fast
+          cargo nextest run -p meow-config --test vless_listener_config_test             --retries 2 --no-fail-fast
+          cargo test -p meow-transport --features reality --lib
+          cargo nextest run -p meow-transport --features reality             --test tls_server_test --test reality_mirror_public_test --retries 2 --no-fail-fast
+          cargo nextest run -p meow-app --features listener-vless             --test vless_reality_mimic_runtime --retries 2 --no-fail-fast
+
+      - name: "Docker integration tests (VLESS Vision reverse interop: xray/mihomo clients -> meow server)"
+        env:
+          MEOW_REQUIRE_DOCKER: "1"
+        run: |
+          cargo nextest run -p meow-listener --features listener-vless \
+            --test vless_interop_docker --retries 2 --no-fail-fast
 
       - name: AnyTLS unit and integration tests (embedded server)
         run: |
@@ -327,12 +485,55 @@ jobs:
           cache-on-failure: true
           key: features
 
+      - name: Cache cargo-hack
+        id: cache-cargo-hack
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.install-action/bin/cargo-hack*
+            ~/.cargo/bin/cargo-hack*
+          # bump the -v1 suffix to refresh the cached binary.
+          key: install-action-cargo-hack-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Restore cargo-hack PATH
+        if: steps.cache-cargo-hack.outputs.cache-hit == 'true' && runner.os != 'Windows'
+        run: |
+          echo "$HOME/.install-action/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cargo-hack PATH (Windows)
+        if: steps.cache-cargo-hack.outputs.cache-hit == 'true' && runner.os == 'Windows'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.install-action\bin"
+
       - name: Install cargo-hack
+        if: steps.cache-cargo-hack.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@cargo-hack
+
+      - name: Cache cargo-nextest
+        id: cache-nextest
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.install-action/bin/cargo-nextest*
+            ~/.cargo/bin/cargo-nextest*
+          key: install-action-nextest-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Restore cargo-nextest PATH
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os != 'Windows'
+        run: |
+          echo "$HOME/.install-action/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cargo-nextest PATH (Windows)
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os == 'Windows'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.install-action\bin"
 
       # The ss-only meow-config leg below runs its reserved-plugin contract
       # tests through nextest like every other test step.
       - name: Install cargo-nextest
+        if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
 
       # Capped powerset: --depth 2 covers the empty set, every single feature,
@@ -401,6 +602,10 @@ jobs:
   windows:
     runs-on: windows-latest
     needs: lint
+    env:
+      # Exact LLVM pin — the cache key names it, so a stale-key restore
+      # can never hide a minor-version bump behind a floating "18".
+      LLVM_VERSION: "18.1.8"
     steps:
       - uses: actions/checkout@v5
 
@@ -414,19 +619,70 @@ jobs:
           cache-on-failure: true
           key: windows
 
+      - name: Cache cargo-nextest
+        id: cache-nextest
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.install-action/bin/cargo-nextest*
+            ~/.cargo/bin/cargo-nextest*
+          # bump the -v1 suffix to refresh the cached binary.
+          key: install-action-nextest-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Restore cargo-nextest PATH
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os != 'Windows'
+        run: |
+          echo "$HOME/.install-action/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cargo-nextest PATH (Windows)
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os == 'Windows'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.install-action\bin"
+
       - name: Install cargo-nextest
+        if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
+
+      - name: Cache LLVM
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: "C:\\Program Files\\LLVM"
+          key: llvm-${{ env.LLVM_VERSION }}-${{ runner.os }}
+
+      # Mirrors the env block install-llvm-action exports for bindgen
+      # (LLVM_PATH + <bin> on PATH; lib dirs for the LLVM dylibs).
+      - name: Restore LLVM environment
+        if: steps.cache-llvm.outputs.cache-hit == 'true'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "LLVM_PATH=C:\Program Files\LLVM"
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "LD_LIBRARY_PATH=C:\Program Files\LLVM\lib"
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "DYLD_LIBRARY_PATH=C:\Program Files\LLVM\lib"
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
 
       # lwIP (listener-tun, in the `full` default bundle) uses bindgen.
       - name: Install LLVM
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
         uses: KyleMayes/install-llvm-action@v2
         with:
-          version: "18"
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Cache wintun.dll
+        id: cache-wintun
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wintun
+          # The DLL arch is the *target's*, named in the key — one wintun
+          # arch per target triple, hashFiles rotates on the version pin.
+          key: wintun-x86_64-pc-windows-msvc-${{ hashFiles('scripts/fetch-wintun.sh') }}
 
       - name: Fetch wintun.dll
         shell: bash
         run: |
-          bash scripts/fetch-wintun.sh --target x86_64-pc-windows-msvc --outdir "$RUNNER_TEMP/wintun"
+          if [ ! -f "$RUNNER_TEMP/wintun/wintun.dll" ]; then
+            bash scripts/fetch-wintun.sh --target x86_64-pc-windows-msvc --outdir "$RUNNER_TEMP/wintun"
+          fi
           echo "MEOW_WINTUN_DLL=$RUNNER_TEMP/wintun/wintun.dll" >> "$GITHUB_ENV"
 
       - name: Clippy (default features)
@@ -448,11 +704,14 @@ jobs:
       - name: Unit + integration tests (windows)
         shell: bash
         run: |
+          export MEOW_TEST_OUTBOUND_INTERFACE="$(powershell.exe -NoProfile -Command '(Find-NetRoute -RemoteIPAddress 1.1.1.1 | Select-Object -First 1).InterfaceAlias' | tr -d '\r')"
+          test -n "$MEOW_TEST_OUTBOUND_INTERFACE"
           cargo nextest run --lib --bin meow --bin meow-bench --bin meow-cli \
+            --test direct_udp_binding \
             --test common_test \
             --test config_test \
             --test rules_test \
-            --test api_test \
+            --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meow_cli_test \
             --test trojan_integration \
             --test tls_test \
@@ -512,7 +771,29 @@ jobs:
           cache-on-failure: true
           key: macos
 
+      - name: Cache cargo-nextest
+        id: cache-nextest
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.install-action/bin/cargo-nextest*
+            ~/.cargo/bin/cargo-nextest*
+          # bump the -v1 suffix to refresh the cached binary.
+          key: install-action-nextest-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Restore cargo-nextest PATH
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os != 'Windows'
+        run: |
+          echo "$HOME/.install-action/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cargo-nextest PATH (Windows)
+        if: steps.cache-nextest.outputs.cache-hit == 'true' && runner.os == 'Windows'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.install-action\bin"
+
       - name: Install cargo-nextest
+        if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
 
       - name: Build
@@ -520,11 +801,14 @@ jobs:
 
       - name: Core smoke tests
         run: |
+          export MEOW_TEST_OUTBOUND_INTERFACE="$(route -n get default | awk '/interface:/ {print $2}')"
+          test -n "$MEOW_TEST_OUTBOUND_INTERFACE"
           cargo nextest run --lib --bin meow --bin meow-bench --bin meow-cli \
+            --test direct_udp_binding \
             --test common_test \
             --test config_test \
             --test rules_test \
-            --test api_test \
+            --test api_test --test api_endpoint_test --test api_logs_ws_test \
             --test meow_cli_test \
             --test trojan_integration \
             --test tls_test \
@@ -538,6 +822,12 @@ jobs:
       # `tun.device` never invents a name (tun-rs rejects non-`utunN`).
       - name: meow-listener TUN tests (listener-tun)
         run: cargo nextest run -p meow-listener --features listener-tun --lib --retries 2 --no-fail-fast
+
+      # The `no-macos-sendmsg-x` opt-out compiles the per-datagram
+      # fallback back in; only a Darwin runner exercises that cfg —
+      # on the Linux legs the feature is inert.
+      - name: meow-wgstack clippy (no-macos-sendmsg-x opt-out)
+        run: cargo clippy -p meow-wgstack --features no-macos-sendmsg-x --all-targets -- -D warnings
 
   tproxy:
     runs-on: ubuntu-latest
@@ -579,12 +869,12 @@ jobs:
           toolchain: ${{ steps.tc.outputs.channel }}
           targets: x86_64-unknown-linux-musl
 
-      # Keyed on the cargo-zigbuild pin, as in build.yml (see the comment
-      # there).
+      # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
+      # as in build.yml (see the comment there for why both are in the key).
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: openwrt-e2e-zigbuild-0.23.2
+          key: openwrt-e2e-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
         uses: mlugg/setup-zig@v1
@@ -654,12 +944,12 @@ jobs:
           toolchain: ${{ steps.tc.outputs.channel }}
           targets: ${{ env.TARGET }}
 
-      # Keyed on the cargo-zigbuild pin, as in build.yml (see the comment
-      # there).
+      # Keyed on the cargo-zigbuild pin and the `.cargo/config.toml` hash,
+      # as in build.yml (see the comment there for why both are in the key).
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: size-${{ env.TARGET }}-zigbuild-0.23.2
+          key: size-${{ env.TARGET }}-zigbuild-0.23.2-${{ hashFiles('.cargo/config.toml') }}
 
       - name: Install cargo-zigbuild and zig
         uses: mlugg/setup-zig@v1

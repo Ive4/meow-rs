@@ -1,9 +1,11 @@
 use crate::sniffer::SnifferRuntime;
 use base64::Engine;
-use meow_common::{with_dial_timeout, AuthConfig, ConnType, Metadata, Network};
+use meow_common::{
+    with_dial_timeout, AuthConfig, ConnType, InboundRouteOverride, Metadata, Network,
+};
 use meow_tunnel::{
-    copy_bidirectional_buf_tracked, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
-    RELAY_BUF_SIZE,
+    copy_bidirectional_buf_tracked_idle, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
+    UsingProxy, RELAY_BUF_SIZE,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -15,6 +17,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
 pub async fn handle_http(
     tunnel: &Tunnel,
     mut stream: TcpStream,
@@ -23,6 +30,7 @@ pub async fn handle_http(
     auth: Option<&AuthConfig>,
     in_name: &str,
     in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
 ) {
     if let Err(e) = handle_http_inner(
         tunnel,
@@ -32,6 +40,7 @@ pub async fn handle_http(
         auth,
         in_name,
         in_port,
+        route_override,
     )
     .await
     {
@@ -39,6 +48,11 @@ pub async fn handle_http(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent inbound-scoped value the \
+              handler forwards; bundling them only renames the list"
+)]
 async fn handle_http_inner(
     tunnel: &Tunnel,
     stream: &mut TcpStream,
@@ -47,6 +61,7 @@ async fn handle_http_inner(
     auth: Option<&AuthConfig>,
     in_name: &str,
     in_port: u16,
+    route_override: Option<&InboundRouteOverride>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Read the HTTP request line and headers in chunks until we find
     // \r\n\r\n. Reading one byte at a time costs ~100 syscalls per CONNECT;
@@ -191,6 +206,11 @@ async fn handle_http_inner(
             in_user: in_user.as_deref().map(Into::into),
             ..Default::default()
         };
+        // The named listener's `proxy:`/`rule:` override stamps before the
+        // sniff and the route scan (upstream Additions order).
+        if let Some(ov) = route_override {
+            ov.apply(&mut metadata);
+        }
 
         debug!("HTTP CONNECT to {}:{}", host, port);
 
@@ -215,6 +235,42 @@ async fn handle_http_inner(
         // Plain HTTP proxy (GET/POST/etc via proxy)
         let url = target;
         let (host, port) = parse_url_host_port(url);
+        // An origin-form request target carries no authority: RFC 9112
+        // §3.2.2 names the Host header the effective destination. Restore
+        // it before the hostname gate so `GET /` + `Host: example.com` —
+        // the shape every browser sends a plain-HTTP proxy — reaches the
+        // gate instead of dying on the empty authority (the #734 gate
+        // predates this case and refused every such request with 400).
+        // The `/` guard keeps the fallback to genuine origin-form targets:
+        // `?x`, `*` and other non-authority targets keep their 400.
+        let (host, port) = if host.is_empty() && url.starts_with('/') {
+            // `parse_host_port` hands a port-0 authority (`Host: x:0`)
+            // back with an empty host, so it dies on the hostname gate
+            // like any other bad Host value.
+            match host_header(&request) {
+                Some(authority) => parse_host_port(authority, 80),
+                None => (host, port),
+            }
+        } else {
+            (host, port)
+        };
+        // A duplicated `Host` field makes the effective authority
+        // ambiguous (RFC 9110 §5.4 permits refusing it outright). The
+        // origin-form path refused it indirectly — `host_header` yields
+        // None for a dup, leaving an empty host for the hostname gate —
+        // but an absolute-form request carries its authority in the
+        // target, so the ambiguous pair was forwarded to the origin
+        // verbatim. Both forms now reject the same way here (issue #869).
+        if request
+            .headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case(b"host"))
+            .nth(1)
+            .is_some()
+        {
+            write_bad_request(stream).await?;
+            return Err("duplicate Host header".into());
+        }
         if !meow_common::is_valid_host(host) {
             write_bad_request(stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
@@ -235,6 +291,11 @@ async fn handle_http_inner(
             in_user: in_user.as_deref().map(Into::into),
             ..Default::default()
         };
+        // The named listener's `proxy:`/`rule:` override stamps before the
+        // sniff and the route scan (upstream Additions order).
+        if let Some(ov) = route_override {
+            ov.apply(&mut metadata);
+        }
 
         // For plain HTTP, sniff_http on the already-read buffer so IP-literal
         // destinations still benefit from Host-header routing.
@@ -269,7 +330,7 @@ async fn handle_http_inner(
                 &target.rule_payload,
                 target.adapter.name()
             ),
-            target.adapter.name()
+            UsingProxy::new(target.adapter.as_ref(), &metadata)
         );
 
         // `route` pins this generation's dialer registry across the dial
@@ -306,6 +367,11 @@ async fn handle_http_inner(
                         // pipelined request back, and marks the final response close.
                         remote.write_all(&rewritten).await?;
                         let up = Arc::clone(_guard.counters());
+                        // The request head is upload too: written here, not
+                        // by the relay below (mihomo counts it as well).
+                        inner
+                            .stats
+                            .record_upload(&up, rewritten.len() as meow_common::atomic::Int);
                         let dn = Arc::clone(_guard.counters());
                         // Relay scratch buffers live on this plain-HTTP path's stack —
                         // zero per-relay heap allocation (ADR-0008). Declared here
@@ -332,7 +398,7 @@ async fn handle_http_inner(
                         // half-close semantics.
                         let mut remote = ShutdownGate::new(remote, &pass_upstream_shutdown);
 
-                        match copy_bidirectional_buf_tracked(
+                        match copy_bidirectional_buf_tracked_idle(
                             &mut *client,
                             &mut remote,
                             &mut relay_buf_up,
@@ -347,6 +413,7 @@ async fn handle_http_inner(
                                     .stats
                                     .record_download(&dn, n as meow_common::atomic::Int);
                             },
+                            inner.tcp_idle_timeout(),
                         )
                         .await
                         {
@@ -1904,10 +1971,36 @@ fn host_to_ip(host: &str) -> Option<IpAddr> {
 fn parse_host_port(target: &str, default_port: u16) -> (&str, u16) {
     if let Some((host, port_str)) = target.rsplit_once(':') {
         if let Ok(port) = port_str.parse::<u16>() {
+            // Port 0 names no socket — return an empty host so every
+            // caller's hostname gate refuses the authority (`CONNECT x:0`,
+            // `http://x:0/`, `Host: x:0`) instead of dialing port 0.
+            if port == 0 {
+                return ("", 0);
+            }
             return (host, port);
         }
     }
     (target, default_port)
+}
+
+/// The `Host:` header of a plain request — the authority an origin-form
+/// request target omits (RFC 9112 §3.2.2). Only a single UTF-8, non-empty
+/// value counts: a duplicated header makes the authority ambiguous (RFC
+/// 9110 §5.4 permits refusing it outright), and anything else falls
+/// through to the caller's hostname gate, which refuses as before.
+fn host_header<'a>(request: &'a RequestHead<'_>) -> Option<&'a str> {
+    let mut hosts = request
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(b"host"));
+    let first = hosts.next()?;
+    if hosts.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(first.value)
+        .ok()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
 }
 
 /// Parse host and port from an absolute HTTP or WebSocket URL.

@@ -59,7 +59,12 @@ rules:
         .expect("parse sing-mux config");
     let tunnel = meow_tunnel::Tunnel::new(Arc::clone(&config.dns.resolver));
     tunnel.set_mode(config.general.mode);
-    tunnel.update_routing(config.proxies, config.rules, config.dialer_registry);
+    tunnel.update_routing(
+        config.proxies,
+        config.rules,
+        config.sub_rules,
+        config.dialer_registry,
+    );
     tunnel.spawn_background_tasks();
 
     let socket = TcpSocket::new_v4().unwrap();

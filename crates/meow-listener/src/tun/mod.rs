@@ -2,11 +2,15 @@
 //!
 //! This is the transparent-proxy path for platforms without a
 //! tproxy/REDIRECT firewall — Windows first and foremost — and works the
-//! same on Linux and macOS. A `tun-rs` device receives raw IP packets; the
-//! lwIP userspace TCP/IP stack ([`lwip`](https://github.com/madeye/lwip))
+//! same on Linux and macOS. A `tun-rs` device receives raw IP packets;
+//! by default the lwIP userspace TCP/IP stack
+//! ([`lwip`](https://github.com/madeye/lwip))
 //! terminates them and hands us ordinary `AsyncRead + AsyncWrite` streams
 //! (TCP) and a packet-level UDP socket, which are dispatched into the
-//! tunnel exactly like every other inbound.
+//! tunnel exactly like every other inbound. On Linux `tun.stack: system`
+//! instead hands TCP to the host kernel through an in-pump NAT and parses
+//! UDP off the device directly (`system.rs`); lwIP still terminates
+//! whatever those two leave (fragments, extension headers, ICMP).
 //!
 //! lwIP's accept hook runs only after the TCP handshake, so a SYN-only
 //! packet never becomes a `TcpStream`. PCB / window / heap caps live in
@@ -65,13 +69,17 @@
 //! creating the device requires root (CAP_NET_ADMIN).
 
 mod device;
+mod direct_udp;
 mod dns;
+#[cfg(test)]
 mod dns_tcp;
 mod outbound_binding;
 #[cfg(target_os = "linux")]
 mod policy_route;
 mod route;
+mod system;
 mod udp;
+mod vnet;
 #[cfg(target_os = "windows")]
 mod windows_device;
 #[cfg(any(test, target_os = "windows"))]
@@ -94,6 +102,14 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+// The sniff window/read helpers moved to `crate::stream_sniff`, shared
+// with the WireGuard inbound's smoltcp path — the aliases keep this file's
+// existing call sites and test imports unchanged.
+use crate::stream_sniff::sniff_first_payload;
+
+/// Bound on the first bytes gathered for a TLS sniff on lwIP flows.
+const TUN_SNIFF_GATHER_MAX: usize = crate::stream_sniff::STREAM_SNIFF_GATHER_MAX;
+
 /// Post-handshake sniff window: how long an accepted TUN TCP flow may stay
 /// silent before it is dialed anyway with an empty prefix (#695).
 ///
@@ -108,10 +124,7 @@ use tracing::{debug, info, warn};
 /// for a flow the tunnel cannot name (an unmapped fake IP):
 /// `meow_tunnel::tcp::handle_tcp` sniffs its SNI / `Host`, through the
 /// replayed prefix or its own short wait.
-const TUN_SNIFF_WINDOW: Duration = Duration::from_millis(200);
-/// First-read size when waiting for real traffic. Large enough to pull a
-/// TLS ClientHello record header + a bit of payload in one shot.
-const TUN_FIRST_READ: usize = 256;
+const TUN_SNIFF_WINDOW: Duration = crate::stream_sniff::STREAM_SNIFF_WINDOW;
 
 use route::RouteGuard;
 
@@ -227,6 +240,22 @@ pub struct TunListenerConfig {
     /// Cap on concurrent TUN TCP handler tasks. Inherited from the
     /// top-level `max-connections` key (default 256; `0` = unlimited).
     pub max_connections: usize,
+    /// Which stack terminates TCP (see [`TunStack`]).
+    pub stack: TunStack,
+}
+
+/// Which stack terminates the device's TCP flows (`tun.stack`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TunStack {
+    /// The userspace lwIP stack, for every protocol.
+    #[default]
+    Lwip,
+    /// TCP goes to the host kernel's stack through an address rewrite in
+    /// the packet pump (`system.rs`), as mihomo's system stack does; UDP
+    /// is parsed and built in the pump, with fragments and IPv6 extension
+    /// headers (and ICMP) left to lwIP. Linux only — elsewhere it falls back to
+    /// [`TunStack::Lwip`].
+    System,
 }
 
 impl TunListenerConfig {
@@ -261,8 +290,9 @@ pub enum TunReady {
         /// generation's teardown fully completes, which the owner must
         /// await before permitting a successor stack (issue #514).
         core_done: tokio::sync::watch::Receiver<bool>,
-        /// Live UDP flow-table occupancy — written by the UDP read loop,
-        /// readable at any time for observability (issue #515).
+        /// Live UDP flow-table occupancy — the sum over every UDP read
+        /// loop's table (each applies only its own deltas), readable at
+        /// any time for observability (issue #515).
         udp_flows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     },
     /// Setup failed before reaching the accept loop.  The String carries
@@ -363,10 +393,33 @@ pub struct TunListener {
     /// was built (see [`Self::with_outbound_binding`]).
     outbound_binding: Option<OutboundBinding>,
     route_plan: Option<Vec<ipnet::IpNet>>,
+    /// The top-level `sniffer:` (TLS SNI / HTTP Host), as mihomo applies it
+    /// to TUN flows too.
+    sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
+    /// `proxy`/`rule` override a `listeners: type: tun` entry declares —
+    /// stamped onto every flow's metadata before routing (upstream's
+    /// `Additions` shape). `None` on the top-level `tun:` device.
+    route_override: Option<meow_common::InboundRouteOverride>,
+    /// Divert TCP :53 flows into the in-process DNS service — part of the
+    /// top-level `tun:` section's `dns-hijack` contract (docs/tun.md), not
+    /// the named `type: tun` entry's: a named entry's `dns-hijack` admits
+    /// wildcard UDP targets only, so that path disables this field.
+    tcp_dns_hijack: bool,
+    /// Fake-IP geometry (gateway, routed ranges) setup reads instead of
+    /// the tunnel's live slot. A reload that changes `dns.fake-ip-range*`
+    /// builds the candidate resolver before it is published;
+    /// [`Self::with_setup_resolver`] extracts this geometry eagerly so the
+    /// device's gateway/routes come from the generation being committed —
+    /// WITHOUT retaining the resolver itself: a listener that survives a
+    /// DNS-only reload must not pin the retired resolver's caches and
+    /// flush tasks for its whole life (Codex review). Live-traffic
+    /// readers keep following the tunnel slot.
+    setup_geometry: Option<FakeIpGeometry>,
 }
 
 impl TunListener {
     pub fn new(tunnel: Tunnel, cfg: TunListenerConfig, name: String) -> Self {
+        let tcp_dns_hijack = cfg.dns_hijack;
         Self {
             tunnel,
             cfg,
@@ -374,7 +427,44 @@ impl TunListener {
             ready: None,
             outbound_binding: None,
             route_plan: None,
+            sniffer: None,
+            route_override: None,
+            tcp_dns_hijack,
+            setup_geometry: None,
         }
+    }
+
+    /// Stamp the named entry's `proxy`/`rule` override onto each flow
+    /// (`InboundRouteOverride::apply`), as every socket listener does.
+    pub fn with_route_override(mut self, ov: Option<meow_common::InboundRouteOverride>) -> Self {
+        self.route_override = ov;
+        self
+    }
+
+    /// Whether this device also diverts TCP :53 into the DNS service —
+    /// defaults to the device's `dns_hijack` setting. The named `type: tun` path
+    /// disables it because its DNS interception is UDP-only.
+    pub fn with_tcp_dns_hijack(mut self, on: bool) -> Self {
+        self.tcp_dns_hijack = on;
+        self
+    }
+
+    /// Name TCP flows with the configured sniffer (ignored when disabled).
+    pub fn with_sniffer(mut self, sniffer: Arc<crate::sniffer::SnifferRuntime>) -> Self {
+        if sniffer.is_enabled() {
+            self.sniffer = Some(sniffer);
+        }
+        self
+    }
+
+    /// Override the resolver setup reads for fake-IP geometry — see the
+    /// field's comment. The geometry is extracted NOW so the resolver
+    /// itself is never retained by the listener; `None` (the default)
+    /// keeps reading the tunnel's live resolver, which is also what
+    /// post-setup traffic sees.
+    pub fn with_setup_resolver(mut self, resolver: Option<&meow_dns::Resolver>) -> Self {
+        self.setup_geometry = resolver.map(FakeIpGeometry::extract);
+        self
     }
 
     /// Hand over an [`OutboundBinding`] the caller installed early — the
@@ -419,14 +509,24 @@ impl TunListener {
     }
 
     pub fn route_nets(&self, policy_routed: bool) -> Vec<ipnet::IpNet> {
+        let geometry = self
+            .setup_geometry
+            .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
+        self.routes_for_geometry(policy_routed, &geometry)
+    }
+
+    fn routes_for_geometry(
+        &self,
+        policy_routed: bool,
+        geometry: &FakeIpGeometry,
+    ) -> Vec<ipnet::IpNet> {
         if let Some(routes) = &self.route_plan {
             return routes.clone();
         }
-        let fake_ip = self.tunnel.resolver().fake_ip_v4_net();
-        if self.cfg.auto_route && self.cfg.route_scope == TunRouteScope::Global && policy_routed {
-            fake_ip.into_iter().collect()
-        } else {
-            self.cfg.default_routes(fake_ip)
+        match (self.cfg.auto_route, self.cfg.route_scope) {
+            (false, _) => Vec::new(),
+            (true, TunRouteScope::Global) if !policy_routed => self.cfg.default_routes(None),
+            (true, _) => fake_ip_route_nets(geometry, self.cfg.inet6_address.is_some()),
         }
     }
 
@@ -467,6 +567,18 @@ impl TunListener {
         info!("TUN listener '{}' starting...", self.name);
 
         let cfg = &self.cfg;
+        // Fake-IP gateway/range geometry is setup-time state: a reload
+        // that changes `dns.fake-ip-range*` hands the candidate resolver
+        // in via `with_setup_resolver`, which extracts the geometry so
+        // the device is built for the generation being committed — and
+        // so the resolver is not retained for the listener's life (a
+        // survivor of a DNS-only reload would otherwise pin the retired
+        // resolver's caches). The fallback snapshot reads the live slot
+        // once and drops the Arc the same way. Everything that serves
+        // live flows below keeps reading `self.tunnel`'s slot.
+        let geometry = self
+            .setup_geometry
+            .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
 
         // Windows: sidecar wintun.dll next to the exe / in cwd, else extract
         // the official DLL embedded in this binary. Fail before the retry
@@ -490,7 +602,7 @@ impl TunListener {
         const TUN_CREATE_RETRY_DELAY: Duration = Duration::from_millis(500);
         let base_addr = cfg.inet4_address.addr();
         let prefix = cfg.inet4_address.prefix_len();
-        let fake_ip_gateway = match self.tunnel.resolver().fake_ip_v4_gateway() {
+        let fake_ip_gateway = match geometry.v4_gateway {
             Some(std::net::IpAddr::V4(gateway)) => Some(gateway),
             _ => None,
         };
@@ -531,8 +643,23 @@ impl TunListener {
                 MAX_TUN_RETRIES,
             );
 
+            // Only Linux opens the device with offload (the system
+            // stack's virtio framing): elsewhere `stack: system` falls
+            // back to lwIP, so the flag must not turn a plain
+            // device-create failure into a bogus "offload unavailable"
+            // warn-and-retry.
+            let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
             match tokio::task::spawn_blocking(move || -> io::Result<(tun_rs::AsyncDevice, u32)> {
+                let make = |offload: bool| {
                 let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
+                // The system stack takes TSO/GRO aggregates: one NAT
+                // rewrite and one write per up-to-64 KiB segment.
+                #[cfg(target_os = "linux")]
+                if offload {
+                    builder = builder.offload(true);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = offload;
                 // On Windows the listener assigns the addresses itself
                 // once the adapter exists: the ones the builder sets
                 // would start out tentative.
@@ -547,10 +674,13 @@ impl TunListener {
                     builder = builder.name(n);
                 }
                 // Pin the Wintun DLL we resolved above so tun-rs does not
-                // walk the process DLL search path.
+                // walk the process DLL search path. The clone keeps
+                // `make` callable a second time — moving the String out
+                // would make it FnOnce and the no-offload fallback below
+                // would not compile.
                 #[cfg(target_os = "windows")]
                 {
-                    builder = builder.wintun_file(wintun_file).wintun_log(true);
+                    builder = builder.wintun_file(wintun_file.clone()).wintun_log(true);
                 }
                 // tun-rs opens a same-named, non-orphaned adapter instead
                 // of creating one (an orphaned one it replaces), and
@@ -569,7 +699,16 @@ impl TunListener {
                         }
                     }
                 }
-                let device = builder.build_async()?;
+                builder
+                };
+                // A kernel without TSO on TUN keeps the plain framing.
+                let device = match make(offload).build_async() {
+                    Err(e) if offload => {
+                        warn!("tun: offload unavailable ({e}); the system stack runs without TSO/GRO");
+                        make(false).build_async()?
+                    }
+                    r => r?,
+                };
                 // One read of the index serves both the address setup
                 // and the caller.
                 let if_index = device.if_index()?;
@@ -651,12 +790,21 @@ impl TunListener {
 
         // The subnet of the address the device took: a retry can step
         // off the configured one (`rotate_v4`). The IPv6 one stays inside
-        // the configured subnet (`rotate_v6`).
-        let tun_net = udp::TunNets {
+        // the configured subnet (`rotate_v6`). `nat` is filled in once
+        // the system stack binds and picks its peer addresses.
+        let mut tun_net = udp::TunNets {
             v4: Ipv4Net::new_assert(used_addr, prefix),
             v6: cfg.inet6_address,
+            nat: None,
         };
-        let fake_ip_net = self.tunnel.resolver().fake_ip_v4_net();
+        if cfg.inet6_address.is_none() && geometry.v6_net.is_some() {
+            warn!(
+                "tun '{}': 'dns.fake-ip-range6' is configured but the device has no \
+                 'inet6-address' — fake AAAA answers have no route into '{dev_name}'. \
+                 'inet6-address' applies only under 'auto-route: true'.",
+                self.name
+            );
+        }
 
         // Global scope on Linux: the device's default routes go in a table
         // of their own, which policy rules send only the flows this host
@@ -699,23 +847,23 @@ impl TunListener {
 
         // auto-route: install the scope's routes in the main table (see
         // module docs).
+        let route_nets = self.routes_for_geometry(policy_routed, &geometry);
         if cfg.auto_route
             && cfg.route_scope == TunRouteScope::FakeIp
             && self.route_plan.is_none()
-            && fake_ip_net.is_none()
+            && route_nets.is_empty()
         {
             warn!(
                 "tun '{}': 'auto-route: fake-ip' has no fake-IP range; no routes installed",
                 self.name
             );
         }
-        let route_nets = self.route_nets(policy_routed);
         let strict_routes = self.route_plan.is_some();
         #[cfg(target_os = "windows")]
         let (route_nets, strict_routes) = {
             let mut nets = route_nets;
             let mut strict = strict_routes;
-            if cfg.auto_route && cfg.dns_hijack {
+            if cfg.auto_route && cfg.dns_hijack && self.tcp_dns_hijack {
                 let server = dns::GuardAddrs::new(used_addr, used_addr).dns;
                 if !nets.iter().any(|net| net.contains(&server)) {
                     nets.push(ipnet::IpNet::new(server, 32).map_err(io::Error::other)?);
@@ -765,29 +913,36 @@ impl TunListener {
             }
         };
 
+        // Keep the device alive until the DNS guard is restored, even
+        // if cancelling startup leaves the blocking setup running.
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
             #[cfg(target_os = "windows")]
-            let addrs = Some(dns::GuardAddrs::new(used_addr, used_addr));
+            let addrs = self
+                .tcp_dns_hijack
+                .then(|| dns::GuardAddrs::new(used_addr, used_addr));
             #[cfg(not(target_os = "windows"))]
             let addrs = fake_ip_gateway.map(|gateway| dns::GuardAddrs::new(gateway, used_addr));
             let guard = match addrs {
                 Some(addrs) => {
-                    let g = tokio::task::spawn_blocking(move || dns::DnsGuard::setup(addrs, if_index))
-                        .await
-                        .map_err(|join_err| {
-                            Box::new(io::Error::other(format!(
-                                "dns-guard spawn_blocking panicked: {join_err}"
-                            )))
-                        })?;
+                    let device = Arc::clone(&device);
+                    let g = tokio::task::spawn_blocking(move || {
+                        (dns::DnsGuard::setup(addrs, if_index), device)
+                    })
+                    .await
+                    .map_err(|join_err| {
+                        Box::new(io::Error::other(format!(
+                            "dns-guard spawn_blocking panicked: {join_err}"
+                        )))
+                    })?;
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
-                    let dns_active = g.is_some();
+                    let dns_active = g.0.is_some();
                     #[cfg(target_os = "windows")]
                     if !dns_active {
                         return Err(Box::new(io::Error::other("TUN adapter DNS setup failed")));
                     }
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
-                    g
+                    Some(g)
                 }
                 None => None,
             };
@@ -836,8 +991,8 @@ impl TunListener {
                 }
             }
         }
-        let (stack, mut tcp_listener, udp_socket) =
-            lwip::NetStack::new().map_err(|e| io::Error::other(format!("lwIP netstack: {e}")))?;
+        let (stack, tcp_listener, udp_socket) = lwip::NetStack::with_mtu(cfg.mtu)
+            .map_err(|e| io::Error::other(format!("lwIP netstack: {e}")))?;
         // Publish this generation's done signal so the next stack build
         // gates on it — including the case where this listener is aborted
         // before readiness fires.
@@ -850,33 +1005,109 @@ impl TunListener {
 
         let mut tasks = TaskGroup::new();
 
-
         // Nothing past here fails: the listener is up, and its binding is
         // the running one.
         if let Some(binding) = &device.iface_guard {
             binding.commit();
         }
-        let (mut pump_in, mut pump_out) = device::spawn_pumps(device, stack);
+        // `tun.stack: system`: TCP to the kernel through the pump's NAT.
+        // Built before the pumps so the first SYN is already translated.
+        let system = if cfg.stack == TunStack::System {
+            if cfg!(target_os = "linux") {
+                match system::SystemStack::bind(tun_net, used_addr, used_addr6, self.tcp_dns_hijack)
+                    .await
+                {
+                    Ok(sys) => Some(sys),
+                    Err(e) => {
+                        warn!("tun.stack system unavailable ({e}); TCP stays on lwIP");
+                        None
+                    }
+                }
+            } else {
+                warn!("tun.stack system is implemented on Linux only; TCP stays on lwIP");
+                None
+            }
+        } else {
+            None
+        };
+        let stack_name = if system.is_some() { "system" } else { "lwip" };
+        // The NAT peer addresses join the device's address plan so both
+        // UDP loops can drop forged peer-sourced datagrams.
+        tun_net.nat = system.as_ref().map(|s| s.nat.addrs);
+        if let Some(sys) = &system {
+            let nat = Arc::clone(&sys.nat);
+            tasks.spawn(async move {
+                let mut tick = tokio::time::interval(system::SWEEP_EVERY);
+                loop {
+                    tick.tick().await;
+                    nat.sweep();
+                }
+            });
+        }
+        // System stack: UDP skips lwIP too — the pumps parse and build it.
+        // What they leave to lwIP (fragments, IPv6 extension headers) is
+        // still served from its socket, by a flow table of its own.
+        let mut lwip_udp = None;
+        let (udp_io, direct_udp) = if system.is_some() {
+            lwip_udp = Some(udp_socket);
+            let (in_tx, in_rx) = tokio::sync::mpsc::channel(udp::DIRECT_QUEUE);
+            let (reply_tx, reply_rx) = tokio::sync::mpsc::channel(udp::DIRECT_REPLY_QUEUE);
+            (
+                udp::UdpIo::Direct {
+                    incoming: in_rx,
+                    replies: reply_tx,
+                },
+                Some(device::DirectUdp {
+                    incoming: in_tx,
+                    replies: reply_rx,
+                }),
+            )
+        } else {
+            (udp::UdpIo::Lwip(udp_socket), None)
+        };
+        let (mut pump_in, mut pump_out) = device::spawn_pumps(
+            device,
+            stack,
+            system.as_ref().map(|s| Arc::clone(&s.nat)),
+            direct_udp,
+        );
         tasks.push(&pump_in);
         tasks.push(&pump_out);
         // Live UDP flow-table occupancy, readable via `TunReady::Ready` →
-        // `TunHandle` for observability (issue #515).
+        // `TunHandle` for observability (issue #515). Both `run_udp` tasks
+        // share this gauge: each applies only its own table's deltas, so
+        // it always reads the sum of the two tables.
         let udp_flows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tasks.spawn(udp::run_udp(
             self.tunnel.clone(),
-            udp_socket,
+            udp_io,
             cfg.dns_hijack,
             cfg.udp_timeout,
             self.name.clone(),
             tun_net,
             std::sync::Arc::clone(&udp_flows),
+            self.sniffer.clone(),
+            self.route_override.clone(),
         ));
+        if let Some(socket) = lwip_udp {
+            tasks.spawn(udp::run_udp(
+                self.tunnel.clone(),
+                udp::UdpIo::Lwip(socket),
+                cfg.dns_hijack,
+                cfg.udp_timeout,
+                self.name.clone(),
+                tun_net,
+                std::sync::Arc::clone(&udp_flows),
+                self.sniffer.clone(),
+                self.route_override.clone(),
+            ));
+        }
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let max_conn = cfg.max_connections;
         info!(
             "TUN listener '{}' started on device '{dev_name}' ({}/{}{}, mtu {}, auto-route: {}, \
-             dns-hijack: {}, max-connections: {}, stack: lwip, total startup {total_ms:.0}ms)",
+             dns-hijack: {}, max-connections: {}, stack: {stack_name}, total startup {total_ms:.0}ms)",
             self.name,
             used_addr,
             prefix,
@@ -910,94 +1141,209 @@ impl TunListener {
             None
         };
         let warned_saturated = Arc::new(AtomicBool::new(false));
-        let dns_tcp_limit = Arc::new(Semaphore::new(64));
+        // Bound upstream DNS work across all intercepted TCP streams.
+        let tcp_dns_budget = Arc::new(Semaphore::new(64));
+        // System stack: kernel accept errors (ECONNABORTED, EMFILE under a
+        // flow storm) back off and retry, as the other listeners do.
+        // The accept future is pinned across `select!` iterations — the
+        // macro drops and rebuilds ordinary arm expressions on every loop
+        // pass, which would kill a parked `flow_slot` wait's queue place
+        // and any accepted socket held across it. `accept_system` hands
+        // its `ErrorBackoff` back on completion so the next future can
+        // continue the same sequence without a live `&mut` in the way.
+        let mut accept_fut = std::pin::pin!(accept_system(
+            system.as_ref(),
+            conn_limit.clone(),
+            &warned_saturated,
+            &self.name,
+            meow_common::ErrorBackoff::new(),
+        ));
+
+        // Both admission futures remain in the outer select. A semaphore
+        // permit reserved for one backend must not prevent polling that backend.
+        let mut lwip_accept_fut = Box::pin(accept_lwip(
+            tcp_listener,
+            conn_limit.clone(),
+            &warned_saturated,
+            &self.name,
+        ));
 
         let result = loop {
             tokio::select! {
-                accepted = tcp_listener.next() => match accepted {
-                    Some((stream, src, dst)) => {
-                        if cfg.dns_hijack && dst.port() == 53 {
-                            if let Ok(permit) = Arc::clone(&dns_tcp_limit).try_acquire_owned() {
-                                let resolver = self.tunnel.resolver_slot();
-                                tasks.spawn(async move {
-                                    let _permit = permit;
-                                    if let Err(error) = dns_tcp::serve(stream, resolver).await {
-                                        debug!("TUN TCP DNS failed: {error}");
-                                    }
-                                });
+                accepted = lwip_accept_fut.as_mut() => {
+                    let (listener, accepted) = accepted;
+                    lwip_accept_fut.set(accept_lwip(
+                        listener, conn_limit.clone(), &warned_saturated, &self.name,
+                    ));
+                    match accepted {
+                        Some(((stream, src, dst), permit)) => {
+                            // A dial to the TUN's own subnet routes back into
+                            // the device — except TCP :53 when the top-level
+                            // DNS diversion is on.
+                            if tcp_loop_guard(dst, self.tcp_dns_hijack, tun_net) {
+                                debug!("tun TCP: dropping non-routable dst {dst} (from {src})");
+                                drop(stream);
+                                continue;
                             }
-                            continue;
+                            let tcp_dns_hijack = self.tcp_dns_hijack;
+                            let dns_budget = Arc::clone(&tcp_dns_budget);
+                            let tunnel = self.tunnel.clone();
+                            let name = self.name.clone();
+                            let sniffer = self.sniffer.clone();
+                            let route_override = self.route_override.clone();
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                // lwIP only delivers this stream after the
+                                // handshake. Sniff the client's first bytes for
+                                // up to TUN_SNIFF_WINDOW; a close/reset inside
+                                // the window drops the flow, silence dials it
+                                // with an empty prefix (server-first, #695).
+                                let mut stream = stream;
+                                let prefix = match sniff_first_payload(&mut stream).await {
+                                    Ok(p) => {
+                                        if p.is_empty() {
+                                            debug!(
+                                                "tun TCP: {src} -> {dst} silent for {}ms, \
+                                                 dialing without prefix",
+                                                TUN_SNIFF_WINDOW.as_millis()
+                                            );
+                                        }
+                                        p
+                                    }
+                                    Err(e) => {
+                                        debug!(
+                                            "tun TCP: dropping {src} -> {dst} before payload: {e}"
+                                        );
+                                        return;
+                                    }
+                                };
+                                if tcp_dns_hijack && dst.port() == 53 {
+                                    let stream = TunTcpConn {
+                                        prefix,
+                                        pos: 0,
+                                        inner: std::sync::Mutex::new(stream),
+                                    };
+                                    if let Err(e) = meow_dns::server::serve_tcp_stream(
+                                        stream,
+                                        tunnel.resolver_slot(),
+                                        dns_budget,
+                                    )
+                                    .await
+                                    {
+                                        debug!("tun TCP DNS: {src} -> {dst}: {e}");
+                                    }
+                                } else {
+                                    handle_tcp_flow(
+                                        tunnel,
+                                        stream,
+                                        prefix,
+                                        src,
+                                        dst,
+                                        &name,
+                                        sniffer.as_deref(),
+                                        route_override.as_ref(),
+                                    )
+                                    .await;
+                                }
+                            });
                         }
-                        // Same loop guard as the UDP path: a dial to the
-                        // TUN's own subnet routes back into the device.
-                        if udp::is_looping_dst(dst.ip(), tun_net) {
-                            debug!("tun TCP: dropping non-routable dst {dst} (from {src})");
-                            drop(stream);
-                            continue;
-                        }
+                        None => break Err("netstack TCP listener or connection quota closed".into()),
+                    }
+                },
+                accepted = accept_fut.as_mut() => match accepted {
+                    Some((accepted, backoff)) => {
+                        // Re-arm before handling: the select keeps polling
+                        // the same future slot, so the next accept starts
+                        // now, not after the handler returns.
+                        accept_fut.set(accept_system(
+                            system.as_ref(),
+                            conn_limit.clone(),
+                            &warned_saturated,
+                            &self.name,
+                            backoff,
+                        ));
+                        let AcceptedSystem {
+                            permit,
+                            stream,
+                            src,
+                            dst,
+                            guard,
+                        } = accepted;
+                        if tcp_loop_guard(dst, self.tcp_dns_hijack, tun_net) { continue; }
+                        let tcp_dns_hijack = self.tcp_dns_hijack;
+                        let dns_budget = Arc::clone(&tcp_dns_budget);
                         let tunnel = self.tunnel.clone();
                         let name = self.name.clone();
-                        let sem = conn_limit.clone();
-                        let warned = Arc::clone(&warned_saturated);
+                        let sniffer = self.sniffer.clone();
+                        let route_override = self.route_override.clone();
                         tasks.spawn(async move {
-                            // lwIP only delivers this stream after the
-                            // handshake. Sniff the client's first bytes for
-                            // up to TUN_SNIFF_WINDOW; a close/reset inside
-                            // the window drops the flow, silence dials it
-                            // with an empty prefix (server-first, #695).
-                            let mut stream = stream;
-                            let prefix = match sniff_first_payload(&mut stream).await {
-                                Ok(p) => {
-                                    if p.is_empty() {
-                                        debug!(
-                                            "tun TCP: {src} -> {dst} silent for {}ms, \
-                                             dialing without prefix",
-                                            TUN_SNIFF_WINDOW.as_millis()
-                                        );
-                                    }
-                                    p
-                                }
-                                Err(e) => {
-                                    debug!(
-                                        "tun TCP: dropping {src} -> {dst} before payload: {e}"
-                                    );
+                            let _guard = guard;
+                            // The same post-handshake window as the lwIP
+                            // path, peeked so the bytes stay queued: a
+                            // close or reset before any payload drops the
+                            // flow, silence dials it (server-first, #695).
+                            // Both backends hold their slot before spawning.
+                            // Waiting here would accumulate handler tasks and
+                            // accepted sockets outside the explicit quota.
+                            let mut probe = [0u8; 1];
+                            match timeout(TUN_SNIFF_WINDOW, stream.peek(&mut probe)).await {
+                                Ok(Ok(0)) => {
+                                    debug!("tun TCP: dropping {src} -> {dst}: closed before payload");
                                     return;
                                 }
-                            };
-                            // A slot is taken only once the flow leaves the
-                            // sniff window (payload seen, or silent past it),
-                            // so a flow that dies inside the window never
-                            // occupies one. Past the window every flow —
-                            // including an idle server-first one — holds its
-                            // slot for its lifetime, exactly as on the other
-                            // inbounds. Flows queued here at saturation are
-                            // bounded by lwIP's MEMP_NUM_TCP_PCB.
-                            let permit = if let Some(sem) = sem {
-                                if sem.available_permits() == 0
-                                    && !warned.swap(true, Ordering::Relaxed)
-                                {
-                                    warn!(
-                                        "TUN listener '{name}' saturated at max-connections; \
-                                         new flows will wait for a free slot before dialing"
-                                    );
+                                Ok(Err(e)) => {
+                                    debug!("tun TCP: dropping {src} -> {dst} before payload: {e}");
+                                    return;
                                 }
-                                match Arc::clone(&sem).acquire_owned().await {
-                                    Ok(p) => {
-                                        if sem.available_permits() > 0 {
-                                            warned.store(false, Ordering::Relaxed);
-                                        }
-                                        Some(p)
-                                    }
-                                    Err(_) => return,
-                                }
-                            } else {
-                                None
-                            };
+                                Ok(Ok(_)) | Err(_) => {}
+                            }
                             let _permit = permit;
-                            handle_tcp_flow(tunnel, stream, prefix, src, dst, &name).await;
+                            if tcp_dns_hijack && dst.port() == 53 {
+                                if let Err(e) = meow_dns::server::serve_tcp_stream(
+                                    stream,
+                                    tunnel.resolver_slot(),
+                                    dns_budget,
+                                )
+                                .await
+                                {
+                                    debug!("tun TCP DNS: {src} -> {dst}: {e}");
+                                }
+                                return;
+                            }
+                            let mut metadata = Metadata {
+                                network: Network::Tcp,
+                                conn_type: ConnType::Tun,
+                                src_ip: Some(src.ip()),
+                                src_port: src.port(),
+                                dst_ip: Some(dst.ip()),
+                                dst_port: dst.port(),
+                                in_name: name.as_str().into(),
+                                ..Default::default()
+                            };
+                            if let Some(ov) = route_override {
+                                ov.apply(&mut metadata);
+                            }
+                            if let Some(rt) = sniffer.as_deref() {
+                                crate::sniffer::prefill_host(
+                                    &tunnel.inner().resolver(),
+                                    &mut metadata,
+                                );
+                                rt.sniff(&stream, &mut metadata).await;
+                            }
+                            meow_tunnel::tcp::handle_tcp_socket(tunnel.inner(), stream, metadata)
+                                .await;
                         });
                     }
-                    None => break Err("netstack TCP listener closed".into()),
+                    // `accept_system` yields None only when `flow_slot`
+                    // fails — the max-connections semaphore closed, which
+                    // nothing does while the listener holds it; this arm
+                    // is effectively unreachable.
+                    None => {
+                        break Err(
+                            "system stack accept loop ended: connection-limit semaphore closed"
+                                .into(),
+                        )
+                    }
                 },
                 joined = &mut pump_in => {
                     break Err(pump_error("device→stack", joined).into());
@@ -1029,9 +1375,143 @@ impl TunListener {
             let _ = pump_out.await;
         }
         tasks.shutdown().await;
-        drop(tcp_listener);
+        drop(lwip_accept_fut);
         result
     }
+}
+
+/// Retain one accepted stream while waiting for a slot. The caller pins this
+/// future alongside system admission and both pumps, preserving FIFO progress.
+/// Return the listener so the next future can own it without overlapping borrows.
+async fn accept_lwip<S: futures::Stream + Unpin>(
+    mut listener: S,
+    sem: Option<Arc<Semaphore>>,
+    warned: &AtomicBool,
+    name: &str,
+) -> (
+    S,
+    Option<(S::Item, Option<tokio::sync::OwnedSemaphorePermit>)>,
+) {
+    let Some(stream) = listener.next().await else {
+        return (listener, None);
+    };
+    let Ok(permit) = flow_slot(sem, warned, name).await else {
+        return (listener, None);
+    };
+    (listener, Some((stream, permit)))
+}
+
+/// What one completed kernel accept hands the select arm.
+struct AcceptedSystem {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    stream: tokio::net::TcpStream,
+    src: SocketAddr,
+    dst: SocketAddr,
+    guard: system::FlowGuard,
+}
+
+/// The next kernel-terminated TCP flow, or never when the system stack is
+/// off (a `select!` arm that stays pending). The caller pins this future
+/// across loop iterations, so a sibling arm winning never drops it —
+/// a parked semaphore wait keeps its queue place and an accepted socket
+/// held across it is never killed mid-wait.
+///
+/// The `max-connections` slot is taken only once a connection exists:
+/// accept errors back off and retry holding no slot — a permit parked
+/// across an `EMFILE` retry storm would take one place out of the pool
+/// for the whole storm — and a saturated listener parks at most this one
+/// accepted fd on the semaphore instead of parking a task per connection.
+/// The `ErrorBackoff` travels by value (the future is rebuilt per flow,
+/// so it cannot borrow one). `None` only when the limit is gone with the
+/// listener.
+async fn accept_system(
+    system: Option<&system::SystemStack>,
+    sem: Option<Arc<Semaphore>>,
+    warned: &AtomicBool,
+    name: &str,
+    mut backoff: meow_common::ErrorBackoff,
+) -> Option<(AcceptedSystem, meow_common::ErrorBackoff)> {
+    let Some(sys) = system else {
+        return std::future::pending().await;
+    };
+    loop {
+        match sys.accept().await {
+            Ok((stream, src, dst, guard)) => {
+                backoff.succeeded();
+                let permit = flow_slot(sem.clone(), warned, name).await.ok()?;
+                return Some((
+                    AcceptedSystem {
+                        permit,
+                        stream,
+                        src,
+                        dst,
+                        guard,
+                    },
+                    backoff,
+                ));
+            }
+            Err(e) => {
+                if backoff.failed(&e).await {
+                    warn!("TUN listener '{name}' system stack accept error: {e}");
+                } else {
+                    debug!("TUN listener '{name}' system stack accept error: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// A `max-connections` slot for an accepted flow (`Ok(None)`
+/// when unlimited; `Err` when the limit is gone with the listener). Warns
+/// once per saturation episode.
+async fn flow_slot(
+    sem: Option<Arc<Semaphore>>,
+    warned: &AtomicBool,
+    name: &str,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+    let Some(sem) = sem else {
+        return Ok(None);
+    };
+    if sem.available_permits() == 0 && !warned.swap(true, Ordering::Relaxed) {
+        warn!(
+            "TUN listener '{name}' saturated at max-connections; \
+             new flows will wait for a free slot before dialing"
+        );
+    }
+    let permit = Arc::clone(&sem).acquire_owned().await.map_err(|_| ())?;
+    if sem.available_permits() > 0 {
+        warned.store(false, Ordering::Relaxed);
+    }
+    Ok(Some(permit))
+}
+
+/// The fake-IP geometry a TUN setup needs, snapshotted from the resolver
+/// generation being committed — so the listener never retains the
+/// resolver itself for its whole life.
+#[derive(Debug, Clone, Copy)]
+struct FakeIpGeometry {
+    v4_gateway: Option<std::net::IpAddr>,
+    v4_net: Option<ipnet::IpNet>,
+    v6_net: Option<ipnet::IpNet>,
+}
+
+impl FakeIpGeometry {
+    fn extract(resolver: &meow_dns::Resolver) -> Self {
+        Self {
+            v4_gateway: resolver.fake_ip_v4_gateway(),
+            v4_net: resolver.fake_ip_v4_net(),
+            v6_net: resolver.fake_ip_v6_net(),
+        }
+    }
+}
+
+/// Main-table fake-IP routes also capture forwarded LAN/container traffic,
+/// which Linux's host-originated policy rules deliberately leave untouched.
+fn fake_ip_route_nets(geometry: &FakeIpGeometry, ipv6: bool) -> Vec<ipnet::IpNet> {
+    [geometry.v4_net, ipv6.then_some(geometry.v6_net).flatten()]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// The split default routes of global route scope (#375): more specific
@@ -1187,43 +1667,18 @@ fn pump_error(direction: &str, joined: Result<io::Result<()>, tokio::task::JoinE
     }
 }
 
-/// Sniff the client's first payload within [`TUN_SNIFF_WINDOW`] (the
-/// handshake is already done by lwIP).
-///
-/// - `Ok(bytes)` — the client spoke first; `bytes` is the relay prefix.
-/// - `Ok(empty)` — the window expired in silence: dial anyway, the server
-///   may be the one to speak first (#695). No allocation is kept.
-/// - `Err(_)` — EOF or reset before any payload: drop the flow.
-async fn sniff_first_payload<R>(tcp: &mut R) -> io::Result<Vec<u8>>
-where
-    R: AsyncRead + Unpin,
-{
-    sniff_first_payload_within(tcp, TUN_SNIFF_WINDOW).await
+// Intercept DNS to the TUN address before rejecting subnet loopback traffic.
+// `tcp_dns` is the top-level device's TCP :53 diversion only — a named
+// `type: tun` entry keeps the UDP-only hijack contract and drops a :53
+// subnet dial like any other port.
+fn tcp_loop_guard(dst: SocketAddr, tcp_dns: bool, nets: udp::TunNets) -> bool {
+    !(tcp_dns && dst.port() == 53) && udp::is_looping_dst(dst.ip(), nets)
 }
 
-/// [`sniff_first_payload`] with an explicit window. The stream stays usable
-/// after the window expires: lwIP's `TcpStream::poll_read` only consumes a
-/// chunk on the poll that returns it, so dropping the pending read loses
-/// nothing — the relay picks up whatever arrives later.
-async fn sniff_first_payload_within<R>(tcp: &mut R, window: Duration) -> io::Result<Vec<u8>>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut buf = vec![0u8; TUN_FIRST_READ];
-    let Ok(read) = timeout(window, tcp.read(&mut buf)).await else {
-        return Ok(Vec::new());
-    };
-    let n = read?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "peer closed before sending payload",
-        ));
-    }
-    buf.truncate(n);
-    Ok(buf)
-}
-
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the listener's TCP knobs, passed once per accepted flow"
+)]
 async fn handle_tcp_flow(
     tunnel: Tunnel,
     tcp: lwip::TcpStream,
@@ -1231,8 +1686,10 @@ async fn handle_tcp_flow(
     src: SocketAddr, // client behind the tun
     dst: SocketAddr, // original destination
     in_name: &str,
+    sniffer: Option<&crate::sniffer::SnifferRuntime>,
+    route_override: Option<&meow_common::InboundRouteOverride>,
 ) {
-    let metadata = Metadata {
+    let mut metadata = Metadata {
         network: Network::Tcp,
         conn_type: ConnType::Tun,
         src_ip: Some(src.ip()),
@@ -1242,6 +1699,29 @@ async fn handle_tcp_flow(
         in_name: in_name.into(),
         ..Default::default()
     };
+    // The named entry's `proxy`/`rule` override stamps before sniffing
+    // and routing, as on every socket listener (upstream's `Additions`).
+    if let Some(ov) = route_override {
+        ov.apply(&mut metadata);
+    }
+    let mut tcp = tcp;
+    let mut prefix = prefix;
+    if let Some(rt) = sniffer {
+        crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
+        // A ClientHello (often 1.5–2 KB) outgrows the first read: gather
+        // the whole record within the sniffer's own timeout; the extra
+        // bytes only extend the replayed prefix.
+        let deadline = tokio::time::Instant::now() + rt.timeout();
+        let mut chunk = [0u8; 2048];
+        while prefix.len() < TUN_SNIFF_GATHER_MAX && crate::sniffer::tls_record_incomplete(&prefix)
+        {
+            match tokio::time::timeout_at(deadline, tcp.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        rt.sniff_bytes(&prefix, &mut metadata);
+    }
 
     // handle_tcp does the rest: name sniff for an unmapped fake IP,
     // fake-IP rewrite, lazy rule match, stats guard, dial, zero-alloc
@@ -1338,14 +1818,228 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> ProxyConn for TunTcpConn<S
 mod tests {
     use super::{
         device_name_for_attempt, global_route_nets, global_route_nets_for, rotate_v4, rotate_v6,
-        sniff_first_payload, sniff_first_payload_within, Ipv4Addr, Ipv6Net, TunTcpConn,
-        TUN_SNIFF_WINDOW,
+        sniff_first_payload, Ipv4Addr, Ipv6Net, TunTcpConn, TUN_SNIFF_WINDOW,
     };
+    use super::{timeout, Arc, AtomicBool, Semaphore};
+    use crate::stream_sniff::sniff_first_payload_within;
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+    #[test]
+    fn forwarded_fake_ip_routes_include_the_configured_ipv6_pool() {
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        );
+        let v4 = "198.18.0.0/16".parse().unwrap();
+        let v6 = "fdfe:dcba:9876::/64".parse().unwrap();
+        for (range, ipv6) in [(v4, false), (v6, true)] {
+            let pool = Arc::new(
+                meow_dns::Pool::new(range, Arc::new(meow_dns::MemoryStore::new(16))).unwrap(),
+            );
+            if ipv6 {
+                resolver.set_fakeip_v6(pool);
+            } else {
+                resolver.set_fakeip_v4(pool);
+            }
+        }
+        let geometry = super::FakeIpGeometry::extract(&resolver);
+        assert_eq!(super::fake_ip_route_nets(&geometry, true), vec![v4, v6]);
+        assert_eq!(
+            super::fake_ip_route_nets(&geometry, false),
+            vec![v4],
+            "an IPv4-only device must not claim IPv6 routes"
+        );
+    }
+
+    /// `with_setup_resolver` must snapshot the geometry without keeping
+    /// the resolver: a listener that outlives a DNS-only reload would
+    /// otherwise pin the retired resolver (caches, FileStore flush tasks)
+    /// for its whole lifetime (Codex review).
+    #[test]
+    fn setup_geometry_does_not_retain_the_resolver() {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let listener = super::TunListener::new(
+            crate::test_rule_tunnel(),
+            super::TunListenerConfig {
+                device: None,
+                mtu: 1500,
+                inet4_address: "172.19.0.1/30".parse().unwrap(),
+                inet6_address: None,
+                auto_route: true,
+                route_scope: super::TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "t".into(),
+        )
+        .with_setup_resolver(Some(resolver.as_ref()));
+        assert!(listener.setup_geometry.is_some());
+        drop(listener);
+        assert_eq!(
+            Arc::strong_count(&resolver),
+            1,
+            "the listener must not retain the setup resolver"
+        );
+    }
+
+    #[tokio::test]
+    async fn lwip_admission_cancel_closes_waiting_stream() {
+        let sem = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let warned = AtomicBool::new(false);
+        let (stream, mut peer) = tokio::io::duplex(8);
+        let mut admission = Box::pin(super::accept_lwip(
+            futures::stream::iter([stream]),
+            Some(Arc::clone(&sem)),
+            &warned,
+            "test",
+        ));
+        assert!(futures::poll!(&mut admission).is_pending());
+        drop(admission);
+        // A non-empty buffer proves EOF; bound the wait so a retained
+        // stream fails the regression rather than hanging the test.
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), peer.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        drop(held);
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn lwip_admission_progresses_behind_system_waiter() {
+        for system_first in [false, true] {
+            let sem = Arc::new(Semaphore::new(1));
+            let held = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let warned = AtomicBool::new(false);
+            let mut system = Box::pin(super::flow_slot(Some(Arc::clone(&sem)), &warned, "system"));
+            let mut lwip = Box::pin(super::accept_lwip(
+                futures::stream::iter([42]),
+                Some(Arc::clone(&sem)),
+                &warned,
+                "lwip",
+            ));
+            if system_first {
+                assert!(futures::poll!(&mut system).is_pending());
+                assert!(futures::poll!(&mut lwip).is_pending());
+            } else {
+                assert!(futures::poll!(&mut lwip).is_pending());
+                assert!(futures::poll!(&mut system).is_pending());
+            }
+            drop(held);
+            timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    permit = &mut system => {
+                        assert!(system_first);
+                        drop(permit.unwrap());
+                        let (_, accepted) = lwip.await;
+                        let (stream, permit) = accepted.unwrap();
+                        assert_eq!(stream, 42); drop(permit);
+                    }
+                    (_, accepted) = &mut lwip => {
+                        assert!(!system_first);
+                        let (stream, permit) = accepted.unwrap();
+                        assert_eq!(stream, 42); drop(permit);
+                        drop(system.await.unwrap());
+                    }
+                }
+            })
+            .await
+            .expect("both backends must progress through a shared FIFO quota");
+            assert_eq!(sem.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn lwip_admission_observes_either_pump_exit_while_saturated() {
+        for failed_input in [false, true] {
+            let sem = Arc::new(Semaphore::new(0));
+            let warned = AtomicBool::new(false);
+            let mut input = tokio::spawn(std::future::pending::<io::Result<()>>());
+            let mut output = tokio::spawn(std::future::pending::<io::Result<()>>());
+            if failed_input {
+                input.abort();
+            } else {
+                output.abort();
+            }
+            let (stream, mut peer) = tokio::io::duplex(8);
+            let mut admission = Box::pin(super::accept_lwip(
+                futures::stream::iter([stream]),
+                Some(sem),
+                &warned,
+                "test",
+            ));
+            timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    _ = &mut admission => panic!("saturated admission completed"),
+                    _ = &mut input => assert!(failed_input),
+                    _ = &mut output => assert!(!failed_input),
+                }
+            })
+            .await
+            .unwrap();
+            drop(admission);
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), peer.read(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            if failed_input {
+                output.abort();
+                let _ = output.await;
+            } else {
+                input.abort();
+                let _ = input.await;
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_dns_hijack_precedes_subnet_loop_guard() {
+        // On the top-level device the TCP :53 diversion must see a dial
+        // at the TUN's own subnet address before the loop guard drops it;
+        // a named device (tcp_dns off) drops it like any other port.
+        let nets = super::udp::TunNets {
+            v4: "172.19.0.1/30".parse().unwrap(),
+            v6: Some("fd00::1/126".parse().unwrap()),
+            nat: None,
+        };
+        for ip in ["172.19.0.1", "fd00::1"] {
+            let dns = std::net::SocketAddr::new(ip.parse().unwrap(), 53);
+            assert!(!super::tcp_loop_guard(dns, true, nets));
+            assert!(super::tcp_loop_guard(dns, false, nets));
+            assert!(super::tcp_loop_guard(
+                std::net::SocketAddr::new(dns.ip(), 80),
+                true,
+                nets
+            ));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

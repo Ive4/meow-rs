@@ -34,6 +34,10 @@ echo "Rust: $RUST_SIZE"
 echo ""
 echo "=== Running benchmarks ==="
 mkdir -p "$BENCH_DIR"
+matrix_args=()
+if [ -n "${MIHOMO_BINARY:-}" ]; then
+    matrix_args=(--go-binary "$MIHOMO_BINARY" --server-inbound)
+fi
 
 "$BENCH_BINARY" \
     --rust-binary "$RUST_BINARY" \
@@ -43,6 +47,7 @@ mkdir -p "$BENCH_DIR"
     --dns-port 15353 \
     --duration "$DURATION" \
     --output "$BENCH_DIR/results.json" \
+    "${matrix_args[@]}" \
     --markdown
 
 ARCHIVE="docs/benchmarks/tcp-throughput-746.md"

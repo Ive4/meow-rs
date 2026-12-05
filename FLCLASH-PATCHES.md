@@ -1,9 +1,10 @@
-# FlClash patches for meow-rs 0.28.0
+# FlClash patches for meow-rs
 
 This branch starts at upstream tag [v0.28.0](https://github.com/meow-rs/meow-rs/releases/tag/v0.28.0),
 commit 80816302e7ad8f868fdf1619a11bf3c8121696dd. The input is the tracked crates.io vendor tree from
 FlClashX commit 1f808e07816c6f2a0a3267170bdb484a9d25f3ea. Paths in the second column are relative
 to that application checkout. The crate directories and Cargo feature definitions follow upstream.
+The branch now includes upstream `main` through `ba5e20a0` and uses the upstream 0.30.0 package version.
 
 | Fork crate | FlClash source | MIT notice | Reason for carrying the patch |
 | --- | --- | --- | --- |

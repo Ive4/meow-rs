@@ -7,9 +7,10 @@ without a tproxy/REDIRECT firewall — Windows first and foremost. The same
 inbound works on Linux and macOS.
 
 The TUN inbound creates an L3 network device (`wintun` on Windows, `tun` on
-Linux, `utun` on macOS), terminates the raw IP packets in a userspace TCP/IP
-stack ([lwIP](https://github.com/madeye/lwip), via the in-tree tun2socks
-bindings), and dispatches the
+Linux, `utun` on macOS), terminates the raw IP packets — by default in a
+userspace TCP/IP stack ([lwIP](https://github.com/madeye/lwip), via the
+in-tree tun2socks bindings); on Linux `stack: system` hands TCP to the
+host kernel instead — and dispatches the
 resulting TCP/UDP flows through meow's normal routing engine — rules, proxy
 groups, statistics, and the REST API all behave exactly as they do for the
 other inbounds.
@@ -117,6 +118,12 @@ Flow handling is the same in both scopes:
   concurrent in-process answers (queries it cannot decide locally past
   that bound are dropped; clients retry). Live occupancy is observable via
   `Tunnel::tun_udp_flow_count`.
+- TCP queries to port 53 are also answered by `dns-hijack` when enabled,
+  on both TCP backends, including queries addressed to the TUN interface.
+  Streams reuse the bounded TCP DNS service: one query at a time, a 30-second
+  exchange deadline, and a shared 64-query upstream budget separate from UDP.
+  Locally answerable queries bypass that upstream budget. `dns-hijack: []`
+  leaves TCP DNS on the ordinary routing path.
 - A destination **inside** the fake-ip range with **no live allocation** —
   stale across a restart, evicted by pool wrap, or a literal connect into
   the range — is dropped rather than dialed: dialing it would route
@@ -198,8 +205,10 @@ How each loop-avoidance piece works:
      sends the rest to the device.
    - `iif lo` limits all of this to the host's own traffic: forwarded
      traffic (containers, VMs, a gateway's LAN clients) keeps the main
-     table, where meow routes the fake-ip range into the device, so their
-     domain flows are still captured.
+     table, where meow routes the configured fake-IP ranges into the device,
+     so their domain flows are still captured. With `inet6-address`, this
+     includes `dns.fake-ip-range6`; without an IPv6 device address no IPv6
+     route is installed. Changing either pool on reload rebuilds these routes.
 
    The rules need a kernel with policy routing (`CONFIG_IP_MULTIPLE_TABLES`)
    and the `dport` selector (Linux 4.17); without them meow warns and falls
@@ -277,7 +286,8 @@ Scope and caveats:
   the *IPv4* default route. If that interface has no IPv6 connectivity,
   DIRECT dials to IPv6 destinations fail (clients fall back to IPv4);
   proxied ones are unaffected. `inet6-address` is ignored, with a warning,
-  in fake-ip scope: it has no IPv6 range to route.
+  in fake-ip scope — so a `dns.fake-ip-range6` pool is routed only under
+  global scope; without the address its fake AAAA answers are unroutable.
 - `fake-ip` DNS mode is still recommended so domain rules match; global
   scope adds IP-literal capture on top rather than replacing the DNS flow.
 - Requires root/`CAP_NET_ADMIN` (Administrator on Windows) like the rest
@@ -331,6 +341,7 @@ ip route get 1.1.1.1                  # dev meow-tun table 1835364215
 curl 1.1.1.1                          # IP literal — captured (check meow logs)
 curl https://example.com              # domain flow — still captured
 dig @9.9.9.9 example.com              # UDP: answered by dns-hijack with a fake IP
+dig +tcp @9.9.9.9 example.com         # TCP fallback: same in-process resolver
 # no loop: meow's own dials leave by the physical interface, never the tun
 sudo tcpdump -ni eth0 'tcp[tcpflags] & tcp-syn != 0'       # the outbound SYNs
 sudo tcpdump -ni meow-tun src host <eth0 address>          # stays empty
@@ -488,15 +499,16 @@ Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: 
 | `enable` | `false` | Master switch. Requires a build with the `listener-tun` feature (included in `full`). |
 | `device` | platform-chosen | Adapter name. macOS always auto-assigns `utunN`. On Windows a same-named leftover adapter is reopened — or recreated, when the driver has orphaned it — and reconfigured either way (see *Windows: address setup, adapter reuse, and conflicts*). |
 | `mtu` | `1500` | Hard error below 1280 (userspace-stack minimum). |
-| `inet4-address` | first /30 of `dns.fake-ip-range` (`198.18.0.1/30`) | CIDR assigned to the device. Like mihomo, the default takes an address the fake-IP pool never hands out, outside LAN and Docker networks. A fixed private subnet can collide with one: a device on a Docker network's gateway address cuts the host off from that network's containers. |
+| `inet4-address` | first /30 of `dns.fake-ip-range` (`198.18.0.1/30`) | CIDR assigned to the device — a string, or mihomo's list form (only the first entry is used; `[]` is the default). Like mihomo, the default takes an address the fake-IP pool never hands out, outside LAN and Docker networks. A fixed private subnet can collide with one: a device on a Docker network's gateway address cuts the host off from that network's containers. |
 | `inet6-address` | none | IPv6 CIDR assigned to the device, e.g. `fdfe:dcba:9876::1/126` — a string, or mihomo's list form (only the first entry is used). Only honoured in global scope, where it also captures IPv6 (experimental, see above); ignored with a warning otherwise. An invalid CIDR is a hard error. |
 | `auto-route` | `true` | What to route into the device at startup (removed on shutdown): `true` = everything the host sends, IPv6 too with `inet6-address` (global scope; Linux, macOS and Windows, fake-ip scope elsewhere); `global` = the same; `fake-ip` = the fake-ip range only; `false` = nothing. See *Route scopes*. |
 | `outbound-interface` | auto-detect | Physical interface outbound sockets bind to in global scope — the interface name on Linux/macOS (`eth0`, `en0`), the interface alias on Windows (`Ethernet`). Ignored otherwise. |
-| `dns-hijack` | on | In-process answering of UDP :53 flows entering the device, and in fake-ip mode the OS resolver redirect. Absent = on; a list with any `:53` entry = on; `[]` = off. Non-`:53` entries warn and are ignored. |
+| `dns-hijack` | on | In-process answering of UDP and TCP :53 flows entering the device, and in fake-ip mode the OS resolver redirect. Absent = on; a list with any `:53` entry = on; `[]` = off. Non-`:53` entries warn and are ignored. |
+| `stack` | `lwip` | `system` (or `mixed`): TCP is terminated by the host kernel — the pump rewrites each TCP packet's addresses to a kernel listener on the device address and back (a NAT inside the device subnet, so `inet4-address` needs a /31 or wider) — like mihomo's system stack; several times the throughput per CPU, and DIRECT flows splice in the kernel. UDP is parsed and built in the pump for both values — mihomo's `system` also uses the kernel for UDP and its `mixed` uses gVisor, so `mixed` maps to `system` here with a warning; IP fragments and IPv6 extension headers go to lwIP, which reassembles UDP, while fragmented TCP is dropped. Without TSO on TUN the device opens without offload. Linux only (Windows and macOS keep lwIP); `gvisor` and `mips` (mihomo's own stack) fall back to `lwip` with a warning. |
 | `udp-timeout` | `60` | Seconds of idle before a UDP flow is evicted. |
-| `max-connections` | `256` | Inherited from the top-level `max-connections` (`0` = unlimited); bounds **TCP** flows (a flow takes its slot when it leaves the 200 ms sniff window, so one that closes inside it never occupies one) — a change while TUN runs restarts the listener. The UDP flow table has its own fixed bound (1024 live flows, least-recently-active eviction) that `max-connections` does not adjust. |
+| `max-connections` | `256` | Inherited from the top-level `max-connections` (`0` = unlimited); bounds **TCP** flows — on lwIP the slot is taken at accept, before the flow's 200 ms sniff window, so one that closes inside the window still occupies its slot briefly; under `stack: system` the slot is taken when the kernel accepts the connection, just before the window — a change while TUN runs restarts the listener. The UDP flow table has its own fixed bound (1024 live flows, least-recently-active eviction) that `max-connections` does not adjust. |
 
-mihomo fields meow does not implement (`stack`, `strict-route`,
+mihomo fields meow does not implement (`strict-route`,
 `auto-detect-interface`, `mtu-v6`, `endpoint-independent-nat`,
 UID filters, …) are accepted with a startup warning and ignored — same
 forward-compat policy as the rest of the config surface.
@@ -567,6 +579,53 @@ install nothing. A pre-install failure is not fatal — it is logged at
 debug and the listener retries before installing routes, failing closed as
 at startup.
 
+## Named `listeners:` `type: tun` entries
+
+A TUN device can also be declared as a named listener — mihomo's newer
+form, where the `TunOption` fields sit **flat** on the entry:
+
+```yaml
+listeners:
+  - name: edge
+    type: tun
+    device: meow0
+    mtu: 9000
+    auto-route: global
+    outbound-interface: en0
+    dns-hijack: [any:53]
+    proxy: Proxy          # optional per-listener route override
+```
+
+Differences from the top-level `tun:` section:
+
+- **The entry's presence is the enabled state** — there is no `enable`
+  key. `enable`, a nested `tun:` block, `port`, and `listen` (a TUN owns
+  no socket) are hard parse errors pointing at the flat form. Socket-only
+  listener keys (`firewall`, `udp`, `cipher`, `routing-mark`, …) warn and
+  are ignored.
+- **Named defaults profile** — tuned for the `listeners:` surface, not
+  inherited from `tun:`: `mtu` `9000`, `udp-timeout` `300`, `auto-route`
+  off, `dns-hijack` on. An explicit `0` on `mtu`/`udp-timeout` means
+  "default", same as the section. Stack spellings are stricter than the
+  section's: `system`/`mixed` → `system`, `gvisor`/`mips` → `lwip` (with a
+  warning), `lwip` accepted, anything else a hard error.
+- **One effective TUN** — a named entry alongside `tun: enable: true`,
+  or a second `type: tun` entry, is a hard parse error. A *disabled*
+  top-level section alongside a named entry is fine.
+- **Startup-only** — the device is created at boot, before the first
+  outbound dial (global scope binds `outbound-interface` early exactly
+  like the section does), and a failed spawn is **fatal**: meow exits
+  rather than starting half-configured. `PUT /configs` may stage changes
+  for the next boot but never spawns or stops a named device, and a
+  `tun.enable` patch/PUT is refused with 400 while a named device holds
+  the slot — as is a resolver change that would move the fake-IP pool the
+  running device was configured from. `GET /configs`'s `tun-enable`
+  reports the top-level section only (a running named device still reads
+  `false`); `GET /listeners` reports the entry's name and type without a
+  port.
+- `proxy:`/`rule:` route overrides apply to every flow the device
+  terminates, on both stacks and for UDP.
+
 ## Relationship to the tproxy inbound
 
 | | tproxy (`tproxy-port`) | tun (`tun:`) |
@@ -582,3 +641,16 @@ On Linux, tproxy remains the lighter-weight choice for host-only TCP
 proxying; tun adds UDP and works without firewall integration. On Windows,
 tun is the only transparent option. For LAN-gateway setups, see
 [tproxy-gateway.md](tproxy-gateway.md).
+
+## Sniffing
+
+The top-level `sniffer:` applies to TUN flows as mihomo applies it to
+every inbound. TCP flows get TLS SNI / HTTP `Host`; on the lwIP stack the
+first bytes are gathered within the 200 ms sniff window until the TLS
+record is complete. UDP flows to `sniff.QUIC` ports get the server name
+from the client's Initial packets — v1 and v2 — holding back at most
+`sniffer.timeout` and four datagrams before the flow dials (the held
+packets go upstream first). A destination the DNS already names
+(a fake IP or a mapped address) keeps that name: the sniffed one cannot
+override it unless `force-domain` lists it. A `sniffer:`-only
+`PUT /configs` restarts the TUN so it takes the new settings.

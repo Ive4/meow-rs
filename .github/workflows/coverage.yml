@@ -50,7 +50,29 @@ jobs:
           cache-on-failure: true
           key: coverage
 
+      - name: Cache cargo-llvm-cov
+        id: cache-cargo-llvm-cov
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.install-action/bin/cargo-llvm-cov*
+            ~/.cargo/bin/cargo-llvm-cov*
+          # bump the -v1 suffix to refresh the cached binary.
+          key: install-action-cargo-llvm-cov-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Restore cargo-llvm-cov PATH
+        if: steps.cache-cargo-llvm-cov.outputs.cache-hit == 'true' && runner.os != 'Windows'
+        run: |
+          echo "$HOME/.install-action/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Restore cargo-llvm-cov PATH (Windows)
+        if: steps.cache-cargo-llvm-cov.outputs.cache-hit == 'true' && runner.os == 'Windows'
+        run: |
+          Add-Content -Encoding utf8 -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.install-action\bin"
+
       - name: Install cargo-llvm-cov
+        if: steps.cache-cargo-llvm-cov.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Cache ssserver binary
@@ -73,7 +95,15 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends simple-obfs
 
+      - name: Cache TrustTunnel endpoint
+        id: cache-trusttunnel
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/trusttunnel
+          key: trusttunnel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-trusttunnel-endpoint.sh') }}
+
       - name: Fetch official TrustTunnel endpoint (pinned, SHA256 verified)
+        if: steps.cache-trusttunnel.outputs.cache-hit != 'true'
         run: bash scripts/fetch-trusttunnel-endpoint.sh "$RUNNER_TEMP/trusttunnel"
 
       - name: Collect coverage

@@ -6,6 +6,8 @@
 //! ships its own DNS client instead of relying on `hickory-resolver`.
 
 use crate::cache::QueryFamilies;
+#[cfg(feature = "quic-dns")]
+use crate::quic::{QuicMode, QuicUpstream};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -137,10 +139,46 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// the local VPN tunnel.
 pub trait SocketFactory: Send + Sync + 'static {
     /// Bind an unconnected UDP socket. Implementations typically bind to
-    /// `0.0.0.0:0`.
+    /// `0.0.0.0:0`; a single-family socket like that must be paired with a
+    /// [`bind_udp_for_peer`](Self::bind_udp_for_peer) override or upstreams
+    /// of the other family stay unreachable.
     fn bind_udp(&self) -> BoxFuture<'_, io::Result<UdpSocket>>;
 
-    /// Open an outbound TCP connection to `addr`.
+    /// Bind for a known upstream. The socket is `connect()`ed to the
+    /// canonical form of `peer` — an IPv4-mapped peer dials plain IPv4 —
+    /// so its family must match the canonical `peer`'s: an IPv4-bound
+    /// socket can never reach a native IPv6 peer, and an IPv6-bound
+    /// socket cannot be relied on to take a plain `sockaddr_in` either
+    /// (dual-stack Linux happens to translate a mapped connect; the
+    /// contract is deliberately stricter than that leniency). A factory
+    /// whose [`bind_udp`](Self::bind_udp) yields a single-family socket
+    /// **must** override this to bind in the canonical `peer`'s family —
+    /// without that override mismatched upstreams still fail, the bug
+    /// this hook fixes.
+    ///
+    /// The default delegates to [`bind_udp`](Self::bind_udp), so custom
+    /// factories keep their socket creation and protection hooks, then
+    /// refuses a family-mismatched pairing up front with
+    /// `AddrNotAvailable` instead of a late, opaque `connect()` failure.
+    fn bind_udp_for_peer(&self, peer: IpAddr) -> BoxFuture<'_, io::Result<UdpSocket>> {
+        Box::pin(async move {
+            let socket = self.bind_udp().await?;
+            if socket.local_addr()?.is_ipv4() != peer.to_canonical().is_ipv4() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "SocketFactory::bind_udp returned a socket whose family \
+                     cannot reach the peer; override bind_udp_for_peer",
+                ));
+            }
+            Ok(socket)
+        })
+    }
+
+    /// Open an outbound TCP connection to `addr`. Call sites pass the
+    /// [`meow_common::canonical_socket_addr`] of the upstream, so the
+    /// IPv4-mapped form never reaches the impl — an implementation that
+    /// picks its socket family from `addr.is_ipv6()` sees the real dial
+    /// family.
     fn connect_tcp(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>>;
 }
 
@@ -151,12 +189,11 @@ struct DefaultSocketFactory;
 
 impl SocketFactory for DefaultSocketFactory {
     fn bind_udp(&self) -> BoxFuture<'_, io::Result<UdpSocket>> {
-        Box::pin(async {
-            // Bind to v4 unspecified; this is fine because we always
-            // `connect()` the socket before sending, and connect() will
-            // re-resolve the local address family.
-            meow_common::bind_udp(SocketAddr::from(([0u8; 4], 0))).await
-        })
+        Box::pin(meow_common::bind_udp(SocketAddr::from(([0u8; 4], 0))))
+    }
+
+    fn bind_udp_for_peer(&self, peer: IpAddr) -> BoxFuture<'_, io::Result<UdpSocket>> {
+        Box::pin(meow_common::bind_udp_for_peer(peer))
     }
 
     fn connect_tcp(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
@@ -290,12 +327,26 @@ pub struct DnsClient {
     tls_pool_disabled: bool,
     #[cfg(feature = "encrypted")]
     preferred_doh: Option<Arc<dyn preferred_doh::PreferredDohTransport>>,
+    /// DoH only: coordinates TLS negotiation and shares the resulting
+    /// HTTP/2 session. Concurrent queries each open an independent stream.
+    #[cfg(feature = "doh-h2")]
+    doh_h2: parking_lot::Mutex<DohH2Slot>,
     /// Pooled conns rejected by the pre-checkout liveness probe —
     /// test/debug instrumentation separating "the probe caught the dead
     /// conn" from "the exchange-time EOF did": identical at accept-count
     /// granularity, distinguishable here (review M4).
     #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
     probe_dead: std::sync::atomic::AtomicUsize,
+    /// The QUIC connection for `quic://` / `prefer-h3` entries. `None` for
+    /// every other transport; the driver task is spawned on first use and
+    /// re-dials by itself, so one client owns one connection per upstream.
+    #[cfg(feature = "quic-dns")]
+    quic: Option<Arc<QuicUpstream>>,
+    /// The HTTP/2 / HTTP/1.1 DoH client a `prefer-h3` entry falls back to
+    /// when the QUIC exchange fails. Built at construction so the fallback keeps its
+    /// own TLS session pool, proxy tag and certificate roots.
+    #[cfg(feature = "quic-dns")]
+    doh_h1: Option<Box<DnsClient>>,
 }
 
 /// What the pool does to an element it discards while an async context
@@ -371,6 +422,112 @@ impl PoolElement for PooledTls {
             // context exists anyway; failure and timeout are ignored.
             let _ = tokio::time::timeout(POLITE_CLOSE_BUDGET, self.stream.shutdown()).await;
         })
+    }
+}
+
+#[cfg(feature = "doh-h2")]
+#[derive(Default)]
+enum DohH2Slot {
+    #[default]
+    Empty,
+    /// The dialing query owns the sender. It signals HTTP/1.1 fallback
+    /// with `true`. Dropping it wakes waiters to recheck the slot, even
+    /// if the handshake failed or the dialing query was canceled.
+    Dialing(PoolGeneration, tokio::sync::watch::Receiver<bool>),
+    /// Share already-negotiated h2 while the first exchanges are in
+    /// flight. If they all fail or are canceled, the last one to drop
+    /// its reference closes the connection.
+    Provisional(std::sync::Weak<DohH2Conn>),
+    Ready(Arc<DohH2Conn>),
+}
+
+#[cfg(feature = "doh-h2")]
+impl DohH2Slot {
+    fn current(&mut self, generation: PoolGeneration) -> Option<Arc<DohH2Conn>> {
+        let conn = match self {
+            Self::Provisional(conn) => conn.upgrade(),
+            Self::Ready(conn) => Some(Arc::clone(conn)),
+            _ => return None,
+        };
+        if let Some(conn) = conn.filter(|conn| conn.reusable(generation, Instant::now())) {
+            return Some(conn);
+        }
+        *self = Self::Empty;
+        None
+    }
+
+    fn holds(&self, conn: &Arc<DohH2Conn>) -> bool {
+        match self {
+            Self::Provisional(current) => std::ptr::eq(current.as_ptr(), Arc::as_ptr(conn)),
+            Self::Ready(current) => Arc::ptr_eq(current, conn),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "doh-h2")]
+enum DohH2Checkout {
+    Shared(Arc<DohH2Conn>),
+    Dial(PoolGeneration, tokio::sync::watch::Sender<bool>),
+    Http1Fallback,
+}
+
+/// A DoH upstream's shared HTTP/2 connection. Every query clones the
+/// `Arc` for the length of its stream; the connection task is aborted
+/// when the last clone drops, so retiring it from
+/// [`DnsClient::doh_h2`] never cuts a stream already in flight.
+#[cfg(feature = "doh-h2")]
+struct DohH2Conn {
+    send: h2::client::SendRequest<bytes::Bytes>,
+    /// The task driving the connection's frames. Finished means the
+    /// connection is gone (GOAWAY, reset, I/O error).
+    driver: tokio::task::AbortHandle,
+    /// The pool generation captured before the conn was dialed, so
+    /// [`reset_pooled_connections`] and [`DnsClient::reset_connections`]
+    /// retire it like a pooled TLS conn (issue #695).
+    generation: PoolGeneration,
+    use_state: parking_lot::Mutex<DohH2Use>,
+}
+
+#[cfg(feature = "doh-h2")]
+#[derive(Clone, Copy)]
+struct DohH2Use {
+    /// End of the last successful exchange: past [`TLS_POOL_IDLE_TIMEOUT`]
+    /// the conn is dropped rather than reused, like an idle pooled conn.
+    last_used: Instant,
+    /// The last successful exchange's duration, the input to
+    /// [`tls_reuse_budget`]. Absent while no answer has validated.
+    est_rtt: Option<Duration>,
+}
+
+#[cfg(feature = "doh-h2")]
+impl DohH2Conn {
+    fn reusable(&self, generation: PoolGeneration, now: Instant) -> bool {
+        !self.driver.is_finished()
+            && self.generation == generation
+            && now.duration_since(self.use_state.lock().last_used) < TLS_POOL_IDLE_TIMEOUT
+    }
+
+    fn est_rtt(&self) -> Option<Duration> {
+        self.use_state.lock().est_rtt
+    }
+
+    /// Return whether this is the first validated exchange.
+    fn record_exchange(&self, est_rtt: Duration) -> bool {
+        let mut state = self.use_state.lock();
+        let first = state.est_rtt.is_none();
+        *state = DohH2Use {
+            last_used: Instant::now(),
+            est_rtt: Some(est_rtt),
+        };
+        first
+    }
+}
+
+#[cfg(feature = "doh-h2")]
+impl Drop for DohH2Conn {
+    fn drop(&mut self) {
+        self.driver.abort();
     }
 }
 
@@ -561,6 +718,20 @@ enum Transport {
         sni: Arc<str>,
         path: Arc<str>,
     },
+    /// DNS over QUIC (RFC 9250).
+    #[cfg(feature = "quic-dns")]
+    Doq {
+        addr: SocketAddr,
+        sni: Arc<str>,
+    },
+    /// DNS over HTTPS over HTTP/3 — mihomo `prefer-h3`, with the HTTP/2 /
+    /// HTTP/1.1 DoH path as the fallback (`self.doh_h1`).
+    #[cfg(feature = "quic-dns")]
+    Doh3 {
+        addr: SocketAddr,
+        sni: Arc<str>,
+        path: Arc<str>,
+    },
     RCode {
         code: ResponseCode,
     },
@@ -576,6 +747,8 @@ impl Transport {
             Self::Udp { addr } | Self::Tcp { addr } => *addr,
             #[cfg(feature = "encrypted")]
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
+            #[cfg(feature = "quic-dns")]
+            Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
             Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
         }
     }
@@ -600,8 +773,14 @@ impl DnsClient {
             tls_pool_disabled: false,
             #[cfg(feature = "encrypted")]
             preferred_doh: preferred_doh::current(),
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
         }
     }
 
@@ -623,8 +802,14 @@ impl DnsClient {
             tls_pool_disabled: false,
             #[cfg(feature = "encrypted")]
             preferred_doh: preferred_doh::current(),
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
         }
     }
 
@@ -646,8 +831,14 @@ impl DnsClient {
             tls_pool_disabled: false,
             #[cfg(feature = "encrypted")]
             preferred_doh: preferred_doh::current(),
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
         }
     }
 
@@ -673,12 +864,20 @@ impl DnsClient {
             tls_pool_disabled: false,
             #[cfg(feature = "encrypted")]
             preferred_doh: preferred_doh::current(),
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
         }
     }
 
-    /// DNS over HTTPS (RFC 8484) — HTTP/1.1 POST application/dns-message.
+    /// DNS over HTTPS (RFC 8484) — `POST application/dns-message` over the
+    /// ALPN-negotiated version: HTTP/2 when the server picks it, HTTP/1.1
+    /// otherwise.
     #[cfg(feature = "encrypted")]
     pub fn doh(addr: SocketAddr, sni: &str, path: &str) -> Self {
         Self {
@@ -701,14 +900,119 @@ impl DnsClient {
             tls_pool_disabled: false,
             #[cfg(feature = "encrypted")]
             preferred_doh: preferred_doh::current(),
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
             #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
             probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "quic-dns")]
+            quic: None,
+            #[cfg(feature = "quic-dns")]
+            doh_h1: None,
+        }
+    }
+
+    /// DNS over QUIC (RFC 9250) — `quic://host[:port][#sni]`.
+    ///
+    /// One bidi stream per query, length-prefixed per RFC 9250 §4.2, with the
+    /// DNS transaction ID zeroed on the wire (the peer MUST answer with ID 0;
+    /// the caller's ID is restored before validation).
+    #[cfg(feature = "quic-dns")]
+    pub fn doq(addr: SocketAddr, sni: &str) -> Self {
+        Self::with_quic(
+            Transport::Doq {
+                addr,
+                sni: Arc::from(sni),
+            },
+            QuicMode::Doq,
+            addr,
+            sni,
+            None,
+        )
+    }
+
+    /// DNS over HTTPS over HTTP/3 — the `prefer-h3` form of a `https://`
+    /// entry.
+    ///
+    /// The DoH client built here is the fallback: when the QUIC exchange
+    /// fails (no h3 support, UDP blocked, connection loss) the exchange is
+    /// retried over it — HTTP/2 or HTTP/1.1 as its own ALPN negotiates — and
+    /// a failed handshake parks h3 for this upstream so the next query does
+    /// not pay a second timeout. The fallback shares this client's timeout,
+    /// proxy tag, certificate roots and TLS session pool.
+    #[cfg(feature = "quic-dns")]
+    pub fn doh3(addr: SocketAddr, sni: &str, path: &str) -> Self {
+        let h1 = DnsClient::doh(addr, sni, path);
+        Self::with_quic(
+            Transport::Doh3 {
+                addr,
+                sni: Arc::from(sni),
+                path: Arc::from(path),
+            },
+            QuicMode::Doh3 {
+                path: Arc::from(path),
+            },
+            addr,
+            sni,
+            Some(Box::new(h1)),
+        )
+    }
+
+    /// DoH3 in mihomo's per-entry form (`?h3=true`): HTTP/3 only, with no
+    /// DoH fallback. A failure is reported as-is.
+    #[cfg(feature = "quic-dns")]
+    pub fn doh3_force(addr: SocketAddr, sni: &str, path: &str) -> Self {
+        Self::with_quic(
+            Transport::Doh3 {
+                addr,
+                sni: Arc::from(sni),
+                path: Arc::from(path),
+            },
+            QuicMode::Doh3 {
+                path: Arc::from(path),
+            },
+            addr,
+            sni,
+            None,
+        )
+    }
+
+    /// Shared tail of the two QUIC constructors.
+    #[cfg(feature = "quic-dns")]
+    fn with_quic(
+        transport: Transport,
+        mode: QuicMode,
+        addr: SocketAddr,
+        sni: &str,
+        doh_h1: Option<Box<DnsClient>>,
+    ) -> Self {
+        Self {
+            transport,
+            timeout: DEFAULT_QUERY_TIMEOUT,
+            proxy: None,
+            proxy_target: None,
+            proxy_bootstrap: None,
+            tls_extra_roots: Vec::new(),
+            label: None,
+            tcp_pool: Pool::new(TCP_POOL_CAPACITY, TCP_POOL_IDLE_TIMEOUT),
+            tls_pool: Pool::new(TLS_POOL_CAPACITY, TLS_POOL_IDLE_TIMEOUT),
+            tls_pool_disabled: false,
+            preferred_doh: None,
+            #[cfg(feature = "doh-h2")]
+            doh_h2: parking_lot::Mutex::default(),
+            #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
+            probe_dead: std::sync::atomic::AtomicUsize::new(0),
+            quic: Some(Arc::new(QuicUpstream::new(mode, addr, Arc::from(sni)))),
+            doh_h1,
         }
     }
 
     /// Override the per-query timeout.
     pub fn with_timeout(mut self, t: Duration) -> Self {
         self.timeout = t;
+        #[cfg(feature = "quic-dns")]
+        if let Some(h1) = self.doh_h1.as_mut() {
+            h1.timeout = t;
+        }
         self
     }
 
@@ -720,10 +1024,21 @@ impl DnsClient {
     /// - DoT / DoH exchanges dial `proxy.dial_tcp` and run the TLS
     ///   handshake over the returned [`meow_common::ProxyConn`] via
     ///   [`TlsLayer::connect_typed`].
-    /// - UDP exchanges fall through to TCP-over-proxy, since most proxy
-    ///   adapters can't relay arbitrary UDP. The fallback matches the
-    ///   semantics in ADR-0012.
+    /// - Literal-address UDP exchanges use the adapter's datagram support
+    ///   when available. TCP-only adapters and hostname upstreams retain
+    ///   TCP-over-proxy; explicit TCP entries always remain TCP.
+    /// - A validated truncated UDP answer retries through the same proxy's
+    ///   TCP transport under the original query deadline.
     pub fn with_proxy(mut self, proxy: DnsProxy) -> Self {
+        #[cfg(feature = "quic-dns")]
+        {
+            if let Some(quic) = self.quic.as_ref() {
+                quic.set_proxy(Arc::clone(&proxy));
+            }
+            if let Some(h1) = self.doh_h1.as_mut() {
+                h1.proxy = Some(Arc::clone(&proxy));
+            }
+        }
         self.proxy = Some(proxy);
         self
     }
@@ -734,6 +1049,15 @@ impl DnsClient {
     /// lookup of the upstream name is needed (mihomo `newDNSDialer`
     /// semantics). Only meaningful together with [`Self::with_proxy`].
     pub(crate) fn with_proxy_target(mut self, host: Arc<str>, port: u16) -> Self {
+        #[cfg(feature = "quic-dns")]
+        {
+            if let Some(quic) = self.quic.as_ref() {
+                quic.set_proxy_target(Arc::clone(&host), port);
+            }
+            if let Some(h1) = self.doh_h1.as_mut() {
+                h1.proxy_target = Some((Arc::clone(&host), port));
+            }
+        }
         self.proxy_target = Some((host, port));
         self
     }
@@ -742,6 +1066,10 @@ impl DnsClient {
         mut self,
         resolver: Arc<dyn meow_common::HostResolver>,
     ) -> Self {
+        #[cfg(feature = "quic-dns")]
+        if let Some(fallback) = self.doh_h1.as_mut() {
+            fallback.proxy_bootstrap = Some(Arc::clone(&resolver));
+        }
         self.proxy_bootstrap = Some(resolver);
         self
     }
@@ -776,6 +1104,19 @@ impl DnsClient {
     #[cfg(all(feature = "encrypted", any(test, debug_assertions)))]
     #[doc(hidden)]
     pub fn with_tls_additional_roots(mut self, der: Vec<u8>) -> Self {
+        #[cfg(feature = "quic-dns")]
+        {
+            // The QUIC handshake uses the same trust set, so a test upstream
+            // that presents a self-signed chain is reachable over DoQ/DoH3
+            // too. Adding a root retires the live connection (it was
+            // verified against the old store).
+            if let Some(quic) = self.quic.as_ref() {
+                quic.add_extra_root(der.clone());
+            }
+            if let Some(h1) = self.doh_h1.as_mut() {
+                h1.tls_extra_roots.push(der.clone());
+            }
+        }
         self.tls_extra_roots.push(der);
         self
     }
@@ -790,6 +1131,10 @@ impl DnsClient {
     #[doc(hidden)]
     pub fn with_tls_pool_disabled(mut self) -> Self {
         self.tls_pool_disabled = true;
+        #[cfg(feature = "quic-dns")]
+        if let Some(h1) = self.doh_h1.as_mut() {
+            h1.tls_pool_disabled = true;
+        }
         self
     }
 
@@ -807,7 +1152,12 @@ impl DnsClient {
 
     /// Override the API/UI label used to report this upstream in DNS results.
     pub fn with_upstream_label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(Arc::from(label.into()));
+        let label: Arc<str> = Arc::from(label.into());
+        #[cfg(feature = "quic-dns")]
+        if let Some(h1) = self.doh_h1.as_mut() {
+            h1.label = Some(Arc::clone(&label));
+        }
+        self.label = Some(label);
         self
     }
 
@@ -834,9 +1184,37 @@ impl DnsClient {
     /// Non-blocking. Returns the idle conns closed now. UDP opens a socket
     /// per query and pools nothing.
     pub fn reset_connections(&self) -> usize {
+        // The QUIC driver re-dials on its next query; the connection itself
+        // is closed by the task, so this stays non-blocking.
+        #[cfg(feature = "quic-dns")]
+        if let Some(quic) = self.quic.as_ref() {
+            quic.mark_stale();
+        }
+        // A DoH3 client's own pools are unused — the fallback's DoH TLS
+        // sessions are what carries a parked h3 entry, so a reset must reach
+        // them too (network change, proxy switch, `Resolver::reset_connections`).
+        #[cfg(feature = "quic-dns")]
+        let quic_fallback_reset = self.doh_h1.as_ref().map_or(0, |h1| h1.reset_connections());
         #[cfg(feature = "encrypted")]
         {
-            self.tcp_pool.reset() + self.tls_pool.reset()
+            // Keep checkout and publication ordered against the local
+            // generation bump and the removal of the shared h2 slot.
+            #[cfg(feature = "doh-h2")]
+            let mut h2_slot = self.doh_h2.lock();
+            let pool_reset = self.tcp_pool.reset() + self.tls_pool.reset();
+            #[cfg(feature = "doh-h2")]
+            let h2_reset =
+                usize::from(matches!(std::mem::take(&mut *h2_slot), DohH2Slot::Ready(_)));
+            #[cfg(not(feature = "doh-h2"))]
+            let h2_reset = 0;
+            #[cfg(feature = "quic-dns")]
+            {
+                pool_reset + h2_reset + quic_fallback_reset
+            }
+            #[cfg(not(feature = "quic-dns"))]
+            {
+                pool_reset + h2_reset
+            }
         }
         #[cfg(not(feature = "encrypted"))]
         {
@@ -876,21 +1254,24 @@ impl DnsClient {
                 #[cfg(feature = "encrypted")]
                 Transport::Doh {
                     addr, sni, path, ..
-                } => {
+                } => doh_label(addr, sni, path),
+                #[cfg(feature = "quic-dns")]
+                Transport::Doq { addr, sni, .. } => {
                     if sni.is_empty() {
-                        format!("https://{}", socket_label(*addr, 443))
-                    } else if path.as_ref() == "/dns-query" {
-                        if addr.port() == 443 {
-                            format!("https://{sni}")
-                        } else {
-                            format!("https://{sni}:{}", addr.port())
-                        }
-                    } else if addr.port() == 443 {
-                        format!("https://{sni}{path}")
+                        format!("quic://{}", socket_label(*addr, 853))
+                    } else if addr.port() == 853 {
+                        format!("quic://{sni}")
                     } else {
-                        format!("https://{sni}:{}{path}", addr.port())
+                        format!("quic://{sni}:{}", addr.port())
                     }
                 }
+                // A DoH3 entry is the same URL as its DoH fallback, so
+                // the label stays `https://…` — the transport is an
+                // implementation detail of one upstream, not its identity.
+                #[cfg(feature = "quic-dns")]
+                Transport::Doh3 {
+                    addr, sni, path, ..
+                } => doh_label(addr, sni, path),
             }
         };
         if let Some(proxy) = &self.proxy {
@@ -1181,6 +1562,10 @@ impl DnsClient {
             // to the pool.
         }
 
+        // Same canonicalisation as `udp_exchange`: a v4-mapped `tcp://`
+        // upstream is dialed as plain IPv4 — the mapped form fails
+        // connect() where a fresh v6 socket defaults to v6-only.
+        let addr = meow_common::canonical_socket_addr(addr);
         // Captured before the socket exists: a reset racing the connect
         // must retire this stream too (issue #695).
         let generation = self.tcp_pool.generation();
@@ -1215,11 +1600,38 @@ impl DnsClient {
         &self,
         proxy: &DnsProxy,
     ) -> Result<Box<dyn meow_common::ProxyConn>, ClientError> {
-        use meow_common::{ConnType, Metadata, Network};
+        let network = self.proxy_dial_network();
+        self.proxy_dial_as(proxy, network).await
+    }
+
+    /// The `NETWORK` the rule engine should see for this upstream's own
+    /// transport: a UDP nameserver reads as UDP even when the adapter only
+    /// offers a TCP tunnel — the same split mihomo's
+    /// `DNSDialer.DialContext(ctx, network, addr)` makes.
+    fn proxy_dial_network(&self) -> meow_common::Network {
+        match &self.transport {
+            Transport::Udp { .. } => meow_common::Network::Udp,
+            #[cfg(feature = "quic-dns")]
+            Transport::Doq { .. } => meow_common::Network::Udp,
+            _ => meow_common::Network::Tcp,
+        }
+    }
+
+    /// [`Self::proxy_dial`] with the advertised `NETWORK` chosen by the
+    /// caller: the truncated-UDP TCP retry dials as TCP because that is the
+    /// transport the exchange actually uses — mihomo redials with
+    /// `network = "tcp"` so the TCP rule chain, not the UDP one, picks the
+    /// adapter.
+    async fn proxy_dial_as(
+        &self,
+        proxy: &DnsProxy,
+        network: meow_common::Network,
+    ) -> Result<Box<dyn meow_common::ProxyConn>, ClientError> {
+        use meow_common::{ConnType, Metadata};
         let (host, dst_ip, dst_port) = match &self.proxy_target {
             Some((host, port)) => (smol_str::SmolStr::from(host.as_ref()), None, *port),
             None => {
-                let addr = self.transport.dial_addr();
+                let addr = meow_common::canonical_socket_addr(self.transport.dial_addr());
                 (
                     smol_str::SmolStr::from(addr.ip().to_string()),
                     Some(addr.ip()),
@@ -1228,7 +1640,7 @@ impl DnsClient {
             }
         };
         let metadata = Metadata {
-            network: Network::Tcp,
+            network,
             conn_type: ConnType::Inner,
             host,
             dst_ip,
@@ -1288,7 +1700,11 @@ impl DnsClient {
         if let Some(proxy) = self.proxy.as_ref() {
             self.proxy_dial(proxy).await
         } else {
-            let tcp = factory().connect_tcp(self.transport.dial_addr()).await?;
+            // Same canonicalisation as `tcp_exchange_pooled`: a
+            // v4-mapped `tls://`/`https://` upstream is dialed as plain
+            // IPv4 — the mapped form fails connect() on a v6-only socket.
+            let addr = meow_common::canonical_socket_addr(self.transport.dial_addr());
+            let tcp = factory().connect_tcp(addr).await?;
             Ok(Box::new(tcp))
         }
     }
@@ -1297,9 +1713,18 @@ impl DnsClient {
     /// query took before pooling.
     #[cfg(feature = "encrypted")]
     async fn tls_dial_handshake(&self) -> Result<TlsConn, ClientError> {
-        let (sni, alpn) = match &self.transport {
-            Transport::Dot { sni, .. } => (sni.as_ref(), "dot"),
-            Transport::Doh { sni, .. } => (sni.as_ref(), "http/1.1"),
+        let (sni, alpn): (&str, &[&str]) = match &self.transport {
+            Transport::Dot { sni, .. } => (sni.as_ref(), &["dot"]),
+            // Both, as mihomo offers them (`DefaultHTTPVersions`): the
+            // server picks. Some answer only over h2 although they accept
+            // `http/1.1` (Yandex DNS closes every HTTP/1.1 request), and
+            // the negotiated ALPN, not this list, picks the framing.
+            #[cfg(feature = "doh-h2")]
+            Transport::Doh { sni, .. } => (sni.as_ref(), &["h2", "http/1.1"]),
+            // Without `doh-h2` (the `minimal` bundle, ADR-0007 size caps)
+            // there is no HTTP/2 client to speak it, so `h2` is not offered.
+            #[cfg(not(feature = "doh-h2"))]
+            Transport::Doh { sni, .. } => (sni.as_ref(), &["http/1.1"]),
             _ => unreachable!("tls_dial_handshake on a non-TLS transport"),
         };
         let conn = self.dial_tls_inner().await?;
@@ -1364,6 +1789,22 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
+        #[cfg(feature = "doh-h2")]
+        let mut allow_h2_checkout = true;
+        #[cfg(feature = "doh-h2")]
+        if matches!(self.transport, Transport::Doh { .. }) && !self.tls_pool_disabled {
+            let conn = {
+                let mut slot = self.doh_h2.lock();
+                slot.current(self.tls_pool.generation())
+            };
+            if let Some(conn) = conn {
+                if let Some(response) = self.doh_h2_reuse(&conn, wire, expected).await? {
+                    return Ok(response);
+                }
+                allow_h2_checkout = false;
+            }
+        }
+
         if !self.tls_pool_disabled {
             if let Some(mut pooled) = self.tls_pool.take().await {
                 // `Some(budget)` only for a conn that is both alive at
@@ -1432,15 +1873,56 @@ impl DnsClient {
             } else {
                 tracing::debug!(
                     upstream = %self.upstream_label(),
-                    "dns tls pool: miss; dialing fresh"
+                    "dns tls pool: no idle connection"
                 );
             }
         }
 
-        // Fresh dial. The generation is captured before the conn exists:
-        // a reset racing the dial must retire this conn too (issue #695).
+        // Capture the generation before dialing so a reset racing the
+        // call retires its connection (issue #695).
+        #[cfg(feature = "doh-h2")]
+        let (generation, dial) = if allow_h2_checkout
+            && matches!(self.transport, Transport::Doh { .. })
+            && !self.tls_pool_disabled
+        {
+            match self.doh_h2_checkout().await {
+                DohH2Checkout::Shared(conn) => {
+                    if let Some(response) = self.doh_h2_reuse(&conn, wire, expected).await? {
+                        return Ok(response);
+                    }
+                    // Give the retry its own connection and stream
+                    // capacity after a shared attempt fails.
+                    (self.tls_pool.generation(), None)
+                }
+                DohH2Checkout::Dial(generation, signal) => (generation, Some(signal)),
+                DohH2Checkout::Http1Fallback => (self.tls_pool.generation(), None),
+            }
+        } else {
+            (self.tls_pool.generation(), None)
+        };
+        #[cfg(not(feature = "doh-h2"))]
         let generation = self.tls_pool.generation();
+
         let mut stream = self.tls_dial_handshake().await?;
+        // Only a DoH conn can carry h2. DoT offers dot alone.
+        #[cfg(feature = "doh-h2")]
+        if matches!(self.transport, Transport::Doh { .. })
+            && stream.ssl().selected_alpn_protocol() == Some(b"h2")
+        {
+            let conn = self.doh_h2_connect(stream, generation).await?;
+            if !self.tls_pool_disabled {
+                self.doh_h2_publish(&conn, dial.is_some());
+            }
+            drop(dial);
+            return self.doh_h2_exchange(&conn, wire, expected).await;
+        }
+        #[cfg(feature = "doh-h2")]
+        if let Some(dial) = dial {
+            // HTTP/1.1 cannot share concurrent requests. Release the
+            // other dials before starting this connection's exchange.
+            let _ = dial.send(true);
+        }
+
         let started = Instant::now();
         let (response, reusable) = self
             .tls_message_exchange(&mut stream, wire, expected)
@@ -1455,6 +1937,221 @@ impl DnsClient {
                 .await;
         }
         Ok(response)
+    }
+
+    /// Join a shared connection, wait for the pending TLS negotiation,
+    /// or claim the next dial. The signal is owned by the dialing future,
+    /// so neither cancellation nor a failed dial strands the waiters.
+    #[cfg(feature = "doh-h2")]
+    async fn doh_h2_checkout(&self) -> DohH2Checkout {
+        loop {
+            let (generation, mut pending) = {
+                let mut slot = self.doh_h2.lock();
+                let generation = self.tls_pool.generation();
+                if let Some(conn) = slot.current(generation) {
+                    return DohH2Checkout::Shared(conn);
+                }
+
+                match &*slot {
+                    DohH2Slot::Dialing(active_generation, pending)
+                        if *active_generation == generation && pending.has_changed().is_ok() =>
+                    {
+                        (generation, pending.clone())
+                    }
+                    _ => {
+                        let (signal, pending) = tokio::sync::watch::channel(false);
+                        *slot = DohH2Slot::Dialing(generation, pending);
+                        return DohH2Checkout::Dial(generation, signal);
+                    }
+                }
+            };
+            let _ = pending.changed().await;
+            if *pending.borrow() && generation == self.tls_pool.generation() {
+                return DohH2Checkout::Http1Fallback;
+            }
+        }
+    }
+
+    #[cfg(feature = "doh-h2")]
+    fn doh_h2_publish(&self, conn: &Arc<DohH2Conn>, owns_dial: bool) {
+        let mut slot = self.doh_h2.lock();
+        let generation = self.tls_pool.generation();
+        if conn.generation != generation {
+            return;
+        }
+        let dialing = matches!(&*slot,
+            DohH2Slot::Dialing(active_generation, pending)
+                if *active_generation == generation && pending.has_changed().is_ok()
+        );
+        if (owns_dial || !dialing) && slot.current(generation).is_none() {
+            *slot = DohH2Slot::Provisional(Arc::downgrade(conn));
+        }
+    }
+
+    #[cfg(feature = "doh-h2")]
+    async fn doh_h2_exchange(
+        &self,
+        conn: &Arc<DohH2Conn>,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Message, ClientError> {
+        let started = Instant::now();
+        let body = self.doh_h2_request(conn, wire).await?;
+        let response = decode_validated_response(&body, expected)?;
+        if conn.record_exchange(started.elapsed()) && !self.tls_pool_disabled {
+            let mut slot = self.doh_h2.lock();
+            if slot.holds(conn) && conn.generation == self.tls_pool.generation() {
+                *slot = DohH2Slot::Ready(Arc::clone(conn));
+            }
+        }
+        Ok(response)
+    }
+
+    /// Send a query on a shared h2 session. Bound the retryable attempt
+    /// by the same budget as the TLS pool. While no RTT is known, give
+    /// concurrent streams up to half the query timeout before trying
+    /// another connection.
+    #[cfg(feature = "doh-h2")]
+    async fn doh_h2_reuse(
+        &self,
+        conn: &Arc<DohH2Conn>,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Option<Message>, ClientError> {
+        let est_rtt = conn.est_rtt();
+        let budget = est_rtt.map_or(Some(self.timeout / 2), |rtt| {
+            tls_reuse_budget(self.timeout, rtt)
+        });
+        if let Some(budget) = budget {
+            match tokio::time::timeout(budget, self.doh_h2_exchange(conn, wire, expected)).await {
+                Ok(Ok(response)) => return Ok(Some(response)),
+                Ok(Err(ClientError::Io(err))) => {
+                    tracing::debug!(
+                        upstream = %self.upstream_label(),
+                        error = %err,
+                        "dns doh h2: shared conn failed mid-exchange; retrying fresh"
+                    );
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_elapsed) => {
+                    tracing::debug!(
+                        upstream = %self.upstream_label(),
+                        budget = ?budget,
+                        "dns doh h2: shared conn missed its reuse deadline; retrying fresh"
+                    );
+                }
+            }
+        } else {
+            tracing::debug!(
+                upstream = %self.upstream_label(),
+                ?est_rtt,
+                "dns doh h2: proven RTT cannot meet the reuse cap; dialing fresh"
+            );
+        }
+
+        // Retire only the failed connection. A stream that started
+        // without a proven RTT cannot evict the session if another
+        // stream has since validated. In-flight streams retain their
+        // own references either way.
+        let mut slot = self.doh_h2.lock();
+        if slot.holds(conn) {
+            let state = conn.use_state.lock();
+            if est_rtt.is_some() || state.est_rtt.is_none() {
+                *slot = DohH2Slot::Empty;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Run the HTTP/2 handshake on a fresh conn that negotiated `h2` and
+    /// spawn the task that drives its frames. Server push is refused: a
+    /// DoH client has no use for it.
+    #[cfg(feature = "doh-h2")]
+    async fn doh_h2_connect(
+        &self,
+        stream: TlsConn,
+        generation: PoolGeneration,
+    ) -> Result<Arc<DohH2Conn>, ClientError> {
+        let (send, connection) = h2::client::Builder::new()
+            .enable_push(false)
+            .handshake::<_, bytes::Bytes>(stream)
+            .await
+            .map_err(|e| doh_h2_error(&e))?;
+        let upstream = self.upstream_label();
+        let driver = tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                tracing::debug!(%upstream, error = %err, "dns doh h2: connection ended");
+            }
+        })
+        .abort_handle();
+        Ok(Arc::new(DohH2Conn {
+            send,
+            driver,
+            generation,
+            use_state: parking_lot::Mutex::new(DohH2Use {
+                last_used: Instant::now(),
+                est_rtt: None,
+            }),
+        }))
+    }
+
+    /// One DoH exchange as a `POST` stream on `conn` (RFC 8484 §4.1),
+    /// returning the response body. The body is capped at
+    /// [`MAX_DOH_RESPONSE_BYTES`], as on HTTP/1.1. Dropping the future
+    /// (a deadline) resets the stream, not the connection.
+    #[cfg(feature = "doh-h2")]
+    async fn doh_h2_request(&self, conn: &DohH2Conn, wire: &[u8]) -> Result<Vec<u8>, ClientError> {
+        let Transport::Doh { sni, path, .. } = &self.transport else {
+            unreachable!("doh_h2_request on a non-DoH transport");
+        };
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .version(http::Version::HTTP_2)
+            .uri(doh_h2_uri(sni, path))
+            .header(http::header::USER_AGENT, "meow-rs")
+            .header(http::header::ACCEPT, "application/dns-message")
+            // As on HTTP/1.1 (`doh_http_exchange`): no coding is decoded,
+            // so ask for none and refuse one a server applies anyway.
+            .header(http::header::ACCEPT_ENCODING, "identity")
+            .header(http::header::CONTENT_TYPE, "application/dns-message")
+            .header(http::header::CONTENT_LENGTH, wire.len())
+            .body(())
+            .map_err(|_| ClientError::Protocol("doh: invalid request URI"))?;
+        let mut send = conn
+            .send
+            .clone()
+            .ready()
+            .await
+            .map_err(|e| doh_h2_error(&e))?;
+        let (response, mut request_body) = send
+            .send_request(request, false)
+            .map_err(|e| doh_h2_error(&e))?;
+        request_body
+            .send_data(bytes::Bytes::copy_from_slice(wire), true)
+            .map_err(|e| doh_h2_error(&e))?;
+        let response = response.await.map_err(|e| doh_h2_error(&e))?;
+        if response.status() != http::StatusCode::OK {
+            return Err(ClientError::Protocol("doh: non-200 status"));
+        }
+        if response
+            .headers()
+            .get_all(http::header::CONTENT_ENCODING)
+            .iter()
+            .any(|coding| !coding.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Err(ClientError::Protocol("doh: unsupported content-encoding"));
+        }
+        let mut body = response.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.map_err(|e| doh_h2_error(&e))?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            if out.len() + chunk.len() > MAX_DOH_RESPONSE_BYTES {
+                return Err(ClientError::Protocol("doh: response exceeds maximum size"));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     async fn exchange(
@@ -1489,6 +2186,21 @@ impl DnsClient {
             }
         }
         if let Some(proxy) = self.proxy.as_ref() {
+            if let Transport::Udp { addr } = &self.transport {
+                // The UDP-associate path is only safe for a hostname upstream
+                // when no bare domain target can reach the adapter. The
+                // respect-rules sentinel qualifies because its dialer resolves
+                // the name before the rule scan, so adapters always see a
+                // pinned address. An explicitly tagged upstream carries the
+                // domain as its write target, which adapters without a domain
+                // UDP form (TrustTunnel, VLESS-mux, WireGuard) reject — those
+                // entries used TCP framing before, and keep it here.
+                let domain_safe =
+                    self.proxy_target.is_none() || proxy.name() == crate::RESPECT_RULES_PROXY;
+                if proxy.support_udp() && domain_safe {
+                    return proxy_udp_exchange(self, proxy, *addr, wire, expected).await;
+                }
+            }
             match &self.transport {
                 Transport::Udp { .. } | Transport::Tcp { .. } => {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
@@ -1503,6 +2215,12 @@ impl DnsClient {
                 Transport::Dot { .. } | Transport::Doh { .. } => {
                     return self.tls_exchange_pooled(wire, expected).await;
                 }
+                // A `?proxy=` QUIC entry dials the adapter's own datagram
+                // association, so it takes the same path as a direct one.
+                #[cfg(feature = "quic-dns")]
+                Transport::Doq { .. } => return self.quic_exchange(wire, expected).await,
+                #[cfg(feature = "quic-dns")]
+                Transport::Doh3 { .. } => return self.doh3_exchange(wire, expected).await,
             }
         }
         match &self.transport {
@@ -1515,7 +2233,87 @@ impl DnsClient {
             Transport::Dot { .. } | Transport::Doh { .. } => {
                 self.tls_exchange_pooled(wire, expected).await
             }
+            #[cfg(feature = "quic-dns")]
+            Transport::Doq { .. } => self.quic_exchange(wire, expected).await,
+            #[cfg(feature = "quic-dns")]
+            Transport::Doh3 { .. } => self.doh3_exchange(wire, expected).await,
         }
+    }
+
+    /// One DoQ exchange through the per-upstream connection driver.
+    #[cfg(feature = "quic-dns")]
+    async fn quic_exchange(
+        &self,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Message, ClientError> {
+        let upstream = self.quic.as_ref().ok_or(ClientError::Protocol(
+            "QUIC transport without an upstream driver",
+        ))?;
+        let response = upstream.exchange(wire).await?;
+        decode_validated_response(&response, expected)
+    }
+
+    /// One DoH3 exchange, falling back to the plain DoH path — the
+    /// semantics `prefer-h3` names: h3 is preferred, not required.
+    #[cfg(feature = "quic-dns")]
+    async fn doh3_exchange(
+        &self,
+        wire: &[u8],
+        expected: &ExpectedResponse,
+    ) -> Result<Message, ClientError> {
+        let upstream = self.quic.as_ref().ok_or(ClientError::Protocol(
+            "prefer-h3 transport without an upstream driver",
+        ))?;
+        if upstream.h3_available() {
+            // Half the budget. A hung QUIC handshake must leave the DoH
+            // fallback enough time to answer, or `prefer-h3` would turn a
+            // dead UDP path into a dead resolver.
+            let budget = self.timeout / 2;
+            let failure = match tokio::time::timeout(budget, upstream.exchange(wire)).await {
+                Ok(Ok(response)) => {
+                    upstream.park_h3(false);
+                    return decode_validated_response(&response, expected);
+                }
+                // A certificate failure is a verdict, not a transport
+                // preference: the fallback would fail identically and the
+                // silent retry would only hide it.
+                Ok(Err(err @ ClientError::Tls(_))) => return Err(err),
+                Ok(Err(err)) => err,
+                Err(_elapsed) => ClientError::Timeout(budget),
+            };
+            // `?h3=true` (mihomo's per-entry form) means HTTP/3 only: there
+            // is no fallback client to retry on.
+            let Some(h1) = self.doh_h1.as_ref() else {
+                return Err(failure);
+            };
+            tracing::debug!(
+                upstream = %self.upstream_label(),
+                error = %failure,
+                "DoH3 exchange failed; retrying over the DoH fallback"
+            );
+            // Park only for connectivity/handshake verdicts. A per-query
+            // protocol answer on a healthy HTTP/3 connection (non-200 status,
+            // empty body, peer reset) is not evidence that the server lacks
+            // HTTP/3, and parking would send the next ten minutes of queries
+            // over the DoH fallback for no reason.
+            if matches!(failure, ClientError::Io(_) | ClientError::Timeout(_)) {
+                upstream.park_h3(true);
+            }
+            // Boxed: `exchange` recursing through this helper would otherwise
+            // make the async fn infinitely sized. The fallback client is a
+            // plain DoH client, so the recursion is one level deep.
+            return Box::pin(h1.exchange(wire, expected)).await;
+        }
+        let Some(h1) = self.doh_h1.as_ref() else {
+            // Parked HTTP/3 on a force-only entry: the cooldown is
+            // meaningless without a fallback, so retry QUIC instead of
+            // failing a query that a fresh connection could answer.
+            upstream.park_h3(false);
+            let response = upstream.exchange(wire).await?;
+            return decode_validated_response(&response, expected);
+        };
+        Box::pin(h1.exchange(wire, expected)).await
     }
 }
 
@@ -1568,6 +2366,25 @@ fn validate_response(response: &Message, expected: &ExpectedResponse) -> Result<
     Ok(())
 }
 
+/// `https://host[:port][path]` — the label DoH and its HTTP/3 form share,
+/// since both name the same upstream URL.
+#[cfg(feature = "encrypted")]
+fn doh_label(addr: &SocketAddr, sni: &str, path: &str) -> String {
+    if sni.is_empty() {
+        format!("https://{}", socket_label(*addr, 443))
+    } else if path == "/dns-query" {
+        if addr.port() == 443 {
+            format!("https://{sni}")
+        } else {
+            format!("https://{sni}:{}", addr.port())
+        }
+    } else if addr.port() == 443 {
+        format!("https://{sni}{path}")
+    } else {
+        format!("https://{sni}:{}{path}", addr.port())
+    }
+}
+
 fn socket_label(addr: SocketAddr, default_port: u16) -> String {
     if addr.port() == default_port {
         addr.ip().to_string()
@@ -1587,6 +2404,123 @@ fn tls_connect_error<S>(err: meow_transport::tls::ConnectTypedError<S>) -> Clien
         other => ClientError::Tls(other.to_string()),
     }
 }
+
+/// The packet association belongs to this query future. Dropping an exchange
+/// on success, error, timeout or caller cancellation always signals close.
+struct DnsPacket(Box<dyn meow_common::ProxyPacketConn>);
+
+impl Drop for DnsPacket {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
+
+async fn proxy_udp_exchange(
+    client: &DnsClient,
+    proxy: &DnsProxy,
+    addr: SocketAddr,
+    wire: &[u8],
+    expected: &ExpectedResponse,
+) -> Result<Message, ClientError> {
+    use meow_common::{ConnType, Metadata, Network};
+    // A hostname upstream keeps its name: the adapter resolves it remotely
+    // and encodes the domain as the UDP write target (SOCKS5 / UoT form), so
+    // the `addr` argument is advisory and replies cannot be verified against
+    // a literal. An IP upstream keeps today's exact behaviour.
+    let (host, dst_ip, dst_port) = match &client.proxy_target {
+        Some((host, port)) => (smol_str::SmolStr::from(host.as_ref()), None, *port),
+        None => {
+            // Same canonicalization as proxy_dial: an adapter dialing dst_ip
+            // verbatim (DirectAdapter) fails on v4-mapped IPv6 nameservers.
+            let addr = meow_common::canonical_socket_addr(addr);
+            (
+                smol_str::SmolStr::from(addr.ip().to_string()),
+                Some(addr.ip()),
+                addr.port(),
+            )
+        }
+    };
+    let metadata = Metadata {
+        network: Network::Udp,
+        conn_type: ConnType::Inner,
+        host,
+        dst_ip,
+        dst_port,
+        internal: true,
+        ..Default::default()
+    };
+    // The peer argument is only consulted by adapters without a write target
+    // (IP upstreams); a domain target's peer is advisory by contract.
+    let expected_peer = dst_ip.map(|ip| SocketAddr::new(ip, dst_port));
+    let packet = DnsPacket(
+        client
+            .proxy_scope(proxy.dial_udp(&metadata))
+            .await
+            .map_err(|e| e.into_io_error("dns-via-proxy UDP dial"))?,
+    );
+    let advisory_peer = SocketAddr::from(([0, 0, 0, 0], dst_port));
+    let written = packet
+        .0
+        .write_packet(wire, expected_peer.as_ref().unwrap_or(&advisory_peer))
+        .await
+        .map_err(|e| e.into_io_error("dns-via-proxy UDP send"))?;
+    if written != wire.len() {
+        return Err(ClientError::Protocol("short DNS datagram write"));
+    }
+    // mihomo's UDP exchange buffer (`UDPSize: 4096` in dns/client.go), and
+    // the size the direct path below uses too: a conformant upstream caps
+    // its UDP answer at the query's advertised EDNS size — 512 octets when,
+    // as here, the query carries no EDNS at all — so 4096 already holds any
+    // legitimate reply, and a larger one would arrive truncated with its
+    // header (and TC flag) intact either way. Sizing per exchange matters:
+    // this allocation is made for every single query.
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (n, peer) = packet
+            .0
+            .read_packet(&mut buf)
+            .await
+            .map_err(|e| e.into_io_error("dns-via-proxy UDP receive"))?;
+        // Bound transports may report an unspecified source by contract.
+        // For per-packet transports verify both address and port, accepting
+        // equivalent IPv4-mapped IPv6 representations. A hostname upstream has
+        // no literal to verify against — its write target owns the peer.
+        if let Some(expected) = expected_peer {
+            if !peer.ip().to_canonical().is_unspecified()
+                && (peer.ip().to_canonical() != expected.ip().to_canonical()
+                    || peer.port() != expected.port())
+            {
+                continue;
+            }
+        }
+        let Some(bytes) = buf.get(..n) else {
+            return Err(ClientError::Protocol("oversized DNS datagram read"));
+        };
+        let Ok(response) = decode_validated_response(bytes, expected) else {
+            continue;
+        };
+        if response.metadata.truncation {
+            // Release the UDP association before the explicit DNS TCP retry,
+            // through the same proxy and under the query's original deadline.
+            // The retry is a real TCP exchange, so its dial advertises
+            // `Network::Tcp` — mihomo redials truncated UDP answers with
+            // `network = "tcp"` (dns/client.go), and the TCP rule chain is
+            // what must pick this adapter.
+            drop(packet);
+            let mut stream = client
+                .proxy_dial_as(proxy, meow_common::Network::Tcp)
+                .await?;
+            write_lp(&mut stream, wire).await?;
+            let response = read_lp(&mut stream).await?;
+            return decode_validated_response(&response, expected);
+        }
+        return Ok(response);
+    }
+}
+
+#[cfg(test)]
+#[path = "proxy_udp_tests.rs"]
+mod proxy_udp_tests;
 
 fn ip_from_record(rec: &Record) -> Option<IpAddr> {
     match &rec.data {
@@ -1823,6 +2757,7 @@ async fn udp_exchange(
     // Binding to the loopback address selects `lo0` explicitly; it also
     // needs no VPN `protect()` on Android because loopback is never routed
     // into the tunnel.
+    let addr = meow_common::canonical_socket_addr(addr);
     let sock = if addr.ip().is_loopback() {
         let local: SocketAddr = match addr {
             SocketAddr::V4(_) => SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -1830,7 +2765,7 @@ async fn udp_exchange(
         };
         UdpSocket::bind(local).await?
     } else {
-        factory().bind_udp().await?
+        factory().bind_udp_for_peer(addr.ip()).await?
     };
     sock.connect(addr).await?;
     sock.send(wire).await?;
@@ -1875,12 +2810,14 @@ async fn read_lp<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, ClientEr
 /// proxied paths, which differ only in how `stream` was dialed.
 ///
 /// Sends a minimal `POST path` with `application/dns-message` (no
-/// `Connection: close` — the session is poolable), then reads the
-/// response with full RFC 7230 §3.3 framing via [`read_http_response`]
-/// and returns the DNS body plus the pool-eligibility verdict.
+/// `Connection: close` — the session is poolable), restricted to
+/// `Accept-Encoding: identity` so a coded body cannot poison the DNS
+/// parse, then reads the response with full RFC 7230 §3.3 framing via
+/// [`read_http_response`] and returns the DNS body plus the
+/// pool-eligibility verdict.
 #[cfg(feature = "encrypted")]
-async fn doh_http_exchange(
-    stream: &mut TlsConn,
+async fn doh_http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>(
+    stream: &mut S,
     sni: &str,
     path: &str,
     wire: &[u8],
@@ -1890,6 +2827,7 @@ async fn doh_http_exchange(
          Host: {host}\r\n\
          User-Agent: meow-rs\r\n\
          Accept: application/dns-message\r\n\
+         Accept-Encoding: identity\r\n\
          Content-Type: application/dns-message\r\n\
          Content-Length: {len}\r\n\
          \r\n",
@@ -1901,6 +2839,24 @@ async fn doh_http_exchange(
     stream.flush().await?;
 
     read_http_response(stream).await
+}
+
+/// An h2 failure as `Io`: GOAWAY, a reset stream or a dead connection is
+/// what the reuse path's `{Io, deadline}` retry whitelist exists for.
+#[cfg(feature = "doh-h2")]
+fn doh_h2_error(err: &h2::Error) -> ClientError {
+    ClientError::Io(io::Error::other(format!("doh h2: {err}")))
+}
+
+/// The `:scheme`/`:authority`/`:path` of a DoH request. `sni` is what
+/// HTTP/1.1 sends as `Host`; an IPv6 literal needs brackets here.
+#[cfg(feature = "doh-h2")]
+fn doh_h2_uri(sni: &str, path: &str) -> String {
+    if sni.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("https://[{sni}]{path}")
+    } else {
+        format!("https://{sni}{path}")
+    }
 }
 
 /// Incremental reader for one HTTP/1.1 DoH response. Reads run just ahead
@@ -2024,13 +2980,10 @@ where
     /// the stream via [`read_bounded_http_response`] (the historical EOF
     /// arm), the total bounded by [`MAX_DOH_RESPONSE_BYTES`].
     async fn read_to_eof(&mut self) -> Result<Vec<u8>, ClientError> {
-        let mut body = self.unconsumed().to_vec();
-        let rest = read_bounded_http_response(self.stream).await?;
-        if body.len() + rest.len() > MAX_DOH_RESPONSE_BYTES {
-            return Err(ClientError::Protocol("doh: response exceeds maximum size"));
-        }
-        body.extend_from_slice(&rest);
-        Ok(body)
+        // Include already-read headers and body in the same budget before
+        // awaiting any more input. An oversized response need not send EOF.
+        let all = read_bounded_http_response(self.stream, std::mem::take(&mut self.buf)).await?;
+        Ok(all[self.pos..].to_vec())
     }
 
     /// Read a `Transfer-Encoding: chunked` body (RFC 7230 §4.1): hex-size
@@ -2163,6 +3116,10 @@ where
                         .next()
                         .is_some_and(|coding| coding.trim().eq_ignore_ascii_case("chunked")),
                 );
+            } else if name.trim().eq_ignore_ascii_case("content-encoding") {
+                if !value.eq_ignore_ascii_case("identity") {
+                    return Err(ClientError::Protocol("doh: unsupported content-encoding"));
+                }
             } else if name.trim().eq_ignore_ascii_case("content-length") {
                 // Duplicate CLs take the last value. RFC 7230 §3.3.3 #4
                 // wants mismatched duplicates rejected — tolerated
@@ -2240,7 +3197,7 @@ async fn tls_conn_alive(stream: &mut TlsConn) -> bool {
 /// headers; a well-formed DoH answer always fits while an oversized response
 /// is rejected.
 #[cfg(feature = "encrypted")]
-const MAX_DOH_RESPONSE_BYTES: usize = 65535 + 16 * 1024;
+pub(crate) const MAX_DOH_RESPONSE_BYTES: usize = 65535 + 16 * 1024;
 
 /// Read a stream to EOF, rejecting responses whose total size exceeds
 /// [`MAX_DOH_RESPONSE_BYTES`]. This is the close-delimited body arm of
@@ -2248,11 +3205,13 @@ const MAX_DOH_RESPONSE_BYTES: usize = 65535 + 16 * 1024;
 /// the bounded read stays unit testable without standing up a TLS DoH
 /// server.
 #[cfg(feature = "encrypted")]
-async fn read_bounded_http_response<R>(stream: &mut R) -> Result<Vec<u8>, ClientError>
+async fn read_bounded_http_response<R>(
+    stream: &mut R,
+    mut all: Vec<u8>,
+) -> Result<Vec<u8>, ClientError>
 where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
-    let mut all = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
         let n = stream.read(&mut chunk).await?;
@@ -2288,9 +3247,9 @@ fn find_subseq(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// [`DnsClient::with_tls_additional_roots`] hook fills it so in-process
 /// upstreams can present self-signed chains.
 #[cfg(feature = "encrypted")]
-fn tls_layer(sni: &str, alpn: &str, extra_roots: &[Vec<u8>]) -> Result<TlsLayer, ClientError> {
+fn tls_layer(sni: &str, alpn: &[&str], extra_roots: &[Vec<u8>]) -> Result<TlsLayer, ClientError> {
     let config = TlsConfig {
-        alpn: vec![alpn.to_owned()],
+        alpn: alpn.iter().map(|p| (*p).to_owned()).collect(),
         additional_roots: extra_roots.to_vec(),
         ..TlsConfig::new(sni)
     };
@@ -2342,6 +3301,69 @@ mod tests {
         assert_eq!(find_subseq(b"", b"x"), None);
     }
 
+    /// A close-delimited DoH body charges the bytes already buffered with
+    /// the headers against the cap, so an oversized response is rejected
+    /// without waiting for EOF.
+    #[cfg(feature = "encrypted")]
+    #[tokio::test]
+    async fn doh_close_delimited_counts_buffered_bytes_before_eof() {
+        let (mut client, mut server) = tokio::io::duplex(2 * MAX_DOH_RESPONSE_BYTES);
+        // Leave the peer open after exceeding the total budget. The first
+        // fill includes part of this body along with the headers.
+        let response = [
+            b"HTTP/1.0 200 OK\r\n\r\n".to_vec(),
+            vec![b'x'; MAX_DOH_RESPONSE_BYTES + 1],
+        ]
+        .concat();
+        server.write_all(&response).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), read_http_response(&mut client))
+            .await
+            .expect("oversized buffered body must not wait for EOF");
+        assert!(matches!(
+            result,
+            Err(ClientError::Protocol("doh: response exceeds maximum size"))
+        ));
+    }
+
+    /// `Accept-Encoding: identity` is sent, and a server that ignores it
+    /// with a coded body is rejected rather than fed garbage bytes.
+    #[cfg(feature = "encrypted")]
+    #[tokio::test]
+    async fn doh_requests_identity_from_a_compression_capable_server() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(server.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            let mut query = [0; 5];
+            server.read_exact(&mut query).await.unwrap();
+            let body: &[u8] = if head.contains("\r\nAccept-Encoding: identity\r\n") {
+                b"ABCD"
+            } else {
+                // A gzip-coded ABCD response; absence of Accept-Encoding does
+                // not forbid a server from applying a content coding.
+                &[
+                    31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 115, 116, 114, 118, 1, 0, 165, 32, 23, 219, 4,
+                    0, 0, 0,
+                ]
+            };
+            let coding = if body == b"ABCD" { "identity" } else { "gzip" };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            server.write_all(response.as_bytes()).await.unwrap();
+            server.write_all(body).await.unwrap();
+        });
+        let (body, _) = doh_http_exchange(&mut client, "dns.example", "/dns-query", b"query")
+            .await
+            .unwrap();
+        peer.await.unwrap();
+        assert_eq!(body, b"ABCD");
+    }
+
     /// A DoH response at exactly the cap is accepted; one byte over the cap
     /// is rejected with a protocol error. Guards the low-risk review fix
     /// that bounds the previously unbounded `read_to_end`.
@@ -2350,12 +3372,16 @@ mod tests {
     async fn doh_bounded_read_enforces_response_size_cap() {
         let at_cap = vec![0u8; MAX_DOH_RESPONSE_BYTES];
         let mut reader = at_cap.as_slice();
-        let got = read_bounded_http_response(&mut reader).await.unwrap();
+        let got = read_bounded_http_response(&mut reader, Vec::new())
+            .await
+            .unwrap();
         assert_eq!(got.len(), MAX_DOH_RESPONSE_BYTES);
 
         let over_cap = vec![0u8; MAX_DOH_RESPONSE_BYTES + 1];
         let mut reader = over_cap.as_slice();
-        let err = read_bounded_http_response(&mut reader).await.unwrap_err();
+        let err = read_bounded_http_response(&mut reader, Vec::new())
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -2395,6 +3421,64 @@ mod tests {
     async fn doh_response(raw: &[u8]) -> Result<(Vec<u8>, bool), ClientError> {
         let mut reader = Dribble { data: raw, step: 3 };
         read_http_response(&mut reader).await
+    }
+
+    #[cfg(feature = "doh-h2")]
+    #[tokio::test]
+    async fn doh_h2_checkout_retries_when_dial_is_canceled() {
+        let client = DnsClient::doh("127.0.0.1:443".parse().unwrap(), "doh.test", "/dns-query");
+        let lead = client.doh_h2_checkout().await;
+        assert!(matches!(lead, DohH2Checkout::Dial(..)));
+
+        let waiting = client.doh_h2_checkout();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        drop(lead);
+        let next = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+        assert!(matches!(next, DohH2Checkout::Dial(..)));
+    }
+
+    #[cfg(feature = "doh-h2")]
+    #[tokio::test]
+    async fn doh_h2_checkout_after_reset_does_not_wait_for_old_dial() {
+        let client = DnsClient::doh("127.0.0.1:443".parse().unwrap(), "doh.test", "/dns-query");
+        let DohH2Checkout::Dial(old_generation, old_dial) = client.doh_h2_checkout().await else {
+            panic!("empty slot must accept the first dial");
+        };
+
+        assert_eq!(client.reset_connections(), 0);
+        let next = tokio::time::timeout(Duration::from_secs(1), client.doh_h2_checkout())
+            .await
+            .unwrap();
+        let DohH2Checkout::Dial(new_generation, _new_dial) = next else {
+            panic!("reset must accept a new dial");
+        };
+        assert!(old_generation != new_generation);
+
+        drop(old_dial);
+        let waiting = client.doh_h2_checkout();
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+    }
+
+    /// A `Content-Encoding` other than `identity` is rejected while the
+    /// headers are parsed — before the body is read or the connection is
+    /// considered for pooling.
+    #[cfg(feature = "encrypted")]
+    #[tokio::test]
+    async fn doh_coded_response_is_rejected_before_body_and_pooling() {
+        for coding in ["gzip", "br", "identity, gzip"] {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: 999\r\n\r\n"
+            );
+            assert!(matches!(
+                doh_response(head.as_bytes()).await,
+                Err(ClientError::Protocol("doh: unsupported content-encoding"))
+            ));
+        }
     }
 
     /// The DoH framing matrix (RFC 7230 §3.3): `Content-Length` and
@@ -2892,6 +3976,173 @@ mod tests {
         message.add_answer(a_record("second.example", 300, [192, 0, 2, 11]));
 
         assert_eq!(relevant_ip_answers(&message), (Vec::new(), None));
+    }
+
+    /// A factory that overrides only `bind_udp` with a single-family IPv4
+    /// socket must get an explicit error — not a late `connect()`
+    /// `EAFNOSUPPORT` — when an IPv6 peer asks for a socket it can never
+    /// reach.
+    #[tokio::test]
+    async fn bind_udp_for_peer_default_rejects_v4_socket_for_v6_peer() {
+        struct V4Only;
+        impl SocketFactory for V4Only {
+            fn bind_udp(&self) -> BoxFuture<'_, io::Result<UdpSocket>> {
+                Box::pin(async { UdpSocket::bind("0.0.0.0:0").await })
+            }
+            fn connect_tcp(&self, _addr: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
+                unreachable!("udp-only test factory")
+            }
+        }
+        let err = V4Only
+            .bind_udp_for_peer("2001:db8::53".parse().unwrap())
+            .await
+            .expect_err("an IPv4-bound socket cannot reach an IPv6 peer");
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        // The same default keeps delegating for a peer the socket can reach.
+        let socket = V4Only
+            .bind_udp_for_peer("192.0.2.53".parse().unwrap())
+            .await
+            .expect("IPv4 peer keeps the delegated bind_udp socket");
+        assert!(socket.local_addr().unwrap().is_ipv4());
+    }
+
+    /// The mirror-image pairing is just as unreachable: an IPv6-bound
+    /// socket cannot `connect()` a plain IPv4 `sockaddr_in`, so the
+    /// default refuses it too. Skipped when the host has no IPv6.
+    #[tokio::test]
+    async fn bind_udp_for_peer_default_rejects_v6_socket_for_v4_peer() {
+        if UdpSocket::bind("[::1]:0").await.is_err() {
+            eprintln!("no IPv6 loopback; skipping v6-socket reject test");
+            return;
+        }
+        struct V6Only;
+        impl SocketFactory for V6Only {
+            fn bind_udp(&self) -> BoxFuture<'_, io::Result<UdpSocket>> {
+                Box::pin(async { UdpSocket::bind("[::]:0").await })
+            }
+            fn connect_tcp(&self, _addr: SocketAddr) -> BoxFuture<'_, io::Result<TcpStream>> {
+                unreachable!("udp-only test factory")
+            }
+        }
+        let err = V6Only
+            .bind_udp_for_peer("192.0.2.53".parse().unwrap())
+            .await
+            .expect_err("an IPv6-bound socket cannot connect() a plain IPv4 peer");
+        assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+        // Same-family peers keep the delegated bind_udp socket.
+        let socket = V6Only
+            .bind_udp_for_peer("2001:db8::53".parse().unwrap())
+            .await
+            .expect("IPv6 peer keeps the delegated bind_udp socket");
+        assert!(socket.local_addr().unwrap().is_ipv6());
+    }
+
+    /// Probe first so a kernel with IPv6 disabled (e.g. `ipv6.disable=1`
+    /// sandboxes) skips instead of failing on `EADDRNOTAVAIL`; the
+    /// `unwrap` below still fails on a real `bind_udp_for_peer` regression.
+    #[tokio::test]
+    async fn default_udp_socket_matches_native_ipv6_nameserver_family() {
+        if UdpSocket::bind("[::1]:0").await.is_err() {
+            eprintln!("no IPv6 loopback; skipping v6 nameserver family test");
+            return;
+        }
+        let socket = DefaultSocketFactory
+            .bind_udp_for_peer("2001:db8::53".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(socket.local_addr().unwrap().is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn udp_accepts_ipv4_mapped_nameserver() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), port);
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let reply = response_for(&request, request.metadata.id);
+            server
+                .send_to(&reply.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let response = DnsClient::udp(addr)
+            .with_timeout(Duration::from_secs(1))
+            .query("example.test", RecordType::AAAA)
+            .await
+            .unwrap();
+        assert_eq!(response.queries[0].query_type, RecordType::AAAA);
+        // Await the server task so a panic on the passing path is
+        // reported instead of dropped with the JoinHandle; a panic
+        // before the reply already fails the test via the client
+        // timeout above.
+        server_task.await.unwrap();
+    }
+
+    /// A native IPv6 loopback nameserver (`[::1]:53`) takes the same
+    /// loopback branch as the v4-mapped case above and must be dialed
+    /// from an `[::1]`-bound socket. Skipped when the host has no IPv6
+    /// loopback (minimal CI sandboxes).
+    #[tokio::test]
+    async fn udp_accepts_native_ipv6_loopback_nameserver() {
+        let Ok(server) = UdpSocket::bind("[::1]:0").await else {
+            eprintln!("no IPv6 loopback; skipping v6 loopback exchange test");
+            return;
+        };
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let reply = response_for(&request, request.metadata.id);
+            server
+                .send_to(&reply.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let response = DnsClient::udp(addr)
+            .with_timeout(Duration::from_secs(1))
+            .query("example.test", RecordType::AAAA)
+            .await
+            .unwrap();
+        assert_eq!(response.queries[0].query_type, RecordType::AAAA);
+        // Same reason as the v4-mapped test above: report a server-task
+        // panic instead of dropping it with the JoinHandle.
+        server_task.await.unwrap();
+    }
+
+    /// A v4-mapped `tcp://` nameserver is canonicalised to plain IPv4
+    /// before `connect_tcp` — the TCP counterpart of
+    /// `udp_accepts_ipv4_mapped_nameserver`. Without it the mapped form
+    /// fails connect() where a fresh v6 socket defaults to v6-only; on
+    /// dual-stack Linux/macOS the kernel maps the connect, so the test
+    /// is a real guard only on v6-only platforms (it passed elsewhere
+    /// even before the fix).
+    #[tokio::test]
+    async fn tcp_accepts_ipv4_mapped_nameserver() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), port);
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_lp(&mut stream).await.unwrap();
+            let request = Message::from_bytes(&request).unwrap();
+            let reply = response_for(&request, request.metadata.id);
+            write_lp(&mut stream, &reply.to_bytes().unwrap())
+                .await
+                .unwrap();
+        });
+        let response = DnsClient::tcp(addr)
+            .with_timeout(Duration::from_secs(1))
+            .query("example.test", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(response.queries[0].query_type, RecordType::A);
+        // Same as the `udp_accepts_*` siblings above: report a
+        // server-task panic instead of dropping it with the JoinHandle.
+        server_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -3792,6 +5043,49 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "encrypted")]
+    #[tokio::test]
+    async fn encrypted_dns_uses_named_proxy_and_never_falls_back_after_dial_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = Arc::new(CapturingMetaProxy {
+            seen: Default::default(),
+            health: meow_common::ProxyHealth::new(),
+        });
+        for client in [
+            DnsClient::dot(addr, "dns.example"),
+            DnsClient::doh(addr, "dns.example", "/dns-query"),
+        ] {
+            assert!(client
+                .with_proxy(Arc::clone(&proxy) as DnsProxy)
+                .query("test.example", RecordType::A)
+                .await
+                .is_err());
+        }
+        {
+            let seen = proxy.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(seen
+                .iter()
+                .all(|m| m.internal && m.dst_ip == Some(addr.ip()) && m.dst_port == addr.port()));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        let proxy: DnsProxy = Arc::new(ErrnoProxy {
+            health: meow_common::ProxyHealth::new(),
+        });
+        let err = DnsClient::dot(addr, "dns.example")
+            .with_proxy(proxy)
+            .dial_tls_inner()
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is_errno_backed());
+    }
+
     fn emfile_client() -> DnsClient {
         DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(std::sync::Arc::new(
             ErrnoProxy {
@@ -3952,3 +5246,7 @@ mod tests {
         assert!(r.ips.is_empty());
     }
 }
+
+#[cfg(all(test, feature = "encrypted"))]
+#[path = "doh_stream_tests.rs"]
+mod doh_stream_tests;

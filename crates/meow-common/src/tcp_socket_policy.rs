@@ -46,6 +46,7 @@ pub fn apply_tcp_socket_policy(socket: &socket2::Socket) -> io::Result<()> {
 
 #[cfg(all(
     test,
+    not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 mod tests {
@@ -64,6 +65,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_and_interface_bound_tcp_apply_policy_before_connect() {
+        let _state = crate::socket_protect::TEST_DIAL_STATE_LOCK.lock().await;
         let calls = Arc::new(AtomicUsize::new(0));
         let _guard = install_tcp_socket_policy(Arc::new(Probe(Arc::clone(&calls))));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

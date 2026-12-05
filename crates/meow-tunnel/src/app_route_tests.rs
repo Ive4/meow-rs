@@ -201,6 +201,7 @@ async fn app_route_probe_results_are_isolated_and_timeout_threshold_matches_lega
         .into(),
         vec![],
         Default::default(),
+        Default::default(),
     );
     let spec = |route: &AppRouteGroup, url: &str| meow_common::HealthCheckSpec {
         group_name: route.name().into(),
@@ -307,7 +308,12 @@ rules: ['MATCH,application']
     let tunnel = tunnel();
     let initial = meow_config::rebuild_from_raw(&raw).unwrap();
     let route = initial.proxies["application"].clone();
-    tunnel.update_routing(initial.proxies, initial.rules, initial.dialer_registry);
+    tunnel.update_routing(
+        initial.proxies,
+        initial.rules,
+        initial.sub_rules,
+        initial.dialer_registry,
+    );
     let selected = |proxy: &Arc<dyn Proxy>| {
         proxy
             .unwrap_proxy(&meta(Network::Tcp), false)
@@ -330,6 +336,7 @@ rules: ['MATCH,application']
     tunnel.reload_routing(
         rebuilt.proxies,
         rebuilt.rules,
+        rebuilt.sub_rules,
         None,
         rebuilt.dialer_registry,
     );
@@ -418,7 +425,12 @@ rules: ['MATCH,application']
             .unwrap();
         let provider = config.proxy_providers["flclash-12-pool"].clone();
         let route = config.proxies["application"].clone();
-        tunnel.update_routing(config.proxies, config.rules, config.dialer_registry);
+        tunnel.update_routing(
+            config.proxies,
+            config.rules,
+            config.sub_rules,
+            config.dialer_registry,
+        );
         (route, provider)
     }
     let selected = |route: &Arc<dyn Proxy>| {
@@ -600,6 +612,7 @@ async fn app_route_raced_refresh_keeps_tcp_telemetry_and_open_flow_on_the_dialed
             "application",
         ))],
         Default::default(),
+        Default::default(),
     );
     source.reads.store(0, Ordering::SeqCst);
 
@@ -653,6 +666,7 @@ async fn app_route_raced_refresh_keeps_udp_counters_and_open_flow_on_the_dialed_
         vec![Box::new(meow_rules::final_rule::FinalRule::new(
             "application",
         ))],
+        Default::default(),
         Default::default(),
     );
     source.reads.store(0, Ordering::SeqCst);

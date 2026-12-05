@@ -10,8 +10,9 @@
 //   and are paid for at task-spawn time (one allocation per task, shared with
 //   everything else in the future), not at relay-call time.
 //
-//   Public API: `copy_bidirectional_buf` and `RELAY_BUF_SIZE`.
-//   No new public types exposed — no M2 API break.
+//   Public API: `copy_bidirectional_buf`, `copy_bidirectional_buf_tracked`,
+//   `copy_bidirectional_buf_tracked_idle`, `RELAY_BUF_SIZE` and
+//   `RELAY_HALF_CLOSE_LINGER`. No new public types exposed — no M2 API break.
 //
 // Direction fairness (#345):
 //   The two directions are driven by ONE future, so they can never run on two
@@ -32,8 +33,18 @@
 //   pipe to socket without copying them through userspace, which is how the
 //   Go runtime relays TCP to TCP. Callers opt in through
 //   [`copy_bidirectional_buf_tracked_splice`] and a [`TcpView`] per endpoint.
+//
+// Owned-Bytes writers (perf-7 P7-1):
+//   A channel-backed conn — WireGuard's `WgStream`, the only current kind —
+//   carries `Bytes` items to its actor, so copying the relay fill into a
+//   fresh `Bytes` on every `poll_write` was a pure-overhead memcpy. Through
+//   [`copy_bidirectional_buf_tracked_wg`] and its [`WriteBytesView`] probes,
+//   a direction whose writer exposes [`WriteBytes`] bulk-relays through a
+//   64 KiB `BytesMut`: reads fill uninitialised spare capacity, each fill
+//   freezes into a `Bytes` that moves into the writer untouched.
 
-use meow_common::ProxyConn;
+use bytes::{BufMut, BytesMut};
+use meow_common::{ProxyConn, WriteBytes};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
@@ -41,6 +52,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_util::io::poll_read_buf;
 
 /// Buffer size used for each relay direction at connection setup.
 /// 4 KiB halves the tokio default (8 KiB) to save 8 KiB/conn at the
@@ -63,6 +75,23 @@ pub const RELAY_BUF_SIZE: usize = 4 * 1024;
 /// past HP-1's warmup window and amortizes to ~0.0001 allocations per
 /// iteration over its 10k-iteration budget (ADR-0008 §3 threshold 0.5).
 const RELAY_BULK_BUF_SIZE: usize = 32 * 1024;
+
+/// The bulk scratch for a direction whose writer takes owned `Bytes`
+/// (perf-7 P7-1): WireGuard's `WgStream`, which enqueues the `Bytes` for
+/// its pump actor with no copy. 64 KiB matches a full `TCP_READ_CHUNK`
+/// arriving back from the pump in one channel hop and a full read per
+/// relay cycle — larger is pointless since the pump read side chunks at
+/// 64 KiB anyway. Only the `Scratch::BytesMut` variant uses it; the
+/// global `RELAY_BULK_BUF_SIZE` is unchanged so non-WG conns keep the
+/// 32 KiB footprint.
+///
+/// Memory: one 64 KiB `BytesMut` per bulk WG direction vs the 32 KiB
+/// `Owned` it replaces (+64 KiB per WG conn across both directions).
+/// While a frozen `Bytes` still sits in the stream's channel, the next
+/// fill allocates a second 64 KiB rather than reclaiming — bounded by
+/// the stream's channel depth, same worst-case shape as the copied
+/// path's per-item allocations.
+const RELAY_BULK_BUF_SIZE_WG: usize = 64 * 1024;
 
 /// Bytes a direction must relay before its scratch buffer is upgraded to
 /// [`RELAY_BULK_BUF_SIZE`]. Typical request/response exchanges stay below
@@ -138,25 +167,76 @@ pub fn proxy_conn_tcp_view(conn: &dyn ProxyConn) -> Option<&TcpStream> {
     conn.tcp_stream()
 }
 
+/// The owned-`Bytes` write path behind a relay endpoint, when it has one
+/// (perf-7 P7-1) — the write-side counterpart of [`TcpView`]. A direction
+/// whose writer answers `Some` here relays bulk traffic through
+/// `BytesMut` → `Bytes` ownership transfer instead of `poll_write` on a
+/// borrowed slice — the `Bytes` moves into the writer (WireGuard's
+/// `WgStream`, which channels it to the pump) without a `copy_from_slice`.
+pub type WriteBytesView<T> = for<'x> fn(&'x mut T) -> Option<&'x mut dyn WriteBytes>;
+
+/// [`WriteBytesView`] of a dialed connection: `Some` only when the
+/// adapter's conn exposes an owned-`Bytes` write path, see
+/// [`ProxyConn::write_bytes`].
+///
+/// The explicit `+ 'static` object bound matches `Box<dyn ProxyConn>`'s —
+/// a `&mut dyn Trait` infers the borrow's lifetime instead, which is not
+/// the `WriteBytesView<dyn ProxyConn>` shape the call site passes.
+pub fn proxy_conn_write_bytes_view<'a>(
+    conn: &'a mut (dyn ProxyConn + 'static),
+) -> Option<&'a mut (dyn WriteBytes + 'a)> {
+    conn.write_bytes()
+}
+
 /// Per-direction scratch storage: the caller's stack array until the
-/// direction proves bulk, then a one-time owned upgrade (#386), or a splice
-/// pipe when both of its endpoints are bare sockets.
+/// direction proves bulk, then a one-time owned upgrade (#386), a splice
+/// pipe when both of its endpoints are bare sockets, or a `BytesMut`
+/// when the writer accepts owned `Bytes` (perf-7 P7-1).
 enum Scratch<'buf> {
     Borrowed(&'buf mut [u8]),
     Owned(Box<[u8]>),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Pipe(splice::Pipe),
+    /// Owned-buffer zero-copy path: reads land in the `BytesMut`'s
+    /// uninitialized spare capacity; each fill is `split_to`'d into a
+    /// `BytesMut` that moves into the writer via
+    /// [`WriteBytes::poll_write_bytes`] with no `copy_from_slice`. The
+    /// `Option<BytesMut>` slot holds the buffer the stream did not
+    /// accept on the last poll — the caller retains ownership across
+    /// `Pending` (see the `WriteBytes` contract), which is what keeps
+    /// the write arm driving the retry. The trailing `usize` is the
+    /// writer's requested headroom
+    /// ([`WriteBytes::want_write_headroom`]): nonzero values reserve
+    /// that many zero bytes ahead of every read so the writer can
+    /// overlay its framing in place (AnyTLS's 7-byte frame header),
+    /// turning each fill into one contiguous wire frame.
+    BytesMut(BytesMut, Option<BytesMut>, usize),
 }
 
-/// The bulk tier for a direction (#386): a splice pipe when the platform
-/// has `splice(2)` and both endpoints are bare sockets, otherwise (or when
-/// the pipe cannot be created, e.g. at the fd limit) the owned
-/// [`RELAY_BULK_BUF_SIZE`] buffer.
+/// The bulk tier for a direction (#386, perf-7 P7-1): a `BytesMut`
+/// scratch when the writer accepts owned `Bytes`, else a splice pipe
+/// when the platform has `splice(2)` and both endpoints are bare sockets,
+/// otherwise (or when the pipe cannot be created, e.g. at the fd limit)
+/// the owned [`RELAY_BULK_BUF_SIZE`] buffer.
 fn bulk_scratch<'buf, R: ?Sized, W: ?Sized>(
     reader: &R,
-    writer: &W,
+    writer: &mut W,
     views: Option<(TcpView<R>, TcpView<W>)>,
+    wb_writer: Option<WriteBytesView<W>>,
 ) -> Scratch<'buf> {
+    if let Some(view) = wb_writer {
+        if let Some(wb) = view(writer) {
+            // Probe the writer's headroom want ONCE, at tier setup —
+            // `want_write_headroom` is a static property of the impl,
+            // so per-fill re-polling would only re-pay the view lookup.
+            let headroom = wb.want_write_headroom();
+            return Scratch::BytesMut(
+                BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG),
+                None,
+                headroom,
+            );
+        }
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some((reader_tcp, writer_tcp)) = views {
         if reader_tcp(reader).is_some() && writer_tcp(writer).is_some() {
@@ -186,6 +266,14 @@ fn poll_read_into<R: AsyncRead + Unpin + ?Sized>(
 /// Callers that already supply a bulk-sized (or larger) buffer never upgrade.
 fn wants_bulk_upgrade(amt: u64, buf_len: usize) -> bool {
     amt >= RELAY_BULK_UPGRADE_BYTES && buf_len < RELAY_BULK_BUF_SIZE
+}
+
+// Keep the error kind unchanged so diagnostics never alter relay behavior.
+// Applied once per failure path, by the bidirectional loop, which supplies
+// the direction label; `HalfCopy` below propagates the raw error, so the
+// message composes to `client-to-proxy: connection reset by peer`.
+fn relay_operation_error(operation: &str, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
 }
 
 struct HalfCopy<'buf> {
@@ -219,12 +307,15 @@ impl<'buf> HalfCopy<'buf> {
     ///
     /// `views` find the reader's and writer's sockets for the splice tier;
     /// in pipe mode `pos..cap` counts the bytes sitting in the pipe.
+    /// `wb_writer` probes the writer's owned-`Bytes` path at tier upgrade
+    /// and re-resolves it inside the `BytesMut` write arm.
     fn poll_cycle<R, W, F>(
         &mut self,
         cx: &mut Context<'_>,
         reader: &mut R,
         writer: &mut W,
         views: Option<(TcpView<R>, TcpView<W>)>,
+        wb_writer: Option<WriteBytesView<W>>,
         on_progress: &mut F,
     ) -> io::Result<Cycle>
     where
@@ -239,7 +330,7 @@ impl<'buf> HalfCopy<'buf> {
             // pipe) per bulk direction for the connection's remaining lifetime.
             if let Scratch::Borrowed(buf) = &self.buf {
                 if wants_bulk_upgrade(self.amt, buf.len()) {
-                    self.buf = bulk_scratch(&*reader, &*writer, views);
+                    self.buf = bulk_scratch(&*reader, &mut *writer, views, wb_writer);
                 }
             }
             let read = match &mut self.buf {
@@ -250,6 +341,43 @@ impl<'buf> HalfCopy<'buf> {
                     Some(src) => pipe.poll_fill(cx, src),
                     None => Poll::Ready(Err(splice::lost_socket())),
                 },
+                Scratch::BytesMut(bm, _, headroom) => {
+                    // Restore the read window to the full buffer. `bm`
+                    // must be empty before the headroom goes on: a
+                    // `poll_read_buf` `Pending` leaves the headroom
+                    // prefix (and only it) sitting in `bm`, and a queued
+                    // slot sharing the allocation can turn `reserve`'s
+                    // content-preserving copy into a stale-tail prefix
+                    // for the next fill — either way the buffer re-arms
+                    // from scratch. `clear` keeps the allocation so
+                    // `try_reclaim` can still re-widen it once every
+                    // shipped `BytesMut` is gone downstream (the steady
+                    // state: one allocation for the whole direction);
+                    // while one is still queued in the stream's channel
+                    // this allocates instead — the same one allocation
+                    // per fill `copy_from_slice` paid, minus the copy.
+                    // `poll_read_buf` fills uninitialized spare — no
+                    // per-fill memset.
+                    bm.clear();
+                    if bm.capacity() < RELAY_BULK_BUF_SIZE_WG
+                        && !bm.try_reclaim(RELAY_BULK_BUF_SIZE_WG)
+                    {
+                        bm.reserve(RELAY_BULK_BUF_SIZE_WG);
+                    }
+                    // The writer's framing headroom leads the fill:
+                    // `poll_read_buf` only fills spare capacity, so the
+                    // payload lands after these reserved bytes — which
+                    // the writer (AnyTLS) overwrites with its frame
+                    // header in place. The reservation shrinks the read
+                    // window to `RELAY_BULK_BUF_SIZE_WG - headroom`,
+                    // which for a 7-byte header is exactly
+                    // `MAX_FRAME_PAYLOAD` — one fill, one frame, no
+                    // tail fragment.
+                    if *headroom > 0 {
+                        bm.put_bytes(0, *headroom);
+                    }
+                    poll_read_buf(Pin::new(&mut *reader), cx, bm)
+                }
             };
             match read {
                 Poll::Ready(Ok(0)) => self.read_done = true,
@@ -287,6 +415,55 @@ impl<'buf> HalfCopy<'buf> {
                     Some(dst) => pipe.poll_drain(cx, dst, self.cap - self.pos),
                     None => Poll::Ready(Err(splice::lost_socket())),
                 },
+                Scratch::BytesMut(bm, pending, headroom) => {
+                    // Split this fill — headroom prefix and all — into
+                    // the caller-held `BytesMut` slot: an ownership move
+                    // on the same allocation, not a copy. `pos` does NOT
+                    // advance at split time: the bytes are unwritten
+                    // until the stream accepts them, and `pos < cap` is
+                    // what keeps this arm (and so the retry) live on
+                    // later polls while the `pending` slot carries the
+                    // item across `Pending`s.
+                    if pending.is_none() {
+                        *pending = Some(bm.split_to(*headroom + (self.cap - self.pos)));
+                    }
+                    // Progress counts PAYLOAD only — the headroom prefix
+                    // is the writer's framing space, not relayed data.
+                    let n = pending
+                        .as_ref()
+                        .map_or(0, |p| p.len().saturating_sub(*headroom));
+                    // The scratch only exists because the probe answered
+                    // `Some` at tier upgrade; like the pipe arm's
+                    // `lost_socket()`, a view that stops resolving is a
+                    // hard error, never a silent fallback (the `pending`
+                    // bytes must not move to a different write path).
+                    let Some(view) = wb_writer else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "BytesMut scratch without a WriteBytes probe",
+                        ));
+                    };
+                    let Some(wb) = view(&mut *writer) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "writer lost its WriteBytes path mid-direction",
+                        ));
+                    };
+                    match Pin::new(wb).poll_write_bytes(cx, pending) {
+                        // `Ready` may leave an unaccepted remainder in
+                        // the slot (AnyTLS's >`QUEUED_FRAMES` fill
+                        // continuation): progress is the payload the
+                        // writer actually took; the `while` re-drives
+                        // the rest.
+                        Poll::Ready(Ok(())) => Poll::Ready(Ok(n.saturating_sub(
+                            pending
+                                .as_ref()
+                                .map_or(0, |p| p.len().saturating_sub(*headroom)),
+                        ))),
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Pending => Poll::Pending,
+                    }
+                }
             };
             match written {
                 Poll::Ready(Ok(0)) => {
@@ -365,7 +542,49 @@ where
     FA: FnMut(u64),
     FB: FnMut(u64),
 {
-    relay(a, b, buf_a_to_b, buf_b_to_a, None, on_a_to_b, on_b_to_a).await
+    relay(
+        a, b, buf_a_to_b, buf_b_to_a, None, None, on_a_to_b, on_b_to_a, None,
+    )
+    .await
+}
+
+/// [`copy_bidirectional_buf_tracked`] plus a whole-connection idle bound:
+/// when `idle_timeout` is `Some(d)` and the relay moves zero bytes in
+/// EITHER direction for `d`, the relay resolves to `Err(TimedOut)`
+/// ("relay idle timeout") instead of parking forever — the
+/// zombie-connection bound the half-close [`RELAY_HALF_CLOSE_LINGER`]
+/// cannot provide, since the linger only arms once one direction has
+/// already reached EOF. `None` behaves exactly like
+/// [`copy_bidirectional_buf_tracked`]; `Some(Duration::ZERO)` is treated
+/// as `None` (a zero deadline would arm an already-elapsed timer that
+/// kills the relay the first time the idle check is polled).
+pub async fn copy_bidirectional_buf_tracked_idle<A, B, FA, FB>(
+    a: &mut A,
+    b: &mut B,
+    buf_a_to_b: &mut [u8],
+    buf_b_to_a: &mut [u8],
+    on_a_to_b: FA,
+    on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    FA: FnMut(u64),
+    FB: FnMut(u64),
+{
+    relay(
+        a,
+        b,
+        buf_a_to_b,
+        buf_b_to_a,
+        None,
+        None,
+        on_a_to_b,
+        on_b_to_a,
+        idle_timeout,
+    )
+    .await
 }
 
 /// [`copy_bidirectional_buf_tracked`] for endpoints that may be bare TCP
@@ -396,20 +615,108 @@ where
         buf_a_to_b,
         buf_b_to_a,
         Some(views),
+        None,
         on_a_to_b,
         on_b_to_a,
+        None,
     )
     .await
 }
 
+/// [`copy_bidirectional_buf_tracked_splice`] plus the whole-connection
+/// `idle_timeout` bound of [`copy_bidirectional_buf_tracked_idle`]
+/// (`Some(Duration::ZERO)` likewise treated as `None`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors copy_bidirectional_buf_tracked_splice's existing signature; idle_timeout cannot be folded into views"
+)]
+pub async fn copy_bidirectional_buf_tracked_splice_idle<A, B, FA, FB>(
+    a: &mut A,
+    b: &mut B,
+    buf_a_to_b: &mut [u8],
+    buf_b_to_a: &mut [u8],
+    views: (TcpView<A>, TcpView<B>),
+    on_a_to_b: FA,
+    on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    FA: FnMut(u64),
+    FB: FnMut(u64),
+{
+    relay(
+        a,
+        b,
+        buf_a_to_b,
+        buf_b_to_a,
+        Some(views),
+        None,
+        on_a_to_b,
+        on_b_to_a,
+        idle_timeout,
+    )
+    .await
+}
+
+/// [`copy_bidirectional_buf_tracked_splice_idle`] plus owned-`Bytes`
+/// writers (perf-7 P7-1): `wb_views` (for `a`, then `b`) probe each
+/// endpoint's `WriteBytes` path. A direction whose writer answers `Some`
+/// bulk-relays through `BytesMut` → `Bytes` ownership transfer — the
+/// `Bytes` moves into the writer with no `copy_from_slice` — instead of
+/// the splice pipe or the owned buffer. This is the entry the WireGuard
+/// routing paths use; every other caller keeps
+/// [`copy_bidirectional_buf_tracked_splice_idle`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors copy_bidirectional_buf_tracked_splice_idle; wb_views cannot be folded into views (mut probes vs shared probes)"
+)]
+pub async fn copy_bidirectional_buf_tracked_wg<A, B, FA, FB>(
+    a: &mut A,
+    b: &mut B,
+    buf_a_to_b: &mut [u8],
+    buf_b_to_a: &mut [u8],
+    views: (TcpView<A>, TcpView<B>),
+    wb_views: (WriteBytesView<A>, WriteBytesView<B>),
+    on_a_to_b: FA,
+    on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    FA: FnMut(u64),
+    FB: FnMut(u64),
+{
+    relay(
+        a,
+        b,
+        buf_a_to_b,
+        buf_b_to_a,
+        Some(views),
+        Some(wb_views),
+        on_a_to_b,
+        on_b_to_a,
+        idle_timeout,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wb_views added for perf-7 P7-1; a relay-options struct would be the right refactor but is out of scope here"
+)]
 async fn relay<A, B, FA, FB>(
     a: &mut A,
     b: &mut B,
     buf_a_to_b: &mut [u8],
     buf_b_to_a: &mut [u8],
     views: Option<(TcpView<A>, TcpView<B>)>,
+    wb_views: Option<(WriteBytesView<A>, WriteBytesView<B>)>,
     mut on_a_to_b: FA,
     mut on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -418,6 +725,9 @@ where
     FB: FnMut(u64),
 {
     let views_b_to_a = views.map(|(a_tcp, b_tcp)| (b_tcp, a_tcp));
+    // Direction b→a reads `b` and writes `a`: the writer probe it needs is
+    // `a`'s — symmetric with `views_b_to_a` above.
+    let wb_views_b_to_a = wb_views.map(|(a_wb, b_wb)| (b_wb, a_wb));
     let mut a_to_b = HalfCopy::new(buf_a_to_b);
     let mut b_to_a = HalfCopy::new(buf_b_to_a);
     let mut a_done = false;
@@ -435,6 +745,23 @@ where
     // (re)armed. Used to re-arm the idle window on every byte of progress so an
     // active half-closed transfer is never truncated. See `RELAY_HALF_CLOSE_LINGER`.
     let mut linger_progress: u64 = 0;
+
+    // Whole-connection idle deadline, armed once at relay entry and re-armed
+    // on every byte either direction transfers — an *idle* bound, not an
+    // absolute deadline, so a healthy long-lived stream is never truncated.
+    // It covers what keepalive and the half-close linger cannot: a peer that
+    // never sends another byte and never errors (dead LAN device, stalled
+    // netstack flow, dead upstream) pins no task/socket/permit past the
+    // window. `None` leaves the relay byte-for-byte identical to before.
+    // `Some(0)` is normalized away too: the tunnel-level contract for 0 is
+    // "disabled", while a literal zero deadline here would arm an
+    // already-elapsed timer that kills a healthy relay on its first poll.
+    let idle_timeout = idle_timeout.filter(|d| !d.is_zero());
+    let idle = idle_timeout.map(tokio::time::sleep);
+    tokio::pin!(idle);
+    // Bytes relayed in both directions when the idle deadline was last
+    // armed; the deadline re-arms whenever this snapshot changes.
+    let mut idle_progress: u64 = 0;
 
     poll_fn(move |cx| {
         // Fair interleave (#345): alternate single fill+drain cycles between
@@ -457,26 +784,44 @@ where
             let mut progressed = false;
 
             if !a_done && !a_parked {
-                match a_to_b.poll_cycle(cx, &mut *a, &mut *b, views, &mut on_a_to_b) {
+                match a_to_b.poll_cycle(
+                    cx,
+                    &mut *a,
+                    &mut *b,
+                    views,
+                    wb_views.map(|(_, b_wb)| b_wb),
+                    &mut on_a_to_b,
+                ) {
                     Ok(Cycle::Done) => a_done = true,
                     Ok(Cycle::Progress) => {
                         progressed = true;
                         cycles += 1;
                     }
                     Ok(Cycle::Pending) => a_parked = true,
-                    Err(e) => return Poll::Ready(Err(e)),
+                    Err(e) => {
+                        return Poll::Ready(Err(relay_operation_error("client-to-proxy", &e)))
+                    }
                 }
             }
 
             if !b_done && !b_parked {
-                match b_to_a.poll_cycle(cx, &mut *b, &mut *a, views_b_to_a, &mut on_b_to_a) {
+                match b_to_a.poll_cycle(
+                    cx,
+                    &mut *b,
+                    &mut *a,
+                    views_b_to_a,
+                    wb_views_b_to_a.map(|(_, a_wb)| a_wb),
+                    &mut on_b_to_a,
+                ) {
                     Ok(Cycle::Done) => b_done = true,
                     Ok(Cycle::Progress) => {
                         progressed = true;
                         cycles += 1;
                     }
                     Ok(Cycle::Pending) => b_parked = true,
-                    Err(e) => return Poll::Ready(Err(e)),
+                    Err(e) => {
+                        return Poll::Ready(Err(relay_operation_error("proxy-to-client", &e)))
+                    }
                 }
             }
 
@@ -518,6 +863,31 @@ where
             }
             if linger.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Ok((a_to_b.amt, b_to_a.amt)));
+            }
+        }
+
+        // Whole-connection idle deadline: any byte moved in either
+        // direction since the last arming resets it, so only a relay silent
+        // on BOTH sides for the full window is reaped. Evaluated after the
+        // half-close linger — whichever fires first ends the relay. The
+        // error (not Ok) lets callers log "relay idle timeout" distinctly
+        // from a clean close; dropping here frees both stream ends, the
+        // listener permit and the stats entry via the guard's Drop.
+        if let Some(dur) = idle_timeout {
+            let progress = a_to_b.amt + b_to_a.amt;
+            if progress != idle_progress {
+                idle_progress = progress;
+                if let Some(sleep) = idle.as_mut().as_pin_mut() {
+                    sleep.reset(tokio::time::Instant::now() + dur);
+                }
+            }
+            if let Some(sleep) = idle.as_mut().as_pin_mut() {
+                if sleep.poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "relay idle timeout",
+                    )));
+                }
             }
         }
 
@@ -1119,5 +1489,460 @@ mod tests {
             assert_eq!(relayed.unwrap(), (LEN as u64, LEN as u64));
             assert_eq!(OPENED.with(Cell::get), before);
         }
+
+        // The splice entry point must carry the idle bound too: two real
+        // TCP pairs held open-and-silent resolve to `Err(TimedOut)` at the
+        // window. Paused time auto-advances once the relay is genuinely
+        // stalled, so the error proves the timer — not a peer event — fired.
+        // (Zero bytes move, so no splice pipe ever opens — this covers the
+        // entry-point plumbing only, not a stall mid-splice.)
+        #[tokio::test(start_paused = true)]
+        async fn idle_timeout_reaps_silent_spliced_relay() {
+            const IDLE: Duration = Duration::from_secs(30);
+
+            let (_client, mut a) = tcp_pair().await;
+            let (mut b, _upstream) = tcp_pair().await;
+
+            let mut buf1 = [0u8; RELAY_BUF_SIZE];
+            let mut buf2 = [0u8; RELAY_BUF_SIZE];
+            let err = tokio::time::timeout(
+                IDLE * 4,
+                copy_bidirectional_buf_tracked_splice_idle(
+                    &mut a,
+                    &mut b,
+                    &mut buf1,
+                    &mut buf2,
+                    (tcp_view, tcp_view),
+                    |_| {},
+                    |_| {},
+                    Some(IDLE),
+                ),
+            )
+            .await
+            .expect("spliced relay must resolve within the idle window")
+            .expect_err("a fully silent spliced relay must fail with the idle timeout");
+
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(err.to_string(), "relay idle timeout");
+        }
+    }
+
+    // Zombie-connection bound: a relay on which NEITHER direction ever moves
+    // a byte (dead LAN peer, stalled netstack flow) must be torn down at the
+    // configured idle window with a `TimedOut` error — the case the
+    // half-close linger cannot see (it only arms after one direction EOFs).
+    // With paused time the runtime auto-advances to the sleep deadline once
+    // the future is genuinely stalled, so the error proves the idle timer —
+    // not a peer event — drove the teardown.
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_reaps_silent_relay() {
+        const IDLE: Duration = Duration::from_secs(30);
+
+        // Both far ends are held open (not dropped) and never write, so the
+        // relay sees no byte and no EOF in either direction.
+        let (mut a, _client_held_open) = duplex(64);
+        let (mut b, _upstream_held_open) = duplex(64);
+
+        let mut buf1 = [0u8; RELAY_BUF_SIZE];
+        let mut buf2 = [0u8; RELAY_BUF_SIZE];
+        let err = tokio::time::timeout(
+            IDLE * 4,
+            copy_bidirectional_buf_tracked_idle(
+                &mut a,
+                &mut b,
+                &mut buf1,
+                &mut buf2,
+                |_| {},
+                |_| {},
+                Some(IDLE),
+            ),
+        )
+        .await
+        .expect("relay must resolve within the idle window, not hang")
+        .expect_err("a fully silent relay must fail with the idle timeout");
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "relay idle timeout");
+    }
+
+    // The idle window is an *idle* bound, not an absolute deadline: traffic
+    // in EITHER direction re-arms it, so a relay whose total span exceeds
+    // several windows but whose gaps stay under one window must survive to
+    // a clean EOF. A non-rearming deadline would kill the relay at the
+    // first window and this test would see `Err(TimedOut)` instead.
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_rearms_on_progress() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const IDLE: Duration = Duration::from_secs(5);
+
+        let (mut client, mut a) = duplex(64);
+        let (mut b, mut upstream) = duplex(64);
+
+        // Client streams 6 chunks spaced at half the idle window (total
+        // span 3× the window), then closes its write side. No single gap
+        // reaches the window, so a correctly re-armed idle timer never
+        // fires; an absolute deadline would have fired at `IDLE`.
+        let feeder = tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(IDLE / 2).await;
+                client.write_all(b"xx").await.unwrap();
+            }
+            client.shutdown().await.unwrap();
+            // `a` now EOFs and the relay propagates it by shutting `b`'s
+            // write side — observed here as `read_to_end` returning.
+            // Both peer ends must outlive the relay's own shutdowns:
+            // dropping one early turns that shutdown into BrokenPipe.
+            let mut sink = Vec::new();
+            upstream.read_to_end(&mut sink).await.unwrap();
+            // Closing `upstream`'s write side gives `b` a read EOF so the
+            // relay can finish `b_to_a`…
+            upstream.shutdown().await.unwrap();
+            // …and the relay answers by shutting `a`'s write side, which
+            // is what this final read waits for — `client` must still be
+            // alive when it lands.
+            client.read_to_end(&mut Vec::new()).await.unwrap();
+            sink.len()
+        });
+
+        let mut buf1 = [0u8; RELAY_BUF_SIZE];
+        let mut buf2 = [0u8; RELAY_BUF_SIZE];
+        let (up, down) = copy_bidirectional_buf_tracked_idle(
+            &mut a,
+            &mut b,
+            &mut buf1,
+            &mut buf2,
+            |_| {},
+            |_| {},
+            Some(IDLE),
+        )
+        .await
+        .expect("an active relay must not be truncated by the idle timer");
+
+        let drained = feeder.await.unwrap();
+        assert_eq!(up, 12, "every client byte was relayed");
+        assert_eq!(drained, 12, "upstream received the full client stream");
+        assert_eq!(down, 0, "upstream never sent anything");
+    }
+
+    // `Some(Duration::ZERO)` follows the tunnel-level contract ("0 disables
+    // the bound"), not a literal already-elapsed deadline: without the
+    // normalization in `relay()` this exchange would die with
+    // `Err(TimedOut)` on the first poll instead of completing cleanly.
+    #[tokio::test]
+    async fn idle_timeout_zero_is_disabled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, mut a) = duplex(64);
+        let (mut b, mut upstream) = duplex(64);
+
+        let peer = tokio::spawn(async move {
+            upstream.read_exact(&mut [0u8; 4]).await.unwrap();
+            upstream.shutdown().await.unwrap();
+        });
+        client.write_all(b"pong").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut buf1 = [0u8; RELAY_BUF_SIZE];
+        let mut buf2 = [0u8; RELAY_BUF_SIZE];
+        let (up, down) = copy_bidirectional_buf_tracked_idle(
+            &mut a,
+            &mut b,
+            &mut buf1,
+            &mut buf2,
+            |_| {},
+            |_| {},
+            Some(Duration::ZERO),
+        )
+        .await
+        .expect("a zero bound must disable the timer, not fire it instantly");
+
+        peer.await.unwrap();
+        assert_eq!((up, down), (4, 0));
+    }
+
+    // ── perf-7 P7-1: owned-Bytes (WG) bulk path ─────────────────
+
+    /// A writer double that takes owned `BytesMut` buffers: the stand-in
+    /// for `WgStream`/`AnytlsConn` on this side of the crate boundary.
+    /// Everything a `poll_write_bytes` accepts lands in `received` —
+    /// pointer identity and the headroom prefix are what the tests
+    /// assert on.
+    #[derive(Default)]
+    struct BytesSink {
+        received: Vec<BytesMut>,
+        headroom: usize,
+    }
+
+    impl AsyncWrite for BytesSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.received.push(BytesMut::from(buf));
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl WriteBytes for BytesSink {
+        fn poll_write_bytes(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &mut Option<BytesMut>,
+        ) -> Poll<io::Result<()>> {
+            let Some(b) = bytes.take() else {
+                return Poll::Ready(Ok(()));
+            };
+            self.received.push(b);
+            Poll::Ready(Ok(()))
+        }
+
+        fn want_write_headroom(&self) -> usize {
+            self.headroom
+        }
+    }
+
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the WriteBytesView<W> probe signature requires Option"
+    )]
+    fn bytes_sink_view(s: &mut BytesSink) -> Option<&mut dyn WriteBytes> {
+        Some(s)
+    }
+
+    /// P7-1: a writer with no `WriteBytes` probe — `DuplexStream`, the
+    /// shape every non-WG conn takes — answers `None` and keeps the
+    /// copied `Scratch::Owned` bulk buffer: the old path is untouched.
+    #[test]
+    fn write_bytes_any_returns_none_for_duplex() {
+        fn no_write_bytes<T>(_: &mut T) -> Option<&mut dyn WriteBytes> {
+            None
+        }
+        let (a_side, mut b_side) = duplex(64);
+        assert!(no_write_bytes(&mut b_side).is_none());
+        match bulk_scratch(
+            &a_side,
+            &mut b_side,
+            None,
+            Some(no_write_bytes::<tokio::io::DuplexStream>),
+        ) {
+            Scratch::Owned(_) => {}
+            Scratch::BytesMut(..) => {
+                panic!("a writer without WriteBytes must keep the Owned scratch")
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Scratch::Pipe(_) => panic!("no sockets in play — a pipe is impossible"),
+            Scratch::Borrowed(_) => unreachable!("bulk_scratch never returns Borrowed"),
+        }
+    }
+
+    /// P7-1: a `WriteBytes`-capable writer upgrades to `Scratch::BytesMut`
+    /// sized exactly `RELAY_BULK_BUF_SIZE_WG` — the WG 64 KiB bulk buffer.
+    #[test]
+    fn relay_wg_bulk_buf_is_64k() {
+        let (a_side, _unused) = duplex(64);
+        let mut sink = BytesSink::default();
+        match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view)) {
+            Scratch::BytesMut(bm, _, headroom) => {
+                assert_eq!(bm.capacity(), RELAY_BULK_BUF_SIZE_WG);
+                assert_eq!(headroom, 0, "a plain Bytes sink asks no headroom");
+            }
+            _ => panic!("a WriteBytes writer must get the BytesMut scratch"),
+        }
+    }
+
+    /// B3: `want_write_headroom` is captured ONCE at tier setup and
+    /// stored in the scratch — the read arm reserves it per fill.
+    #[test]
+    fn relay_headroom_writer_scratch_records_want() {
+        let (a_side, _unused) = duplex(64);
+        let mut sink = BytesSink {
+            headroom: 7,
+            ..Default::default()
+        };
+        match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view)) {
+            Scratch::BytesMut(_, _, headroom) => assert_eq!(headroom, 7),
+            _ => panic!("a WriteBytes writer must get the BytesMut scratch"),
+        }
+    }
+
+    /// P7-1: the `Bytes` the writer receives IS the relay's `BytesMut`
+    /// allocation — `split_to().freeze()` gives it a refcount on the same
+    /// storage, so `bm`'s remaining tail starts exactly `n` bytes past the
+    /// shipped `Bytes`' pointer. A `copy_from_slice` anywhere in between
+    /// would hand the writer a different allocation and break this.
+    #[tokio::test]
+    async fn relay_wg_bytes_not_copied() {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = vec![0xABu8; 8192];
+        let (mut rd, mut wr) = duplex(payload.len());
+        wr.write_all(&payload).await.unwrap();
+
+        let mut sink = BytesSink::default();
+        let mut buf = [0u8; RELAY_BUF_SIZE];
+        let mut hc = HalfCopy::new(&mut buf);
+        // Jump straight to the BytesMut tier — `bulk_scratch` is the code
+        // the real upgrade path runs, the 128 KiB warm-up only gates WHEN.
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view));
+
+        // One poll cycle with the fill already readable — the read arm
+        // never parks, so a oneshot cx drives it to completion.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let cycle = hc
+            .poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(matches!(cycle, Cycle::Progress | Cycle::Done));
+
+        assert_eq!(sink.received.len(), 1, "one fill → one BytesMut");
+        let received = sink.received.pop().unwrap();
+        assert_eq!(&received[..], &payload[..], "payload intact");
+        match &hc.buf {
+            Scratch::BytesMut(bm, _, _) => {
+                assert_eq!(
+                    bm.as_ptr() as usize,
+                    received.as_ptr() as usize + received.len(),
+                    "the shipped buffer and bm's tail share one allocation"
+                );
+            }
+            _ => unreachable!("checked above"),
+        }
+    }
+
+    /// B3: a headroom-declaring writer gets fills whose first
+    /// `want_write_headroom()` bytes are reserved zeros — the space its
+    /// framing overlays in place — while `pos`/`cap` (and so progress
+    /// accounting) still count payload only.
+    #[tokio::test]
+    async fn relay_headroom_fill_carries_reserved_prefix() {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = vec![0xCDu8; 8192];
+        let (mut rd, mut wr) = duplex(payload.len());
+        wr.write_all(&payload).await.unwrap();
+
+        let mut sink = BytesSink {
+            headroom: 7,
+            ..Default::default()
+        };
+        let mut buf = [0u8; RELAY_BUF_SIZE];
+        let mut hc = HalfCopy::new(&mut buf);
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view));
+
+        let mut progressed = 0u64;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let cycle = hc
+            .poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                &mut |n| progressed += n,
+            )
+            .unwrap();
+        assert!(matches!(cycle, Cycle::Progress | Cycle::Done));
+
+        assert_eq!(sink.received.len(), 1, "one fill → one slot");
+        let received = sink.received.pop().unwrap();
+        assert_eq!(received.len(), 7 + payload.len());
+        assert_eq!(&received[..7], &[0u8; 7], "the headroom is reserved");
+        assert_eq!(&received[7..], &payload[..], "payload follows it");
+        assert_eq!(progressed, payload.len() as u64, "progress is payload-only");
+        assert_eq!(hc.amt, payload.len() as u64);
+    }
+
+    /// Regression: a `poll_read_buf` `Pending` leaves the headroom
+    /// prefix parked in `bm`. The next fill must re-arm from an empty
+    /// buffer — pre-fix the parked prefix stacked another headroom on
+    /// top (and `reserve`'s content-preserving copy could keep a stale
+    /// payload tail), so the slot the writer received led with foreign
+    /// or zero bytes that rode onto the wire as payload.
+    #[tokio::test]
+    async fn relay_headroom_rearm_after_pending_fill_is_exact() {
+        use tokio::io::AsyncWriteExt;
+
+        let first_fill = vec![0x41u8; 8192];
+        let second_fill = vec![0x42u8; 8192];
+        let (mut rd, mut wr) = duplex(64 * 1024);
+        wr.write_all(&first_fill).await.unwrap();
+
+        let mut sink = BytesSink {
+            headroom: 7,
+            ..Default::default()
+        };
+        let mut buf = [0u8; RELAY_BUF_SIZE];
+        let mut hc = HalfCopy::new(&mut buf);
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view));
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let cycle = hc
+            .poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(matches!(cycle, Cycle::Progress | Cycle::Done));
+
+        // The reader now idles: this poll parks inside `poll_read_buf`
+        // with the fresh headroom still sitting in `bm`.
+        let cycle = hc
+            .poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(matches!(cycle, Cycle::Pending));
+
+        wr.write_all(&second_fill).await.unwrap();
+        let cycle = hc
+            .poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(matches!(cycle, Cycle::Progress | Cycle::Done));
+
+        assert_eq!(sink.received.len(), 2, "two fills → two slots");
+        let second = sink.received.pop().unwrap();
+        let first = sink.received.pop().unwrap();
+        assert_eq!(first.len(), 7 + first_fill.len());
+        assert_eq!(&first[..7], &[0u8; 7]);
+        assert_eq!(&first[7..], &first_fill[..]);
+        // The parked-headroom slot: exactly one reserved prefix, then
+        // the payload — no stacked zeros, no stale-tail prefix.
+        assert_eq!(
+            second.len(),
+            7 + second_fill.len(),
+            "a Pending-parked headroom must not stack onto the next fill"
+        );
+        assert_eq!(&second[..7], &[0u8; 7]);
+        assert_eq!(&second[7..], &second_fill[..]);
     }
 }

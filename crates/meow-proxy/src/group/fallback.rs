@@ -1,4 +1,4 @@
-use super::selector_store::SelectorStore;
+use super::selector_store::SelectorWriter;
 use super::{commit_verified_pin, DialFailureTracker, LockedMembers, UsageTracker};
 use async_trait::async_trait;
 use meow_common::adapter::{AppRouteSourceOptions, VerifiedSelectionError};
@@ -15,8 +15,12 @@ pub struct FallbackGroup {
     name: SmolStr,
     static_proxies: Vec<Arc<dyn Proxy>>,
     provider_slots: Vec<ProviderSlot>,
+    /// Tri-state like `UrlTestGroup::fixed`: `Some(name)` an explicit pin,
+    /// `Some("")` an explicit unfix or a dead-pin suppression that hides
+    /// the stored pin for this generation, `None` "never set" — the
+    /// store's saved pin then applies lazily.
     fixed: RwLock<Option<Arc<str>>>,
-    store: Option<Arc<SelectorStore>>,
+    store: Option<SelectorWriter>,
     test_url: String,
     expected_status: String,
     health: ProxyHealth,
@@ -68,21 +72,21 @@ impl FallbackGroup {
         }
     }
 
+    /// Attach the health-check keys and the epoch-fenced persistence
+    /// writer. The saved pin is not copied out here: `effective_fixed`
+    /// asks the store lazily, so the group follows the map the backing's
+    /// `commit` adopts — a build-time snapshot could name whatever the
+    /// file held before adoption refreshed it (issue #974 review).
     #[must_use]
     pub fn with_runtime_options(
         mut self,
         test_url: String,
         expected_status: String,
-        store: Option<Arc<SelectorStore>>,
+        store: Option<SelectorWriter>,
     ) -> Self {
         self.test_url = test_url;
         self.expected_status = expected_status;
-        if let Some(store) = store {
-            if let Some(prev) = store.get(&self.name).filter(|v| !v.is_empty()) {
-                *self.fixed.write() = Some(Arc::from(prev));
-            }
-            self.store = Some(store);
-        }
+        self.store = store;
         self
     }
 
@@ -121,23 +125,53 @@ impl FallbackGroup {
         self.active_member(true)
     }
 
+    /// The pin in force, alongside whether the current generation set it.
+    fn effective_fixed(&self) -> Option<(Arc<str>, bool)> {
+        match self.fixed.read().clone() {
+            Some(name) if !name.is_empty() => Some((name, true)),
+            Some(_) => None,
+            None => self
+                .store
+                .as_ref()
+                .and_then(|store| store.get(&self.name))
+                .filter(|name| !name.is_empty())
+                .map(|name| (Arc::from(name), false)),
+        }
+    }
+
+    fn suppress_pin_if_still(&self, name: &Arc<str>, explicit: bool) {
+        let mut pinned = self.fixed.write();
+        let still_stale = match pinned.as_ref() {
+            Some(current) => explicit && Arc::ptr_eq(current, name),
+            None => {
+                !explicit
+                    && self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.get(&self.name))
+                        .as_deref()
+                        == Some(name.as_ref())
+            }
+        };
+        if still_stale {
+            *pinned = Some(Arc::from(""));
+        }
+    }
+
     /// Single-pass scan: returns the first alive proxy, or the first
     /// proxy of any kind if none are alive.  Walks `static_proxies` and
     /// each provider slot directly without building a unified `Vec`.
     fn active_member(&self, clear_stale_pin: bool) -> Option<Arc<dyn Proxy>> {
-        let fixed_name = { self.fixed.read().clone() };
-        if let Some(name) = fixed_name {
+        let fixed_name = self.effective_fixed();
+        if let Some((name, explicit)) = fixed_name {
             if let Some(proxy) = self.find_member(&name) {
                 if proxy.alive_for_url(&self.test_url) {
                     return Some(proxy);
                 }
             }
+            // Suppress this generation's pin without rewriting the stored one.
             if clear_stale_pin {
-                let mut fixed = self.fixed.write();
-                // An in-flight observation must only clear the pin it inspected.
-                if fixed.as_ref().is_some_and(|pin| Arc::ptr_eq(pin, &name)) {
-                    *fixed = None;
-                }
+                self.suppress_pin_if_still(&name, explicit);
             }
         }
         let mut fallback: Option<Arc<dyn Proxy>> = None;
@@ -303,6 +337,14 @@ impl Proxy for FallbackGroup {
         self.health.alive() && self.first_alive().is_some_and(|p| p.alive_for_url(url))
     }
 
+    /// Forward to the same member `support_udp` consults — the first
+    /// alive pick a UDP dial would take. `false` on no pick: the slide
+    /// is the safe failure side (issue #969).
+    fn is_dialer_proxy_non_transparent(&self) -> bool {
+        self.first_alive()
+            .is_some_and(|p| p.is_dialer_proxy_non_transparent())
+    }
+
     fn last_delay(&self) -> u16 {
         self.first_alive().map_or(0, |p| p.last_delay())
     }
@@ -392,7 +434,8 @@ impl ProxySelection for FallbackGroup {
 
     fn force_set(&self, name: Option<&str>) {
         let mut fixed = self.fixed.write();
-        *fixed = name.map(Arc::from);
+        // Keep the saved pin suppressed even if this writer lost its epoch.
+        *fixed = Some(Arc::from(name.unwrap_or("")));
         if let Some(store) = &self.store {
             store.set(&self.name, name.unwrap_or(""));
         }
@@ -400,10 +443,8 @@ impl ProxySelection for FallbackGroup {
 
     fn fixed(&self) -> Option<String> {
         Some(
-            self.fixed
-                .read()
-                .as_ref()
-                .map_or_else(String::new, ToString::to_string),
+            self.effective_fixed()
+                .map_or_else(String::new, |(name, _)| name.to_string()),
         )
     }
 
@@ -607,6 +648,42 @@ mod tests {
         assert!(g.support_udp(), "fallback to udp-capable b");
     }
 
+    /// Issue #969: when the first *alive* pick is a `dialer-proxy`-chained,
+    /// UDP-incapable member the group must answer the pair the match probe
+    /// reads — `support_udp() == false` and
+    /// `is_dialer_proxy_non_transparent() == true` — so the scan stops on
+    /// the matched rule instead of sliding to a later target. The verdict
+    /// tracks `first_alive` exactly like `support_udp` does.
+    #[test]
+    fn fallback_pick_chained_udp_incapable_fails_closed() {
+        let chained_inner = MockProxy::new_udp_unsupported("chained", AdapterType::Snell);
+        let chained_inner_ref = Arc::clone(&chained_inner);
+        let chained: Arc<dyn Proxy> = Arc::new(crate::DialerProxyAdapter::new(
+            chained_inner,
+            crate::dialer::DialerTarget::new(
+                "never-resolved",
+                &crate::dialer::ProxyRegistry::default(),
+            ),
+        ));
+        let g = FallbackGroup::new("fb", vec![chained, MockProxy::new_udp("udp-ok")]);
+
+        assert_eq!(g.first_alive().unwrap().name(), "chained");
+        assert!(
+            !g.support_udp(),
+            "the first-alive pick cannot carry UDP — the group advertises its pick"
+        );
+        assert!(
+            g.is_dialer_proxy_non_transparent(),
+            "the fail-closed verdict must follow the same pick support_udp consults"
+        );
+
+        // Dead-marking the chained member moves the pick — and both
+        // verdicts — to the UDP-capable spare.
+        chained_inner_ref.set_alive(false);
+        assert!(g.support_udp(), "fallback to udp-capable b");
+        assert!(!g.is_dialer_proxy_non_transparent());
+    }
+
     #[tokio::test]
     async fn user_pin_overrides_order_and_can_be_cleared() {
         let g = FallbackGroup::new("fb", vec![MockProxy::new("a"), MockProxy::new("b")]);
@@ -732,6 +809,104 @@ mod tests {
         assert!(
             a_ref.alive(),
             "structural UdpNotSupported errors are exempt from failure tracking"
+        );
+    }
+
+    /// The persisted pin is consulted lazily, like `SelectorGroup`'s — a
+    /// store write between the build's open and the backing's adoption is
+    /// the pin the group serves.
+    #[test]
+    fn persisted_pin_applies_lazily() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::group::selector_store::SelectorStore::open(dir.path().join("s.json"));
+        let g = FallbackGroup::new("fb", vec![MockProxy::new("a"), MockProxy::new("b")])
+            .with_runtime_options(
+                "https://www.gstatic.com/generate_204".to_string(),
+                String::new(),
+                Some(crate::group::selector_store::SelectorWriter::standalone(
+                    Arc::clone(&store),
+                )),
+            );
+
+        store.set("fb", "b");
+        assert_eq!(
+            g.first_alive().unwrap().name(),
+            "b",
+            "a post-build store pin must be honored"
+        );
+        assert_eq!(ProxySelection::fixed(&g).as_deref(), Some("b"));
+    }
+
+    /// A store-sourced pin observed dead is suppressed in memory only —
+    /// the file keeps it (upstream parity). Forgetting the pin reverts
+    /// to declaration order, so a revived first member is picked again
+    /// exactly like the eager-copy clearing was.
+    #[test]
+    fn dead_store_pin_is_suppressed_without_rewriting_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let store = crate::group::selector_store::SelectorStore::open(path.clone());
+        let a = MockProxy::new("a");
+        let a_ref = Arc::clone(&a);
+        let g = FallbackGroup::new("fb", vec![a, MockProxy::new("b")]).with_runtime_options(
+            "https://www.gstatic.com/generate_204".to_string(),
+            String::new(),
+            Some(crate::group::selector_store::SelectorWriter::standalone(
+                Arc::clone(&store),
+            )),
+        );
+
+        store.set("fb", "a");
+        a_ref.set_alive(false);
+        assert_eq!(g.first_alive().unwrap().name(), "b");
+        assert_eq!(
+            store.get("fb").as_deref(),
+            Some("a"),
+            "a dead store pin is suppressed in memory, never rewritten"
+        );
+
+        a_ref.set_alive(true);
+        assert_eq!(
+            g.first_alive().unwrap().name(),
+            "a",
+            "with the pin forgotten, declaration order picks the revived member"
+        );
+        let on_disk: std::collections::HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.get("fb").map(String::as_str), Some("a"));
+    }
+
+    /// A store pin overwritten between `first_alive`'s read and the
+    /// suppress write keeps its new value — the suppression re-checks
+    /// under the write lock (Codex review).
+    #[test]
+    fn suppress_does_not_clobber_a_newer_store_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::group::selector_store::SelectorStore::open(dir.path().join("s.json"));
+        let a = MockProxy::new("a");
+        let a_ref = Arc::clone(&a);
+        let g = FallbackGroup::new("fb", vec![a, MockProxy::new("b")]).with_runtime_options(
+            "https://www.gstatic.com/generate_204".to_string(),
+            String::new(),
+            Some(crate::group::selector_store::SelectorWriter::standalone(
+                Arc::clone(&store),
+            )),
+        );
+
+        store.set("fb", "a");
+        a_ref.set_alive(false);
+        // `first_alive` reads "a" dead; simulate the pin being replaced
+        // before the suppression lands by re-arming the store with a
+        // live pin and checking the suppress path directly.
+        let (observed, explicit) = g.effective_fixed().expect("stored pin");
+        assert_eq!(observed.as_ref(), "a");
+        assert!(!explicit);
+        store.set("fb", "b");
+        g.suppress_pin_if_still(&observed, explicit);
+        assert_eq!(
+            g.fixed().as_deref(),
+            Some("b"),
+            "a pin that changed to a different value must not be suppressed"
         );
     }
 }

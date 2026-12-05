@@ -14,6 +14,868 @@ the canonical, in-repo source a release is cut from.
   completed UDP flows and UDP dial failures, including byte counts and
   available relay or dial notes.
 
+- `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
+  without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
+  engine, with the rules matched against the upstream DNS server itself
+  (`metadata.type = inner`), exactly as mihomo's `DNSDialer` does.
+  `proxy-server-nameserver` is required (mihomo parity) and is the resolver
+  that keeps a rule-routed DNS dial from re-entering itself; the node policy,
+  `proxy-server-nameserver`, and `direct-nameserver` are themselves never
+  rule-routed. An explicit tag still wins; hostname
+  upstreams are resolved per dial through the `default-nameserver` bootstrap resolver (dual-stack regardless of `ipv6`; a hostname upstream with an empty `default-nameserver` fails validation at load — no system-DNS fallback, since dial-time resolution could re-enter meow's own listener), keeping
+  the name for `DOMAIN` rules while the address feeds `IP-CIDR`/`GEOIP`; a
+  UDP upstream keeps its UDP associate (a hostname target rides the adapter's
+  write target) instead of silently being re-framed as TCP, and `NETWORK`
+  rules match the upstream transport. The resolver holds a forwarding cell that the
+  application fills with a weak-handle dialer *after* the route swap, so
+  rule/proxy edits apply per dial while a dial landing mid-commit fails closed
+  instead of reading the old rule table.
+- Proxy-provider payloads that are not YAML are retried as share-link
+  lists: the body is base64-decoded when needed and each line is parsed as
+  `ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`/`hy2://` or
+  `anytls://`. Airports key their response format on the request's
+  `User-Agent`, so a config setting `global-ua: "mihomo"` used to end up
+  with an empty provider on feeds that answer with links; mihomo reaches
+  the same nodes through `convert.ConvertsV2Ray`. Unsupported schemes and
+  malformed lines are skipped with a warning, and a body with no usable
+  link keeps the provider's last-good generation.
+
+- `proxy-providers.*.override` now applies mihomo's `OverrideSchema` field
+  set instead of only `dialer-proxy`: `additional-prefix`,
+  `additional-suffix`, `udp`, `tfo`, `mptcp`, `skip-cert-verify`,
+  `up`/`down`, `name-cert-verify`, `interface-name`, `ip-version` and
+  `routing-mark` are written into every member's mapping after the name
+  filters and before parsing, so airport configs that prefix node names or
+  force `skip-cert-verify` behave as they do on mihomo. `udp-over-tcp`,
+  `proxy-name` and `override-expr` still warn and skip, and a wrongly-typed
+  value fails the provider build.
+
+- Internal HTTPS downloads (proxy/rule providers, subscriptions, geodata,
+  external UI) now trust Mozilla roots plus native CAs already installed
+  for the meow process, matching mihomo's default SystemCertPool. Set
+  `MEOW_HTTP_SYSTEM_CA=false` (exact, case-sensitive) to restore
+  Mozilla-only. Unset or `true` keeps the default; any other value warns
+  once and falls back to Mozilla + native. Hostname and chain verification
+  stay on; outbound proxy TLS is unchanged. (#1031)
+
+### Fixed
+
+- AnyTLS outbound sessions are exclusively checked out per concurrent
+  stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
+  each use their own TLS session; a healthy session still returns to
+  idle for sequential reuse and skips the handshake. Dropping a
+  checkout closes that session; off-runtime Drop and aborted idle
+  cleanup still close the transport; `close().await` returns only
+  after the session is idle again. (#1015)
+
+- `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
+  of the same name now compile with `fancy-regex`, which supports the
+  look-around assertions mihomo accepts. A config using the common airport
+  idiom `^(?!.*(剩余流量|到期|官网))` used to fail its provider build — the
+  provider and every group depending on it then vanished from the runtime
+  registry while the rules still pointed at them, so the traffic fell
+  through to `MATCH`/DIRECT. Plain patterns keep the linear-time `regex`
+  path; an evaluation-time backtracking failure is logged and treated as a
+  non-match.
+
+- `authentication: [""]` no longer fails the whole config. The stock mihomo
+  template leaves the field as a placeholder to fill in when a password is
+  set, and mihomo accepts the empty entry; the ADR-0002 Class A rule read it
+  as a missing-colon typo and rejected the config at load, which surfaced in
+  the app as a failed first sync with an empty profile list. An entry that is
+  empty after trimming is now skipped — it carries no credential, so the
+  result equals an empty list. A non-empty entry without a colon is still a
+  hard error.
+
+## [0.30.0] - 2026-11-26
+
+### Added
+
+- `global-client-fingerprint` and `global-ua` — mihomo's two top-level
+  globals (issue #974). `global-client-fingerprint` is the default uTLS
+  ClientHello profile for `proxies:`/`proxy-providers:` nodes omitting
+  `client-fingerprint`: the node value wins, an omitted or empty value
+  inherits the global, and an explicit `none` opts out — under
+  VLESS+REALITY the literal `none` passes through to the
+  warn-and-Chrome fallback, matching upstream — and an unsupported name
+  warns once per rebuild and degrades to the TLS backend's defaults. The
+  value is config-threaded, not a process global: it is baked into the
+  adapters at parse, so a `PUT /configs` change rebuilds inheriting
+  nodes, and a changed global fails provider identity so provider feeds
+  re-parse too. `global-ua` overrides the `User-Agent` internal HTTP
+  fetches (providers, subscriptions, geodata, external-ui) and latency
+  probes send — `clash.meta/<version>` by default, `""` clears, and a
+  request-supplied `User-Agent` still wins. Values carrying CR/LF/NUL or
+  other control bytes are rejected at admission; a rejected `PUT`/`PATCH`
+  candidate never mutates the live override. `PATCH /configs` applies
+  `global-ua` immediately and `GET /configs` reports both keys.
+
+- **WireGuard outbound** (`type: wireguard`) — userspace WireGuard via a vendored
+  patch of `boringtun 0.7.1` (ring replaced by workspace RustCrypto crates) over
+  smoltcp; full mihomo config surface except `dns` (Phase-1: ignored) and
+  `amnezia-wg-option` (Phase-1: rejected); `dialer-proxy` supported — the
+  endpoint's UDP transport rides the front's UDP association (UDP-capable
+  fronts only; a TCP-only front fails the bind at dial time, never a silent
+  direct egress); standard WG servers, Cloudflare WARP `reserved` field,
+  persistent-keepalive, `remote-dns-resolve`, routing-loop prevention under
+  `tun.auto-route`. Behind the `wireguard` feature; included in `full`,
+  excluded from `minimal`. (#899)
+
+- **WireGuard inbound** (`listeners: - type: wireguard`) — meow as a static
+  multi-peer WireGuard *server*: authenticated responder handshakes via the
+  same vendored boringtun, per-peer `receiver_idx >> 8` demux, endpoint
+  roaming on ACL-admitted inner packets, `allowed-ips` inner-source ACLs
+  (v4/v6), optional `preshared-key` and WARP-style `reserved` bytes. Inner
+  TCP terminates in a lazy smoltcp AnyIP listen pool and routes through
+  `route_inbound_tcp` (`metadata.type = "wireguard"`, SNI/`Host` sniffing);
+  inner UDP routes per-flow through `dial_udp` keyed on
+  `(peer, inner src, inner dst)` with `udp-timeout` eviction and `mtu - 64`
+  reply caps. `udp`, `udp-timeout` and `max-connections` follow the TUN
+  inbound's semantics. Behind the `listener-wireguard` feature; included
+  in `full`, excluded from `minimal`.
+
+- `dns.fake-ip-filter` recognizes the mihomo `+.*` wildcard suffix across
+  all domain depths in both blacklist and whitelist modes.
+
+- `dns.fake-ip-range6` installs an additional IPv6 fake-IP pool alongside the
+  existing IPv4 pool. Each family preserves its mappings on unchanged reloads.
+  Global-scope TUN routing (`auto-route: true` with `inet6-address`) captures
+  that pool too — on Linux also for forwarded LAN/container traffic — and
+  reloads update both families' routes.
+
+- **hysteria2:** mihomo's `initial-stream-receive-window`, `max-stream-receive-window`,
+  `initial-connection-receive-window` and `max-connection-receive-window` are honoured
+  (they used to fail the node). Unset, the connection window ceiling is MemTotal/16
+  (4-24 MiB), so a slow reader cannot park ~24 MiB per connection on a small router;
+  4 GB+ hosts keep the stock windows.
+- **mimalloc allocator on musl targets + `alloc-mimalloc` cargo feature** —
+  Linux/Android musl builds now swap the global allocator to mimalloc
+  unconditionally, fixing the stock allocator's freed-page retention that
+  ratcheted RSS upward under periodic churn (url-test sweeps, provider
+  rebuilds — observed 305 MB over 20 h on an embedded gateway). Other
+  Linux/Android builds can opt in via `--features alloc-mimalloc`. Uses
+  the mimalloc v2 line and no `override`, so C dependencies (e.g.
+  BoringSSL) still use the platform malloc; `dhat-heap` takes precedence
+  when both are enabled. Implements the `alloc-mimalloc` feature named
+  by ADR-0008 §2 — the default-on question for other targets stays open
+  for M2.
+- `dns.proxy-server-nameserver-policy` selects nameservers for node domains
+  without changing ordinary DNS. It preserves policy order on reload and uses
+  the existing `nameserver-policy-exclusive` flag. Node-policy dependencies
+  must bootstrap independently; see `docs/specs/proxy-server-dns-policy.md`.
+- `dns.listen` now binds TCP and UDP at the same address. TCP connections use
+  bounded admission, framed queries, per-query resolver reload and owned cleanup.
+- **`dns` upstream through a proxy:** literal-address UDP upstreams dial the
+  adapter's real datagram transport (`support_udp`) instead of always
+  tunneling TCP — Shadowsocks-style UDP relays get native latency. TCP-only
+  adapters, hostname upstreams and explicit `tcp://` entries keep the
+  TCP-over-proxy path; a valid truncated UDP answer retries over the same
+  proxy's TCP under the query's original deadline (ADR-0012).
+
+- `redir-port` / `listeners: type: redir`: mihomo's REDIRECT inbound, rules
+  owned by the deployer. `listeners: type: tproxy` takes `transparent: true`
+  for TCP by real TPROXY (`IP_TRANSPARENT`, Linux, needs `firewall: false`).
+- `routing-mark` (Linux only) sets `SO_MARK` on every outbound socket meow
+  opens (proxy
+  servers, DIRECT TCP/UDP, DNS, health checks, provider fetches), as mihomo;
+  `PUT /configs` applies a new mark, and refuses one while meow's managed
+  tproxy rules exempt the current mark. `GET /configs` reports the live mark.
+  Not marked: inbound/reply sockets and SIP003 plugin subprocesses.
+- **`dns.nftset`** (Linux): each A/AAAA answer whose domain and address the
+  rules would route anywhere but `DIRECT` is added to an nftables set
+  (`family#table#set`, dnsmasq `nftset=` style) before the answer leaves
+  meow, so a firewall can intercept only those destinations and leave the
+  rest to kernel forwarding / flowtable / hardware offload. Libc-only
+  netlink writer; fake-IP answers skipped. See `docs/nftset.md`.
+- **`lwip-libc-malloc`** feature (meow-app, meow-listener; meow-lwip
+  `libc-malloc`): lwIP's pools and heap come from libc malloc on demand
+  (`MEM_LIBC_MALLOC` compiles out `mem.c`'s heap arm including `ram_heap`;
+  `MEMP_MEM_MALLOC` drops the static pool arrays) instead of ~3.2 MB of
+  static `.bss` that `memp_init` touches when the TUN starts — 1.2–3 MB
+  less anonymous RSS on a router, same throughput. Off in every bundle;
+  silently inert without `listener-tun`.
+- **mihomo dashboard parity** (#882): `GET /rules` reports mihomo's type
+  names and the `extra` object (`disabled`, `hitCount`, `hitAt`);
+  `PATCH /rules/disable` switches rules off, the switch following its rule
+  across reloads; `GET/PUT/DELETE /storage/{key}` keeps dashboard settings
+  (zashboard's sync); `POST /rules/append`. Rule lines in mihomo's API
+  spelling (`DomainSuffix,a.com,DIRECT`) parse through `/rules`.
+- Optional `dns.response-rules` select ordered, query-type-specific NODATA,
+  REFUSED, static addresses with TTLs, forwarding or per-family fake-IP
+  answers. Rules reuse domain/geosite/provider matching, honor hosts
+  precedence and reload atomically with their resolver generation.
+
+- **`support-x25519mlkem768: true`** — REALITY now offers an
+  X25519MLKEM768 key share (its own X25519 key) ahead of X25519, which
+  Xray REALITY servers >= 26.9.8 require; the REALITY ClientVer is a
+  current Xray release, so servers with a `minClientVer` floor accept it.
+- **`unified-delay: true`** — mihomo's global switch, re-applied on
+  every config load and reported by `GET /configs`. A delay probe then
+  sends two keep-alive `HEAD` requests on one connection and reports
+  only the second: one round trip through the proxy instead of
+  dial + proxy/TLS handshakes + request. A second request that fails
+  in transport keeps the full first measurement, as upstream does.
+- **`dns.nameserver-policy-exclusive: true`** — a `nameserver-policy`
+  match then owns the query end-to-end: its nameservers answer, or the
+  query fails, with no `fallback-filter` domain gate, no
+  `ipcidr`/geoip rejection of its answers and no main/`fallback:`
+  escalation — mihomo's `ipExchange` ordering, where a `matchPolicy`
+  hit returns before every fallback check. `direct-nameserver`
+  inherits the flag when `direct-nameserver-follow-policy` is on.
+  Default `false` keeps the tiered behaviour.
+- **`meow convert-ruleset <domain|ipcidr> mrs <source.mrs> [out.txt]`** —
+  the `.mrs` → text direction of mihomo's `convert-ruleset`, e.g. for
+  inspecting or hand-editing the `.mrs` rule-providers OpenWrt frontends
+  ship. The text matches upstream's dump: a domain stored as both
+  apex and subdomains collapses to one `+.domain` line, a suffix-only
+  entry stays `.domain`, `ipcidr` ranges split into aligned CIDRs.
+  Output goes through a unique `.pid.n.tmp` scratch renamed into place —
+  never a truncated half-file, never a clobbered source behind a `..`
+  path, a symlink, or a hard link — and decode failures name the file
+  that failed. Keys that aren't valid UTF-8 are skipped with a count
+  printed as a warning.
+- **Scheduled `proxy-providers:` `health-check:` sweeps** — a provider
+  with `enable: true` and a `url` now probes its members every
+  `interval` (seconds, `0`→`300`; `timeout` in ms, `0`→`5000`), the same
+  sweep `GET /providers/proxies/{name}/healthcheck` runs on demand. The
+  first probe lands when the payload does — a commit between ticks wakes
+  the loop like upstream's `setProxies` → `hc.check()` instead of
+  waiting out the interval. An absent/empty `url` means no probes at all
+  (upstream zeroes the interval there), and upstream's `lazy` —
+  skipping sweeps while the provider is idle — is **not** honoured: meow
+  tracks no per-provider last-touch, so an explicit `lazy: true` warns
+  at load (same precedent as group `lazy`, #555). `expected-status`
+  validates at load whenever the block is present, and a block with
+  `enable` absent or `false` still feeds the manual endpoint and the
+  `testUrl`/`expectedStatus` API echo.
+- **`SAFE_PATHS` / `SKIP_SAFE_PATH_CHECK` environment variables** —
+  mihomo's escape hatches around the provider path-containment guard.
+  `SAFE_PATHS` is a `PATH`-style list of extra roots provider `path:`
+  values may live under besides the provider cache directory (entries
+  are trimmed, relative ones ignored); `SKIP_SAFE_PATH_CHECK` parses
+  like Go's `strconv.ParseBool` and, when truthy, downgrades a
+  containment failure to a loud `warn!` instead of rejecting the path.
+- **`RULE-SET` inside `AND`/`OR`/`NOT` logic rules** —
+  `AND,((NETWORK,udp),(RULE-SET,cn)),ProxyUDP` now resolves the provider
+  reference inside the group, as mihomo does — the same provider map the
+  top-level `RULE-SET` arm already used, plus the `src`-on-domain warn
+  the top level had. In a rule-provider's own payload `RULE-SET` is
+  still rejected eagerly — stricter than upstream, which resolves the
+  name lazily at match time and tolerates cycles.
+- **`tun.stack: system`** — on Linux the TUN's TCP is terminated by the
+  host kernel instead of lwIP: the packet pump rewrites each connection
+  to a kernel listener on the device address (an in-device NAT, as
+  mihomo's `system` stack does), translating TSO/GRO aggregates whole, so
+  a DIRECT relay splices and TCP throughput per CPU multiplies. UDP is
+  parsed and built in the pump rather than by a userspace stack;
+  UDP fragments, IPv6 extension headers and ICMP stay on lwIP
+  (fragmented TCP is dropped). `mixed` maps to `system` with a warning
+  (its UDP is not gVisor's here); `gvisor`, `mips` and non-Linux
+  `system` fall back to `lwip` with a warning.
+- **`sniff.QUIC` on TUN UDP flows** — the `sniffer:` block's `QUIC`
+  protocol key now names a TUN UDP flow from the SNI inside the
+  client's Initial packets (QUIC v1 and v2; draft-29 is not read),
+  applying `skip-domain`/`force-domain`/`override-destination` the same
+  way a TCP sniff does. Initials derive their keys from the client
+  DCID alone (RFC 9001 §5.2), so the packet opens on-path: a UDP flow
+  to a `QUIC` port holds back its first datagrams — at most
+  `sniffer.timeout` and four packets, a tighter budget than upstream's
+  ~3-second unbounded hold — until an Initial yields the name, then
+  dials and forwards them upstream first. TCP flows on the same
+  listeners keep the existing TLS/HTTP sniff; non-TUN inbounds carry
+  no sniffed UDP.
+- **`dialer-proxy` on `hysteria2` and `trusttunnel` (`quic: true`)
+  nodes** — the QUIC endpoint's whole transport rides the front hop's
+  UDP association, the WireGuard `with_dialer` contract (issue #899
+  follow-up); TrustTunnel `quic: false` keeps its existing TCP path. A
+  hysteria2 node's `ports`/`hop-interval` hopping is ignored with a
+  warning beside a chain — a bound front association has no second port
+  to hop to. `direct` and `ss` with an external SIP003 plugin still
+  cannot take an injected dialer (relay-based wrapper fallback).
+
+- **`dialer-proxy` on `anytls` nodes** — the vendored client accepts a
+  per-instance transport dialer, so the session's TCP transport rides the
+  injected front hop while TLS, auth, and stream framing stay on the
+  client's own `TlsConnect` path (identical SNI/ALPN/verify profile to
+  direct dials). Chained sessions pool, reuse, and reset exactly like
+  direct ones; `udp: true` UoT rides the same chained session, and a
+  front that cannot dial fails closed rather than falling back to a
+  direct connection. `connect_over` relay sessions remain unpooled.
+
+- **Unknown config keys warn at load** — every config section that used
+  to drop keys its schema doesn't model (the top level, `dns:`, `tun:`,
+  `sniffer:`, `geodata:`/`geox-url:`, `logbook:`, `traffic-ledger:`,
+  `listeners:`, `proxy-groups:`, provider definitions and
+  `subscriptions:`, plus per-`type` `proxies:` node inventories) now
+  emits a sorted warn per rebuild: unrecognized keys aggregate with
+  spelling hints, mihomo keys this build doesn't implement name the
+  feature, and misplaced keys name the surface that honors them.
+  Warn-only — a verbatim mihomo config keeps loading, `strict: true`
+  does not promote them, and unknown keys round-trip through the config
+  save path. (ADR-0002 Class B, issue #974)
+
+### Changed
+
+- Large classical rule-providers index consecutive exact and suffix domain rules
+  for routing and DNS policy lookups. Mixed rules keep their original order.
+
+- **WireGuard received packets are now serviced in the same pump pass
+  that polls them**, removing a half-poll scheduling gap that left an
+  inbound packet waiting for the next timer wakeup — this was the ~12.7 ms
+  floor under every chained-WireGuard RTT. A pass that did work reschedules
+  at once instead of the idle 10 ms sleep, smoltcp's TCP ACK delay drops
+  from 10 ms to 1 ms, UDP socket queues grow 64→256 packets, the wire
+  drain budget grows 64→256, and macOS `sendmsg_x`/`recvmsg_x` calls are
+  chunked at 100 (XNU clips larger counts). On a LAN rig the chained
+  WireGuard UDP echo RTT went from a 12.7 ms p50 to 0.35 ms and new-TCP
+  churn from ~24 to ~850 connections/s.
+
+- **Chained Hysteria2/TrustTunnel-H3 datagrams drop instead of stalling
+  the whole QUIC engine when the front hop is congested.** The
+  `ProxyPacketConn → SocketIo` bridge used `PollSender::poll_reserve`, so
+  one full mpsc queue suspended the connection driver's entire poll —
+  every stream on the association stalled behind a single slow front
+  hop. `poll_send` now uses `try_send` (quic-go's semantics: QUIC's own
+  loss recovery absorbs a dropped datagram, a stalled driver cannot be
+  recovered), with a `dropped_tx` counter for observability. The
+  outbound queue stays shallow at 512 (a deeper tail-drop FIFO would
+  delay the loss signal and inflate quiche's RTT/BDP estimate) while
+  the inbound queue grows 256→4096, UDP receive buffers grow to 7 MiB,
+  the front hop gets a 1280 MTU hint, and the receive batch grows
+  32→128. `quiche` and `shadowsocks` are now compiled at `opt-level=3`.
+
+- **BoringTLS client connections resume sessions from a per-`SSL_CTX`
+  ticket store.** Each connector keeps a 64-entry FIFO of
+  `SslSession`s keyed by SNI, offers the newest via `SSL_set_session`
+  only within the same context, and drops an SNI's whole queue when a
+  handshake that offered a ticket fails (peer restart or ticket-key
+  rotation makes stale tickets actively harmful). A node configured
+  with `cert-pin` or `verify-name` never offers a cached ticket — a
+  resumed handshake carries no Certificate for the override check to
+  inspect. Verified live: `session_reused=true` on the
+  `boring TLS handshake complete` debug line against sing-box. A
+  `vless connect breakdown` debug line now reports per-phase connect
+  timings (`tcp_ms`/`tls_ms`/`vless_ms`) for VLESS dials, plus first
+  payload-write/first-server-data markers on Vision streams.
+
+- **gRPC and XHTTP (stream-one) tunnels share one HTTP/2 connection per
+  proxy**, as mihomo and Xray clients do, instead of a TCP + TLS/REALITY
+  handshake per tunnel (each REALITY handshake costs the server a `dest`
+  round trip). Only user dials straight to the server share it: a
+  `dialer-proxy` chain, a relay hop and internal probes keep their own
+  connection. A connection at the peer's concurrent-stream limit is passed
+  over at once; an idle one is PINGed after 30 s and retired after 30 min;
+  a network change (`reset_sessions`) drops it, and a reload builds new
+  adapters with none.
+
+- **meow-rules public API:** `MrsError::WrongFormat` carries the
+  expected magic (`'MRS!'` vs `'MRS\x01'`) instead of being a unit
+  variant, and `UpstreamRuleSetReader::for_each_domain` returns
+  `Result<usize>` — the number of non-UTF-8 keys skipped during the
+  walk. meow-common gains `sweep_scratch_siblings_excluding`, a
+  keep-file variant of the stale-scratch sweep.
+- **A `proxy-providers:` `health-check:` block whose `enable:` is absent
+  or not `true` now logs a `warn!` naming the provider.** mihomo's
+  `Enable` has no schema default, so a bare block runs no periodic
+  sweep — but the block is no longer dropped: its `url`/`timeout`/
+  `expected-status` still drive `GET /providers/proxies/{name}/
+  healthcheck` and the `testUrl`/`expectedStatus` API echo, as upstream's
+  unconditionally built `HealthCheck` does. An `enable: true` block with
+  no `url` warns too (no probes upstream either).
+- **Hysteria 2 sends far fewer ACK-only packets on downloads.** The
+  connection driver flushed after every receive wakeup, answering a
+  network-paced stream with one small ACK-only datagram per 2-3
+  received packets — in a local profile that was ~70% of the driver's
+  busy time. Flushes that would carry only an ACK are now held until
+  eight datagrams have been accepted or the first unacknowledged one is
+  200 µs old — a dedicated timer enforces the deadline, and any wakeup
+  carrying commands, quiche timeouts, or freshly queued stream frames
+  still flushes at once — and never while an application command
+  arrived within the last millisecond, so an ACK can still ride on
+  upstream data. Wakeups that delivered no payload — the bare-ACK
+  traffic an upload receives — neither start nor keep a hold alive:
+  one arriving mid-hold ends it rather than waiting out the deadline
+  (read-progress wakeups still may), so an upload's own stream data
+  never waits on it.
+
+### Fixed
+
+- On Unix, saved configurations, backups, downloaded proxy-provider caches,
+  and subscription usage files use owner-only permissions. Saves preserve
+  stricter owner permissions and replace each file atomically. (#978)
+
+- **AnyTLS streams no longer wait for SYNACK.** A new stream used to wait up
+  to 30 s for the server's SYNACK before the caller could send its first
+  byte, adding a round trip to every connection and stalling every stream to
+  a protocol v1 server (which never sends SYNACK). The stream is now returned
+  right after the destination address, as in anytls-go, sing-anytls and
+  mihomo. An error SYNACK still ends the stream, and the 3 s session watchdog
+  still closes a session whose peer never answers.
+- **WireGuard bridge latency.** Flush ready outgoing datagrams without a fixed
+  delay and continue batching datagrams that are already queued.
+- **DoH speaks HTTP/2.** DoH over TLS offered only the `http/1.1` ALPN, so
+  a server that answers only over HTTP/2 failed every query with
+  `doh: EOF inside response headers` (Yandex DNS, 77.88.8.8, accepts
+  `http/1.1` and then closes each request unanswered). The client now offers
+  `h2` and `http/1.1`, as mihomo does, and speaks whichever the server picks.
+  On h2 an upstream keeps one shared connection and runs concurrent queries
+  as streams on it; servers that pick HTTP/1.1 keep the keep-alive pool.
+  HTTP/2 is behind the new app feature `dns-doh-h2` (meow-dns `doh-h2`), in
+  `full` and out of `minimal`, where it would be the first user of the `h2`
+  crate (ADR-0007); a `minimal` build keeps HTTP/1.1-only DoH.
+- **Concurrent DNS-over-HTTPS startup.** Cold queries share the first TLS
+  handshake and open HTTP/2 streams as soon as the connection is ready.
+  HTTP/1.1 queries dial in parallel once the server selects that protocol.
+- **`ech-opts` on a VLESS REALITY node.** A node with both was refused with
+  `reality-opts cannot be combined with ech-opts` once the ECH config was
+  known, whether inline or fetched from DNS. `ech-opts` is now ignored with a
+  warning and no DNS lookup is made, as in mihomo, which takes the REALITY
+  path before it looks at ECH. A malformed `ech-opts.config` is still
+  refused.
+- `DOMAIN-REGEX` payloads preserve commas, including repetition bounds such
+  as `{1,3}`: classical rule providers take the whole tail after the first
+  comma, while `rules:` entries and logic sub-rules take the last comma
+  field as the target — matching upstream comma protection.
+- `dns.proxy-server-nameserver-policy` now also rejects a proxy tagged while
+  it carries a `dialer-proxy:` chain through the relay-based fallback
+  wrapper (anytls and `direct` nodes — and `ss` with an external SIP003
+  plugin — cannot take an injected dialer): the declared dependency is
+  read through a `ProxyAdapter` query instead of a concrete-type downcast,
+  so a front group parked on REJECT can no longer make the chain invisible.
+- hysteria2 `max-stream-receive-window` values configured above
+  `max-connection-receive-window` are clamped to the connection ceiling —
+  a stream can never outrun connection credit — keeping the advertised
+  `conn ≥ stream` invariant the code documents.
+- Hostname TCP dialing tries the alternate address family after 250 ms so a
+  stalled IPv6 or IPv4 connect does not starve a reachable alternative.
+- Restore OpenHarmony builds of `meow-common` by matching the peer-aware
+  outbound-interface helper's re-export to its platform availability.
+
+- TUN UDP connection refresh now cancels pending QUIC sniffing, DNS resolution,
+  route selection and outbound dialing, without waiting for establishment to
+  finish on an obsolete network binding.
+
+- Encrypted DNS `?proxy=NAME` parameters decode percent-escaped UTF-8 names,
+  including spaces and URL delimiters, without changing SNI or the DoH path.
+  Encode literal percent signs as `%25`; malformed escapes and control characters
+  are rejected. Plain DNS `#PROXY` fragments and literal `+` stay unchanged.
+
+- **`DOMAIN` payload check now consults `is_valid_host` itself** (the gate
+  every `host`/`sniff_host` producer passes), so all-numeric non-IP
+  spellings — libc `inet_aton` forms like `DOMAIN,2130706433`,
+  `DOMAIN,123.456`, `DOMAIN,0177.0.0.1` — are flagged dead as hosts no
+  listener can produce, while `DOMAIN,10.0.0.1` (`sniff_host` can still
+  carry the literal) and `DOMAIN,0x7f000001` (a letter-bearing name a
+  client may send) stay live. `DOMAIN-SUFFIX` keeps the label-structure
+  check: an all-numeric
+  payload can still end a legal mixed host (`x.2130706433`), closing the
+  last #869 dead-key item.
+
+- TUN UDP shutdown also cancels in-flight DNS hijack queries and owns the
+  lwIP reply pump, so pending queries do not retain the stopped loop's replies.
+  Completed flows leave the table without waiting for more packets; old task
+  completions cannot remove a newer flow using the same address pair.
+
+- **`rules:` payload-defect check closes the #869 gaps**: empty
+  `DOMAIN-KEYWORD`/`DOMAIN`/`DOMAIN-SUFFIX`/`DOMAIN-REGEX` payloads are
+  no longer silently classified — the KEYWORD needle is a total
+  match-all (`contains("")` is true for every flow), an empty
+  `DOMAIN,,X` or `DOMAIN-SUFFIX,,X` still matches every host-less
+  IP-literal destination, and `Regex::new("")` is a zero-width match on
+  everything, so each gets its own warning instead of the
+  "can never match" label or silence; impossible-byte payloads
+  (`*`, `+`, `?`, space, non-ASCII — outside the `is_valid_host`
+  alphabet) are flagged dead on `DOMAIN`, `DOMAIN-SUFFIX`,
+  `DOMAIN-WILDCARD` and `DOMAIN-KEYWORD` alike; and `sub-rules:` bodies
+  plus `AND`/`OR`/`NOT` legs get the same pass `rules:` lines do.
+  Lenient mode warns and keeps the rule — the empty needle still
+  matches all, as mihomo does — while `strict: true` fails the load.
+- **Plain-HTTP absolute-form requests with a duplicated `Host` header
+  are refused with 400**, matching the origin-form path and `sniff_http`
+  — RFC 9110 §5.4 permits refusing the ambiguous pair, which previously
+  was forwarded to the origin verbatim (issue #869).
+- TUN UDP loops own their flow tasks, cancelling blocked flows on shutdown
+  or loop cancellation instead of retaining them until their idle timeout.
+
+- TUN UDP flows join their reply reader before closing the packet connection;
+  cancelling a flow also cancels its reader instead of leaving it detached.
+
+- **A live fake-IP allocation wins routing over a conflicting sniffed
+  name.** When the fake-IP pool maps the flow's destination to a domain
+  (#908), a sniffed SNI/Host that differs no longer selects another
+  domain's routing rule — the mapped name routes and dials the flow.
+  The same conflict is cleared when the allocation is stale and the
+  listener-supplied `host` survives; an equal sniffed name (modulo its
+  FQDN trailing-dot spelling) is kept for the API's `sniffHost` field.
+- **The tproxy/redir listener drops unsafe original destinations.** A
+  REDIRECT'd or TPROXY'd TCP flow whose recovered destination is port 0,
+  unspecified, loopback, multicast or broadcast is refused before routing,
+  as is a same-port flow aimed at one of the host's own interface
+  addresses — the only genuine self-target on a wildcard bind, which
+  previously refused every same-port destination. IPv4-mapped IPv6
+  destinations are canonicalised before the checks.
+- Internal HTTP fetch errors omit full request/redirect URLs and response
+  body snippets from provider diagnostics, preserving the HTTP status and
+  failure category without copying subscription credentials into logs.
+- **Provider download memory.** Buffer each response body once and limit
+  each rule-provider prefetch worker to four concurrent downloads.
+
+- **Hysteria 2 UDP relay no longer collapses under load.** A full
+  driver queue reported `Closed`, so the tunnel tore the association
+  down and re-dialled per datagram — a fresh server-side socket and
+  source port mid-flow that connected UDP peers (iperf3, QUIC, games)
+  then ignore. Congestion, oversized payloads and malformed fragment
+  sets are now dropped as a UDP link would, counted and logged at
+  powers of two. The QUIC layer also runs BBRv2 — quiche's default
+  CUBIC shrank its window on datagram loss — and probes the path MTU
+  at a 1452-byte send cap, matching quic-go, instead of splitting
+  large datagrams across two 1200-byte packets. The congestion
+  control is connection-level, so TCP upload through the node moves
+  off CUBIC with it; and a node that sets `up:` now warns at load
+  that the field is ignored — quiche has no Brutal, the upload
+  congestion control a bandwidth hint would select.
+- VLESS `xhttp-opts.mode: auto` resolves like Xray's client —
+  `stream-one` under REALITY without `download-settings` — so nodes
+  carrying it (3x-ui subscriptions ship it verbatim) load instead of
+  being dropped; resolutions to the unimplemented `stream-up` /
+  `packet-up` are refused naming the resolved mode, and an empty
+  `mode: ''` counts as `auto`.
+- A DNS upstream named by an IPv6 or IPv4-mapped address is now dialed
+  from a socket of the peer's address family: a native `2001:db8::53`
+  nameserver previously got an IPv4-bound UDP socket and failed at
+  `connect()`, and a `[::ffff:8.8.8.8]` entry is canonicalised to plain
+  IPv4 for `udp://`, `tcp://`, `tls://` and `https://` alike, including
+  `?proxy=` forwards. A custom `SocketFactory` whose `bind_udp` returns
+  a single-family socket must now override `bind_udp_for_peer`; the
+  default `bind_udp_for_peer` method rejects a family-mismatched
+  pairing with `AddrNotAvailable` up front.
+- `tun.inet4-address` accepts mihomo's list form (`[198.18.0.1/30]`, the
+  only form mihomo itself accepts) — the first entry is used, with a
+  warning when there are more — in the config and in `PATCH /configs`.
+- API: request bodies decode as JSON whatever their `Content-Type`, as
+  mihomo does — dashboards that PUT a selection as `text/plain` or untyped
+  no longer get 415.
+- **Controller browser access.** Without a secret, use an IP address or
+  `localhost` and access the REST API and WebSocket endpoints from the
+  controller's origin. With a secret, cross-origin dashboard preflights
+  explicitly allow the `Authorization` header when requested.
+
+- **UDP flows on the tproxy, TUN and Shadowsocks inbounds now stop on
+  termination signals even while an upstream write is pending** (extends
+  #893): `write_packet` races the idle timeout, outbound-session flush and
+  reply-reader exit everywhere it is awaited, so a stalled upstream can no
+  longer pin a flow. A full TUN reply queue drops the reply with a debug
+  log instead of parking the flow, and a short upstream write retires the
+  flow without a partial retry on every path.
+
+- **Dial errors name the node behind a group.** A failed dial through a
+  proxy group logged only the rule's target (`dial error: …`), which hides
+  which member failed. The line now reads `dial error using Proxy → HK-01:
+  …`, naming the member the dial itself went through (a concurrent dial
+  moving a round-robin group on does not change it); a leaf target is
+  named once.
+- **Plain-HTTP origin-form requests work again.** `GET /path` + a `Host:`
+  header — the request shape every browser sends a plain-HTTP proxy —
+  was refused with 400 by the #734 hostname gate, which only looked at
+  the request target's (empty) authority. The listener now takes the
+  authority from the `Host:` header for `/`-leading request targets and
+  runs it through the same gate: `Host: example.com` routes by rules, an
+  IP literal folds into `dst_ip`, an explicit `:port` is honoured (a `:0`
+  port names no socket and is refused), and a non-hostname or duplicated
+  `Host` value is refused with 400 like any bad authority.
+- **A sniffed name no longer outvotes an explicit destination.** With
+  `sniffer.enable: true` and `override-destination: false`, a request
+  like `GET http://evil.com/` carrying `Host: good.example` landed the
+  sniffed name in `sniff_host`: DOMAIN rules matched `good.example` and
+  let the flow fall to `MATCH`, while the dial still went to `evil.com` —
+  a `DOMAIN,evil.com,REJECT` rule was bypassed. A sniffed name is now
+  adopted only when the destination carries no routing name of its own —
+  an empty host or an IP literal; an explicit domain authority (CONNECT
+  target, absolute-form URI, SOCKS5 domain) always wins. Two opt-ins
+  override the priority: `override-destination: true` rewrites the
+  destination with the sniffed name, keeping rules and dial consistent,
+  and a `force-domain` entry matching the destination adopts the sniffed
+  name into `sniff_host` anyway — the CDN-front contract, routing by the
+  name on the wire while dialing the authority.
+- **All-digit address spellings no longer pass `is_valid_host`.** A name
+  made only of digits and dots (`2130706433`, `0177.0.0.1`, `123.456`)
+  is an `inet_aton` address form a libc dial path would fold into an IP —
+  not a hostname the DOMAIN rules checked. Go's `isDomainName` parity: at
+  least one byte must be non-numeric (`-`/`_` count, so `123-456` still
+  passes). Letter-bearing `inet_aton` spellings (`0x7f000001`,
+  `0x7f.0.0.1`) still pass, as under Go — a known residual on dial paths
+  that never touch the injected resolver: a user-built `type: direct`
+  node with no `dns:` section still folds them through libc.
+- **A trailing-dot destination now hits its DOMAIN rules.** A client
+  naming `evil.com.` — the fully-qualified spelling — used to slip past
+  `DOMAIN,evil.com,REJECT` because rule matching compared the host
+  verbatim. `Metadata::rule_host()` now strips trailing dots on both the
+  `host` and `sniff_host` paths, on the origin-form `Host:`, CONNECT, and
+  absolute-form targets alike; the stored `host` keeps its verbatim form,
+  so dialing and upstream CONNECT lines are unchanged.
+- **Dead domain entries in static config are surfaced.** An empty-label
+  key (`a..b`, `..x`) builds a `DomainTrie` node no query can reach, a
+  `DOMAIN`/`DOMAIN-SUFFIX` rule payload with an empty label, a leading or
+  trailing dot (`.x.com`, `x.com.`), or a `*`/`+` byte (`DOMAIN,*.x.com`
+  compares verbatim and can never equal a host) can never match the
+  normalized rule host it is compared against, a `DOMAIN-WILDCARD`
+  payload with a literal `+` (its matcher globs `*` only, so `+.x.com`
+  is dead there too) or a dead literal label (`*.foo.`, `a..b`) anchors
+  a match no host satisfies, and a `DOMAIN-KEYWORD` needle containing
+  `..` names a substring no host holds — while an all-dots or
+  prefix-only key (`"."`, `"+."`) is refused by the trie outright.
+  `hosts:`, `nameserver-policy`, `fallback-filter.domain`,
+  `fake-ip-filter`, sniffer `skip-domain`/`force-domain`, and `rules:`
+  domain payloads now warn naming the entry in lenient mode and hard
+  error in strict mode; a flagged entry that still loads matches
+  exactly as before — the check changes the load outcome (lenient
+  warning vs strict refusal), not what the entry matches.
+  `DOMAIN-REGEX` stays unchecked: whether an arbitrary pattern can match
+  a normalized host is not decidable by label inspection.
+- **Controller secret changes require a restart.** `PUT /configs` rejects
+  adding, changing, or removing the YAML secret, even with `?force=true`.
+  Reloads that preserve the YAML secret work with a startup override.
+
+- **UDP to a loopback destination works under TUN global route scope.**
+  With `tun.auto-route: true` (or `global`) meow binds its own sockets to
+  the physical interface against routing loops, and decided that for UDP
+  by the socket's wildcard *local* address — so every UDP socket was
+  bound, and DIRECT UDP to `127.0.0.1` / `::1` (or a name resolving to
+  one) failed (`WSAEADDRNOTAVAIL` on Windows), as did UDP to a proxy
+  server or chained hop on loopback (Shadowsocks, SOCKS5, Hysteria2,
+  TrustTunnel QUIC, kcptun, dialer-proxy). The binding is now decided by
+  the destination: loopback peers are left unbound on Linux, macOS and
+  Windows (Linux bound loopback TCP too), everything else — LAN,
+  link-local and multicast included — keeps it. IPv4-mapped destinations
+  get an IPv4 socket; native IPv6 keeps its scope id.
+- Update the workspace's locked `rustix` dependency to `1.1.6` to address
+  [RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486.html) (#973).
+- **A UDP flow matched to a `dialer-proxy`-chained target whose inner is
+  non-transparent now fails loudly at the named rule** instead of sliding
+  to a later rule that may resolve to `DIRECT` (issue #969): the chain
+  the operator pinned cannot be silently replaced, and the dial refuses
+  with `UdpNotSupported`. A chain over a transparent inner
+  (`type: direct`) is unchanged — UDP routes through the front hop's
+  association — and a plain `udp: false` node keeps mihomo's `continue`
+  semantics, the scan sliding to the next rule as before.
+- fix(tunnel): UDP flows to an injected `dialer-proxy` node whose inner
+  cannot carry UDP (e.g. `type: http`, or `type: ss`/`type: socks5` via a
+  UDP-incapable front) now fail closed at the matched rule instead of
+  silently sliding to `DIRECT` — the injected-path counterpart of the
+  #969 fix above, since an injected leaf carries no `DialerProxyAdapter`
+  to report the configured chain; a new `ChainedProxy` registry marker
+  reports it instead (#969). The same verdict now reaches the scan
+  through a *group* target too: every group type forwards
+  `is_dialer_proxy_non_transparent` to the member its `support_udp`
+  picks (the selector's selection, the url-test/fallback pick, the
+  relay's UDP exit hop, the load-balance live member set), so a matched
+  rule targeting a group whose pick is a chained UDP-incapable member
+  stops the same way instead of rerouting the flow past the pinned
+  chain. Provider-sourced nodes whose `dialer-proxy` was injected are
+  marked `ChainedProxy` exactly like static `proxies:` entries, closing
+  the last spot a chained leaf could answer `false` (#969).
+
+- **`vless` `flow: xtls-rprx-vision` UDP no longer sends a bare
+  `Cmd::Udp` request** — strict servers (sing-box ≥1.12's vendored
+  sing-vmess `vless.Service`) validate `request.Flow == account.Flow` on
+  every command, so the empty-addon datagram request was rejected with
+  `flow mismatch` and UDP timed out while TCP worked. Vision UDP now
+  rides a per-association Mux.Cool session — a `CommandMux` request
+  carrying the `xtls-rprx-vision` addon with the datagrams as a
+  `network=0x02` substream — the shape xray, mihomo and sing-box
+  clients use. A domain `UdpTarget::Name` warns once and falls back to
+  the bare request; without the `mux` feature a vision node reports
+  `support_udp() = false`. Non-vision UDP is unchanged.
+
+- **WireGuard UDP flows now recover after session expiry without waiting
+  for TCP traffic.** `encapsulate`'s no-session arm deduped on
+  `is_in_progress()`, so for the whole post-expiry retry generation —
+  up to a `REKEY_ATTEMPT_TIME` window — a fresh datagram could only
+  queue behind the in-flight `InitSent` and was silently dropped when
+  the generation gave up; only smoltcp's retransmitted TCP SYNs stayed
+  queue-resident long enough to flush on completion. Matching the
+  kernel's `wg_packet_send_queued_handshake_initiation`, an in-flight
+  initiation whose birthdate is older than `REKEY_TIMEOUT` is now
+  re-armed by packet pressure — the same forced-resend call
+  `update_timers` makes on a rekey timeout, throttled at the same 5 s
+  floor.
+
+- **OpenWrt controller credentials.** The service reads its secret from a
+  root-only runtime file, and the LuCI API helper sends the bearer header
+  through standard input. Managed UCI and YAML files use mode `0600`.
+
+## [0.29.0] - 2026-11-05
+
+### Added
+
+- **Inbound zombie-connection reaping** (`tcp-keepalive*` +
+  `tcp-idle-timeout`): every accepted TCP socket on the
+  mixed/http/socks5/tproxy/shadowsocks inbounds now gets `SO_KEEPALIVE`
+  plus configurable `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT`
+  (`tcp-keepalive`, `tcp-keepalive-idle: 300`, `tcp-keepalive-interval: 30`,
+  `tcp-keepalive-probes: 5` — ~450 s to detect a peer that leaves Wi-Fi
+  without FIN/RST), and an opt-in `tcp-idle-timeout` (off by default —
+  no behaviour change without the key) tears down established relays
+  silent in **both** directions for that many seconds instead of letting
+  them pin a `max-connections` permit forever — covering what keepalive
+  cannot see (TUN netstack flows, dead-but-still-ACKing upstreams).
+  `tcp-keepalive: false` performs no setsockopt; `tcp-idle-timeout: 0`
+  (or absent) leaves the bound off. `PUT /configs` validates all five
+  keys and applies the idle bound to relays started after the commit;
+  the keepalive posture is a listener-startup snapshot.
+- **Traffic ledger** ([ADR-0015](docs/adr/0015-traffic-ledger.md)): meow
+  now keeps, for every local day, the bytes and connections per host
+  (registrable domain), app, leaf policy and interface label, for 62 days
+  in `<home>/traffic/traffic.db`, so a client can show today, this month
+  and last month grouped any of the four ways. A node that carries
+  another outbound's `dialer-proxy` hop counts that traffic in its policy
+  row too, apart in `via_upload` / `via_download` / `via_requests`; the
+  other views and the totals count each flow once. The app is the package
+  name on Android and, on Linux, macOS and Windows, the owner of a flow
+  from this host (a loopback client, or the host's own traffic through
+  TUN or a transparent listener), looked up off the connection's path.
+  `GET /traffic/ledger` serves it (`from`, `to`, `by`, and `host` /
+  `app` / `policy` / `interface` to drill down); `DELETE /traffic/ledger`
+  empties it. On by default: `traffic-ledger: {enable: false}` turns it
+  off, and `hosts: false` / `apps: false` keep no hosts / apps (no
+  lookups). In `full` builds, not `minimal`.
+- **`dns.direct-nameserver`**: `DIRECT` outbounds now resolve their
+  destination through `direct-nameserver` when it is set, as mihomo does,
+  instead of always using the main `nameserver` list. With
+  `direct-nameserver-follow-policy: true` the `nameserver-policy` applies
+  to those lookups too. A named destination is resolved through it even
+  when rule matching already resolved it through the main nameservers.
+  This covers UDP (QUIC included): a DIRECT UDP flow sends to the
+  direct-resolved address, and one the main nameservers cannot resolve
+  falls back to `direct-nameserver` instead of being dropped; a UDP flow
+  whose name was only snooped back from its address (redir-host) keeps
+  that address, as in mihomo. User-declared
+  `type: direct` proxies follow it too unless they set their own `dns:`.
+  Configs without `direct-nameserver` behave as before.
+- **AnyTLS TLS options**: support certificate SHA-256 `fingerprint` pinning,
+  `name-cert-verify`, `alpn`, and existing `client-fingerprint` profiles for
+  direct and relay connections. Explicit verification remains mandatory
+  with `skip-cert-verify`; malformed pins fail configuration validation.
+- **Static 32-bit ARM musl release target** — releases and alpha
+  prereleases now ship `meow-<ref>-armv7-unknown-linux-musleabihf.tar.gz`,
+  a statically linked musl binary for 32-bit ARM routers. The existing
+  `armv7-unknown-linux-gnueabihf` build is dynamically linked and needs
+  `GLIBC_2.28`, which Alpine's armhf `gcompat` does not provide, so
+  `execve` fails with `ENOENT` on a file that exists. The target builds in a
+  musl cross toolchain container (`scripts/build-armv7-musl.sh`) instead of
+  via `cargo zigbuild`: musl 1.2.x headers declare `time_t` as 64-bit on
+  32-bit targets (time64/Y2038 hardening) while Rust's `libc` crate types it
+  as `i32`, so bindgen emits a 64-bit `X509_VERIFY_PARAM_set_time` and
+  `boring` fails to compile; a real cross toolchain plus a one-line cast in
+  `boring` gets past both.
+
+### Changed
+
+- **The routing log names the node a group dials through.** The
+  per-connection `match` line used to name only the rule's adapter, so a
+  flow through a group read `using my-ss`. It now adds the member in
+  brackets, as mihomo prints its chain: `using my-ss[HK-01]`. Nested
+  groups print the outer group and the final member (`Proxy[HK-01]`). A
+  plain proxy, DIRECT and REJECT print as before. The member is the one
+  the dial will take, the same one `/connections` lists in `chains`; a
+  relay group prints as itself (#895).
+- **Memory reporting on Linux reads `/proc/self/status`**: `meow-api`
+  takes `VmRSS` from procfs on Linux and no longer links `sysinfo` there;
+  other platforms keep `sysinfo` with its default features off, which
+  drops rayon too. The reported number is the same kernel counter. Default
+  musl binaries shrink by about 73 KB on x86_64 and 60 KB on aarch64
+  (#835).
+
+### Fixed
+
+- SOCKS5 UDP sessions now stop on outbound flush or reply-reader failure even
+  while a packet write is pending. A short write retires the session without
+  retrying any part of the datagram.
+
+- **PROCESS-NAME, PROCESS-PATH and UID rules match every IPv4 client of
+  a dual-stack listener** (`bind-address: "::"`). The process lookup ran
+  on the client's IPv4-mapped address, so it missed clients with an
+  AF_INET socket, the usual kind (curl, browsers). It now looks the IPv4
+  address up, in the IPv4 socket table and then (Linux, Windows) the IPv6
+  one, so it finds AF_INET clients and AF_INET6 ones on an IPv4 address
+  (Java's default) alike.
+- **`anytls` no longer silently ignores `ech-opts`** (#870): an enabled
+  `ech-opts` or a `certificate`/`private-key` client certificate is now a
+  config-load error, as for hysteria2, instead of connecting with the SNI in
+  the clear. The other ignored mihomo fields (`shadow-tls-opts`,
+  `restls-opts`, `jls-opts`, `client-metadata`, `idle-session-*`,
+  `min-idle-session`, `disable-reuse`) now log one load-time warning.
+- **Plain-HTTP origin-form requests work again.** `GET /path` + a `Host:`
+  header — the request shape every browser sends a plain-HTTP proxy —
+  was refused with 400 by the #734 hostname gate, which only looked at
+  the request target's (empty) authority. The listener now takes the
+  authority from the `Host:` header for `/`-leading request targets and
+  runs it through the same gate: `Host: example.com` routes by rules, an
+  IP literal folds into `dst_ip`, an explicit `:port` is honoured (a `:0`
+  port names no socket and is refused), and a non-hostname or duplicated
+  `Host` value is refused with 400 like any bad authority.
+- **A sniffed name no longer outvotes an explicit destination.** With
+  `sniffer.enable: true` and `override-destination: false`, a request
+  like `GET http://evil.com/` carrying `Host: good.example` landed the
+  sniffed name in `sniff_host`: DOMAIN rules matched `good.example` and
+  let the flow fall to `MATCH`, while the dial still went to `evil.com` —
+  a `DOMAIN,evil.com,REJECT` rule was bypassed. A sniffed name is now
+  adopted only when the destination carries no routing name of its own —
+  an empty host or an IP literal; an explicit domain authority (CONNECT
+  target, absolute-form URI, SOCKS5 domain) always wins. Two opt-ins
+  override the priority: `override-destination: true` rewrites the
+  destination with the sniffed name, keeping rules and dial consistent,
+  and a `force-domain` entry matching the destination adopts the sniffed
+  name into `sniff_host` anyway — the CDN-front contract, routing by the
+  name on the wire while dialing the authority.
+- **All-digit address spellings no longer pass `is_valid_host`.** A name
+  made only of digits and dots (`2130706433`, `0177.0.0.1`, `123.456`)
+  is an `inet_aton` address form a libc dial path would fold into an IP —
+  not a hostname the DOMAIN rules checked. Go's `isDomainName` parity: at
+  least one byte must be non-numeric (`-`/`_` count, so `123-456` still
+  passes). Letter-bearing `inet_aton` spellings (`0x7f000001`,
+  `0x7f.0.0.1`) still pass, as under Go — a known residual on dial paths
+  that never touch the injected resolver: a user-built `type: direct`
+  node with no `dns:` section still folds them through libc.
+- **A trailing-dot destination now hits its DOMAIN rules.** A client
+  naming `evil.com.` — the fully-qualified spelling — used to slip past
+  `DOMAIN,evil.com,REJECT` because rule matching compared the host
+  verbatim. `Metadata::rule_host()` now strips trailing dots on both the
+  `host` and `sniff_host` paths, on the origin-form `Host:`, CONNECT, and
+  absolute-form targets alike; the stored `host` keeps its verbatim form,
+  so dialing and upstream CONNECT lines are unchanged.
+- **Dead domain entries in static config are surfaced.** An empty-label
+  key (`a..b`, `..x`) builds a `DomainTrie` node no query can reach, a
+  `DOMAIN`/`DOMAIN-SUFFIX` rule payload with an empty label, a leading or
+  trailing dot (`.x.com`, `x.com.`), or a `*`/`+` byte (`DOMAIN,*.x.com`
+  compares verbatim and can never equal a host) can never match the
+  normalized rule host it is compared against, a `DOMAIN-WILDCARD`
+  payload with a literal `+` (its matcher globs `*` only, so `+.x.com`
+  is dead there too) or a dead literal label (`*.foo.`, `a..b`) anchors
+  a match no host satisfies, and a `DOMAIN-KEYWORD` needle containing
+  `..` names a substring no host holds — while an all-dots or
+  prefix-only key (`"."`, `"+."`) is refused by the trie outright.
+  `hosts:`, `nameserver-policy`, `fallback-filter.domain`,
+  `fake-ip-filter`, sniffer `skip-domain`/`force-domain`, and `rules:`
+  domain payloads now warn naming the entry in lenient mode and hard
+  error in strict mode; a flagged entry that still loads matches
+  exactly as before — the check changes the load outcome (lenient
+  warning vs strict refusal), not what the entry matches.
+  `DOMAIN-REGEX` stays unchecked: whether an arbitrary pattern can match
+  a normalized host is not decidable by label inspection.
+- **UDP to a loopback destination works under TUN global route scope.**
+  With `tun.auto-route: true` (or `global`) meow binds its own sockets to
+  the physical interface against routing loops, and decided that for UDP
+  by the socket's wildcard *local* address — so every UDP socket was
+  bound, and DIRECT UDP to `127.0.0.1` / `::1` (or a name resolving to
+  one) failed (`WSAEADDRNOTAVAIL` on Windows), as did UDP to a proxy
+  server or chained hop on loopback (Shadowsocks, SOCKS5, Hysteria2,
+  TrustTunnel QUIC, kcptun, dialer-proxy). The binding is now decided by
+  the destination: loopback peers are left unbound on Linux, macOS and
+  Windows (Linux bound loopback TCP too), everything else — LAN,
+  link-local and multicast included — keeps it. IPv4-mapped destinations
+  get an IPv4 socket; native IPv6 keeps its scope id.
+
 ## [0.28.0] - 2026-10-30
 
 ### Changed

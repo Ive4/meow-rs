@@ -13,9 +13,9 @@
 //! Windows setup failure aborts TUN startup. Teardown errors are logged.
 
 use std::net::{IpAddr, Ipv4Addr};
-use tracing::warn;
 #[cfg(not(target_os = "windows"))]
 use tracing::debug;
+use tracing::warn;
 
 /// Where the guard points the OS resolver on macOS/Linux, and every
 /// address a run may have pointed it at.
@@ -47,10 +47,8 @@ impl GuardAddrs {
 
 /// RAII guard that restores original DNS settings on drop.
 ///
-/// When created, it saves the current OS DNS state and replaces it with
-/// the loopback DNS addresses on all active network interfaces. On drop,
-/// the original configuration is restored. Failed operations are logged
-/// at `warn!` level rather than panicking.
+/// When created, it saves current DNS settings and points the relevant
+/// interfaces at the TUN DNS address. Drop restores the saved settings.
 pub(super) struct DnsGuard {
     #[cfg(target_os = "windows")]
     _guard: windows::DnsGuard,
@@ -72,7 +70,10 @@ impl DnsGuard {
             let _ = (addrs.dns, addrs.own);
             match windows::DnsGuard::setup(_interface, addrs.dns) {
                 Ok(guard) => Some(Self { _guard: guard }),
-                Err(error) => { warn!("TUN adapter DNS setup failed: {error}"); None }
+                Err(error) => {
+                    warn!("TUN adapter DNS setup failed: {error}");
+                    None
+                }
             }
         }
         #[cfg(target_os = "macos")]

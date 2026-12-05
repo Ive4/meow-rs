@@ -15,7 +15,6 @@ import sys
 import tomllib
 
 upstream = "80816302e7ad8f868fdf1619a11bf3c8121696dd"
-version = "0.28.0"
 patched = {
     "meow-anytls", "meow-api", "meow-common", "meow-config", "meow-dns",
     "meow-listener", "meow-proxy", "meow-rules", "meow-transport", "meow-tunnel",
@@ -66,6 +65,7 @@ for line in provenance.splitlines():
 require(entries.keys() == patched, "expected provenance entries for exactly the 10 patched crates")
 
 workspace = tomllib.loads(committed_file("Cargo.toml", "missing committed workspace manifest"))["workspace"]
+version = workspace["package"]["version"]
 for name in sorted(family):
     member = f"crates/{name}"
     manifest = tomllib.loads(committed_file(f"{member}/Cargo.toml", f"missing committed manifest for {name}"))

@@ -280,10 +280,16 @@ impl Path {
     }
 
     fn udp_leg(&self) -> Option<&Leg> {
+        // The entry leg still dials its named front even if its adapter is
+        // Direct. Later Direct legs run over the established connection.
         let mut legs = self
             .legs
             .iter()
-            .filter(|leg| !relay::is_transparent_hop(&leg.proxy));
+            .enumerate()
+            .filter(|(index, leg)| {
+                !relay::is_transparent_hop(&leg.proxy) || (*index == 0 && leg.front.is_some())
+            })
+            .map(|(_, leg)| leg);
         let exit = legs.next().unwrap_or(&self.legs[0]);
         legs.next().is_none().then_some(exit)
     }

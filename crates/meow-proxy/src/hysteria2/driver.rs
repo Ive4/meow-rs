@@ -14,12 +14,15 @@ use super::auth::Auth;
 use super::obfs::{HopState, Obfs};
 use super::proto::{self, UdpMessage};
 use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
+use super::udp::note_drop;
 use super::{Config, Error, Result};
+use meow_transport::datagram::{try_poll_recv_once, SocketIo};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
@@ -85,10 +88,54 @@ const UDP_SESSION_QUEUE: usize = 64;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Datagrams fed to quiche per socket wakeup before the driver flushes. One
 /// flush then acknowledges the whole batch, where a flush per datagram sent
-/// an ACK (and a syscall) for every packet of a download.
-const RECV_BATCH: usize = 32;
+/// an ACK (and a syscall) for every packet of a download. 128 keeps a
+/// saturated download draining the socket inside one wakeup — at ~1400 B a
+/// pass is ~180 KB, the same order as the queues feeding it.
+const RECV_BATCH: usize = 128;
 /// Commands handled per wakeup, for the same reason on the upload side.
 const CMD_BATCH: usize = 64;
+/// An ACK-only flush is held back until this many datagrams have been
+/// accepted by quiche across payload-delivering wakeups since the last
+/// flush: a pure ACK-only wakeup owes no ACK, so it neither starts a
+/// hold nor keeps one alive — though a wakeup that also delivered
+/// payload counts every datagram it accepted...
+const ACK_COALESCE_PKTS: u32 = 8;
+/// ...or the first of them is this old, whichever comes first. The real
+/// bound adds the OS timer tick — ~1 ms on Linux, up to ~16 ms at
+/// Windows' default 15.6 ms resolution — and still lands far below the
+/// 25 ms default `max_ack_delay`, so loss recovery is unaffected. With
+/// [`ACK_COALESCE_PKTS`] this is a deliberate RFC 9000 §13.2.2 deviation —
+/// fewer ACKs than one-per-two during bursts, bounded by the delay.
+const ACK_COALESCE_DELAY: Duration = Duration::from_micros(200);
+/// An ACK may ride on upstream data, so nothing is held back while an
+/// application command arrived within this window (request/response,
+/// uploads).
+const ACK_COALESCE_APP_QUIET: Duration = Duration::from_millis(1);
+/// A `Sleep` cannot be disarmed, so a hold that ends early parks
+/// `ack_timer` this far out instead of leaving the old deadline armed —
+/// armed it would fire a wakeup the `ack_since.is_some()` arm guard just
+/// discards, an empty loop iteration per hold. The next hold re-arms it.
+const ACK_TIMER_PARKED: Duration = Duration::from_secs(86400);
+
+/// The ACK-coalescing thresholds a [`State`] runs with — a parameter rather
+/// than the raw constants so a test can pin them: `driver_tests`'s download
+/// test holds `delay` open for a whole transfer, leaving [`ACK_COALESCE_PKTS`]
+/// the only hold-ender and the measured ACK ratio independent of how fast
+/// the runner's timer is. Production always takes `Self::default()`.
+pub(crate) struct AckCoalesce {
+    pkts: u32,
+    delay: Duration,
+}
+
+impl Default for AckCoalesce {
+    fn default() -> Self {
+        Self {
+            pkts: ACK_COALESCE_PKTS,
+            delay: ACK_COALESCE_DELAY,
+        }
+    }
+}
+
 /// Largest payload chunk handed to a stream's reader in one channel item;
 /// with [`STREAM_READ_CHANNEL_CAP`] it bounds what a slow reader holds.
 const READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -182,10 +229,81 @@ impl Drop for StreamState {
     }
 }
 
+/// The driver's datagram transport.
+///
+/// `Raw` is the direct path: an *unconnected* bound socket so port hopping
+/// can retarget each send and received datagrams report their real source.
+/// `Io` is an injected connected endpoint — a `dialer-proxy` front UDP
+/// association bridged by `PacketConnSocket` — whose peer is implicit:
+/// `send` ignores `dest`, `recv` reports the association's bound peer, and
+/// there is nothing for `HopState` to hop (the parser clears `ports` /
+/// `hop_interval` for an injected dialer; [`spawn`] also skips `HopState`
+/// construction on this arm).
+pub(crate) enum DriverSocket {
+    Raw(UdpSocket),
+    Io {
+        io: Box<dyn SocketIo>,
+        /// The address quiche sees as this path's peer — the association's
+        /// `UdpTarget` (or a locally-resolved cosmetic stand-in for a
+        /// `Name` target). Received datagrams report it as `from`.
+        peer: SocketAddr,
+    },
+}
+
+impl DriverSocket {
+    /// Await one datagram. `Raw` reports the real source; `Io` reports the
+    /// association's bound peer — its reads are connected-mode and carry
+    /// no source address.
+    async fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Raw(socket) => socket.recv_from(buf).await,
+            Self::Io { io, peer } => {
+                let mut rb = ReadBuf::new(buf);
+                std::future::poll_fn(|cx| io.poll_recv(cx, &mut rb)).await?;
+                Ok((rb.filled().len(), *peer))
+            }
+        }
+    }
+
+    /// Non-blocking companion to [`Self::recv_from`], for the drain pass
+    /// after the select arm's awaited read. `Ok(None)` ends the batch.
+    fn try_recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+        match self {
+            Self::Raw(socket) => match socket.try_recv_from(buf) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            },
+            Self::Io { io, peer } => {
+                // The noop-waker contract this relies on — the enclosing
+                // select re-polls `poll_recv` on its next wakeup — lives
+                // on `try_poll_recv_once`.
+                try_poll_recv_once(&mut **io, buf).map(|o| o.map(|n| (n, *peer)))
+            }
+        }
+    }
+
+    /// One datagram out. `Io` ignores `dest` — the endpoint is bound to the
+    /// association's peer, so `debug_assert` it matches what quiche asked
+    /// for rather than silently routing elsewhere.
+    async fn send_to(&mut self, buf: &[u8], dest: SocketAddr) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(socket) => socket.send_to(buf, dest).await,
+            Self::Io { io, peer } => {
+                debug_assert_eq!(
+                    *peer, dest,
+                    "injected endpoint must only send to its bound peer"
+                );
+                std::future::poll_fn(|cx| io.poll_send(cx, buf)).await
+            }
+        }
+    }
+}
+
 /// Driver state that is NOT the `quiche::Connection`, so helpers can borrow it
 /// alongside `&mut conn`.
 struct State {
-    socket: UdpSocket,
+    socket: DriverSocket,
     local: SocketAddr,
     obfs: Option<Obfs>,
     hop: Option<HopState>,
@@ -197,6 +315,12 @@ struct State {
     udp_sessions: HashMap<u32, mpsc::Sender<UdpMessage>>,
     next_udp_session_id: u32,
     next_packet_id: u16,
+    /// Datagrams dropped on this connection's UDP path — send-side
+    /// backpressure, encode/queue failures and full per-session
+    /// queues. Per connection, per [`note_drop`]'s scoping rule.
+    dropped_udp: AtomicU64,
+    /// ACK-coalescing thresholds — see [`AckCoalesce`].
+    coalesce: AckCoalesce,
     closed: Arc<AtomicBool>,
 }
 
@@ -209,21 +333,29 @@ struct AuthCtx {
 /// Resolves once authentication succeeds, returning a live handle.
 pub(crate) async fn spawn(
     cfg: &Config,
-    socket: UdpSocket,
+    socket: DriverSocket,
     local: SocketAddr,
     peer: SocketAddr,
     conn: quiche::Connection,
+    coalesce: AckCoalesce,
 ) -> Result<ConnHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let read_notify = Arc::new(Notify::new());
     let closed = Arc::new(AtomicBool::new(false));
     let obfs = cfg.obfs.as_ref().map(Obfs::new);
-    let hop = HopState::new(
-        peer,
-        &cfg.hop_ports,
-        cfg.hop_interval_min_secs,
-        cfg.hop_interval_max_secs,
-    )?;
+    let hop = match &socket {
+        // An injected connected endpoint is bound to one front association —
+        // there is no second port to hop to. The parser already clears
+        // `ports`/`hop_interval` when a proxy dialer is present; skipping
+        // `HopState` here keeps an unthreaded config harmless anyway.
+        DriverSocket::Io { .. } => None,
+        DriverSocket::Raw(_) => HopState::new(
+            peer,
+            &cfg.hop_ports,
+            cfg.hop_interval_min_secs,
+            cfg.hop_interval_max_secs,
+        )?,
+    };
 
     let state = State {
         socket,
@@ -238,6 +370,8 @@ pub(crate) async fn spawn(
         udp_sessions: HashMap::new(),
         next_udp_session_id: 0,
         next_packet_id: 0,
+        dropped_udp: AtomicU64::new(0),
+        coalesce,
         closed: Arc::clone(&closed),
     };
 
@@ -276,7 +410,11 @@ async fn run(
     // Scratch for received datagrams, stream reads and QUIC datagrams in
     // turn; it holds any UDP payload.
     let mut buf = vec![0u8; 65535];
-    let mut send_buf = vec![0u8; 1500];
+    // Exactly the send cap: a larger cap with a smaller buffer would emit
+    // unvalidated sizes and starve PMTUD probes — which are themselves
+    // capped at the send cap (quiche's maximum_supported_mtu is the min
+    // of it and the advertised max_udp_payload_size), so the cap suffices.
+    let mut send_buf = vec![0u8; super::tls::MAX_SEND_UDP_PAYLOAD];
     let mut keep_alive = tokio::time::interval_at(
         tokio::time::Instant::now() + KEEP_ALIVE_INTERVAL,
         KEEP_ALIVE_INTERVAL,
@@ -287,6 +425,17 @@ async fn run(
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
     let mut armed = None;
+    // ACK coalescing: datagrams received (and when the first arrived) since
+    // the last flush, and its own deadline timer. The timer is load-bearing:
+    // quiche keeps no delayed-ACK timer of its own — an ACK rides on whatever
+    // the next `send()` emits — so without it a lone datagram's ACK would
+    // leave only when the peer's next PTO probe woke the driver.
+    let mut ack_pending: u32 = 0;
+    let mut ack_since: Option<tokio::time::Instant> = None;
+    let ack_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(ack_timer);
+    // `None` means no application command yet — the app counts as quiet.
+    let mut last_app_cmd: Option<tokio::time::Instant> = None;
 
     if let Err(e) = flush_send(&mut st, &mut conn, &mut send_buf).await {
         // `Io` carries the socket errno through `hy2_error` →
@@ -306,14 +455,30 @@ async fn run(
             }
             armed = deadline;
         }
+        let mut received = 0u32;
+        let mut woke_on_cmd = false;
+        let mut woke_on_notify = false;
         tokio::select! {
-            r = st.socket.readable() => {
-                if let Err(e) = r.and_then(|()| recv_batch(&mut st, &mut conn, &mut buf)) {
-                    fail(&mut ready_tx, &mut st, Error::Io(e));
-                    break;
+            r = st.socket.recv_from(&mut buf) => {
+                match r {
+                    Ok((n, from)) => {
+                        received = accept(&mut st, &mut conn, &mut buf[..n], from);
+                        match recv_batch(&mut st, &mut conn, &mut buf) {
+                            Ok(more) => received += more,
+                            Err(e) => {
+                                fail(&mut ready_tx, &mut st, Error::Io(e));
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        fail(&mut ready_tx, &mut st, Error::Io(e));
+                        break;
+                    }
                 }
             }
             maybe = st.cmd_rx.recv() => {
+                woke_on_cmd = true;
                 match maybe {
                     Some(cmd) => {
                         handle_cmd(&mut st, &mut conn, cmd);
@@ -329,7 +494,8 @@ async fn run(
                 armed = None;
                 conn.on_timeout();
             }
-            _ = st.read_notify.notified() => {}
+            () = &mut ack_timer, if ack_since.is_some() => {}
+            _ = st.read_notify.notified() => { woke_on_notify = true; }
             _ = keep_alive.tick(), if auth_done => {
                 let _ = conn.send_ack_eliciting();
             }
@@ -365,13 +531,65 @@ async fn run(
             }
         }
 
-        cleanup_streams(&mut st, &mut conn);
+        // A wakeup that explicitly queued outbound frames — STREAM data/FIN,
+        // RESET or STOP_SENDING — must not wait on the coalescing deadline.
+        // (Frames quiche queues internally still can — they wait at most the
+        // delay below, plus the OS timer tick.)
+        let mut queued = cleanup_streams(&mut st, &mut conn);
+        // Payload this wakeup pulled out of quiche for the app — stream
+        // bytes/FIN or a QUIC datagram — is the only receive work that may
+        // feed a hold: pure ACK-only packets owe no ACK, so a wakeup that
+        // delivers none ends a hold instead of feeding it, and an
+        // upload's inbound ACK stream never delays its own stream data
+        // behind the deadline.
+        let mut delivered = false;
         if auth_done {
-            pump_reads(&mut st, &mut conn, &mut buf);
-            pump_datagrams(&mut st, &mut conn, &mut buf);
+            delivered |= pump_reads(&mut st, &mut conn, &mut buf);
+            delivered |= pump_datagrams(&mut st, &mut conn, &mut buf);
         }
-        pump_writes(&mut st, &mut conn);
-        cleanup_streams(&mut st, &mut conn);
+        queued |= pump_writes(&mut st, &mut conn);
+        queued |= cleanup_streams(&mut st, &mut conn);
+
+        // Only a payload-delivering or read-notify wakeup may skip the
+        // flush, and only while it queued nothing explicitly; commands,
+        // quiche's timer, keep-alive, a closed or draining connection and
+        // the coalescing deadline always send. The hold is bounded
+        // regardless: a skipped flush may still carry flow-control frames
+        // quiche queued internally — they wait at most `coalesce.delay`
+        // plus the OS timer tick (see [`ACK_COALESCE_DELAY`]).
+        let now = tokio::time::Instant::now();
+        if woke_on_cmd {
+            last_app_cmd = Some(now);
+        }
+        if auth_done && last_app_cmd.is_none_or(|t| now.duration_since(t) >= ACK_COALESCE_APP_QUIET)
+        {
+            let delivered_payload = received > 0 && delivered;
+            if delivered_payload {
+                ack_pending += received;
+                if ack_since.is_none() {
+                    ack_since = Some(now);
+                    ack_timer.as_mut().reset(now + st.coalesce.delay);
+                }
+            }
+            if let Some(since) = ack_since {
+                if (delivered_payload || woke_on_notify)
+                    && !queued
+                    && !conn.is_closed()
+                    && !conn.is_draining()
+                    && ack_pending < st.coalesce.pkts
+                    && now.duration_since(since) < st.coalesce.delay
+                {
+                    continue;
+                }
+            }
+        }
+        ack_pending = 0;
+        if ack_since.take().is_some() {
+            // Park the timer with its flag — see [`ACK_TIMER_PARKED`].
+            ack_timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + ACK_TIMER_PARKED);
+        }
 
         if let Err(e) = flush_send(&mut st, &mut conn, &mut send_buf).await {
             tracing::debug!("hysteria2 quiche send failed: {e}");
@@ -462,7 +680,12 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
     }
 }
 
-fn pump_writes(st: &mut State, conn: &mut quiche::Connection) {
+/// Returns `true` when a frame was queued into quiche's send buffer — the
+/// wakeup's flush is then not ACK-only and must not be held back. A
+/// `stream_shutdown` that reports `Ok` without queueing counts too; that
+/// errs toward an early flush — the safe direction.
+fn pump_writes(st: &mut State, conn: &mut quiche::Connection) -> bool {
+    let mut queued = false;
     for (&id, s) in &mut st.streams {
         // Do NOT pre-check `stream_capacity`: a stream is not created until the
         // first `stream_send`, and capacity on an unopened stream is 0. Send
@@ -472,6 +695,7 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection) {
             match conn.stream_send(id, &chunk.data[chunk.offset..], false) {
                 Ok(0) | Err(quiche::Error::Done | quiche::Error::StreamLimit) => break,
                 Ok(w) => {
+                    queued = true;
                     chunk.offset += w;
                     if chunk.offset == chunk.data.len() {
                         s.out_buf.pop_front();
@@ -483,8 +707,8 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection) {
                         std::io::ErrorKind::BrokenPipe,
                         Error::Quic(format!("stream send: {e}")),
                     );
-                    let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, 0);
-                    let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, 0);
+                    queued |= conn.stream_shutdown(id, quiche::Shutdown::Read, 0).is_ok();
+                    queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
                     break;
                 }
             }
@@ -495,7 +719,10 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection) {
         if s.out_buf.is_empty() && s.shutdown.load(Ordering::Acquire) && !s.out_fin_sent {
             match conn.stream_send(id, &[], true) {
                 Err(quiche::Error::Done | quiche::Error::StreamLimit) => {}
-                Ok(_) => s.out_fin_sent = true,
+                Ok(_) => {
+                    s.out_fin_sent = true;
+                    queued = true;
+                }
                 Err(e) => s.fail(
                     std::io::ErrorKind::BrokenPipe,
                     Error::Quic(format!("stream finish: {e}")),
@@ -504,9 +731,15 @@ fn pump_writes(st: &mut State, conn: &mut quiche::Connection) {
         }
         let _ = flush_pending(s);
     }
+    queued
 }
 
-fn pump_reads(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) {
+/// Returns `true` when the wakeup moved stream payload — bytes or a FIN —
+/// out of quiche: the only inbound work that owes the peer an ACK worth
+/// coalescing. Draining unclaimed streams does not count — no reader ever
+/// sees those bytes.
+fn pump_reads(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) -> bool {
+    let mut delivered = false;
     for s in st.streams.values_mut() {
         let _ = flush_pending(s);
     }
@@ -520,6 +753,7 @@ fn pump_reads(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) {
             loop {
                 match conn.stream_recv(id, buf) {
                     Ok((n, fin)) => {
+                        delivered |= n > 0 || fin;
                         if n > 0 {
                             ingest(s, &buf[..n]);
                         }
@@ -562,6 +796,7 @@ fn pump_reads(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) {
             }
         }
     }
+    delivered
 }
 
 /// Feed received stream bytes into a proxy stream, parsing the hysteria2 TCP
@@ -620,8 +855,14 @@ fn flush_pending(s: &mut StreamState) -> bool {
     true
 }
 
-fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) {
+/// Returns `true` when the wakeup carried QUIC datagram payload —
+/// [`pump_reads`]'s sibling for the ACK-coalescing rule.
+fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) -> bool {
+    let mut delivered = false;
     while let Ok(n) = conn.dgram_recv(buf) {
+        // Ahead of decode on purpose: even an undecodable datagram is
+        // payload the peer sent and owes an ACK all the same.
+        delivered = true;
         tracing::trace!(bytes = n, "hysteria2 received QUIC datagram");
         match proto::decode_udp_message(&buf[..n]) {
             Ok(msg) => {
@@ -632,13 +873,23 @@ fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8])
                     frag_count = msg.frag_count,
                     "hysteria2 decoded UDP fragment"
                 );
-                if let Some(tx) = st.udp_sessions.get(&msg.session_id) {
-                    let _ = tx.try_send(msg);
+                match st.udp_sessions.get(&msg.session_id) {
+                    Some(tx) => match tx.try_send(msg) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            note_drop(&st.dropped_udp, "session queue full");
+                        }
+                        Err(TrySendError::Closed(_)) => note_drop(&st.dropped_udp, "session gone"),
+                    },
+                    // A datagram routed to a session already unregistered
+                    // (or never known): per-datagram junk, counted.
+                    None => note_drop(&st.dropped_udp, "unknown UDP session"),
                 }
             }
-            Err(e) => tracing::debug!("dropping malformed hysteria2 UDP datagram: {e}"),
+            Err(e) => note_drop(&st.dropped_udp, format_args!("decode UDP message: {e}")),
         }
     }
+    delivered
 }
 
 fn send_udp(
@@ -656,10 +907,21 @@ fn send_udp(
         "hysteria2 sending UDP packet"
     );
     let Ok(header) = proto::udp_header_len(addr) else {
+        note_drop(&st.dropped_udp, "unencodable UDP address");
         return;
     };
     let payload_limit = max.saturating_sub(header);
     if payload_limit == 0 {
+        // `dgram_max_writable_len` is the frame bound — packet cap minus
+        // header/crypto overhead, clamped to the peer's DATAGRAM frame
+        // size; `None` means the peer never advertised DATAGRAM at all.
+        // Zero left means the hysteria2 address header alone meets the
+        // bound. Queue depth is NOT read here: a full send queue fails
+        // at `dgram_send` below, counted as `dgram_send: Done`.
+        note_drop(
+            &st.dropped_udp,
+            "datagrams unnegotiated or header over limit",
+        );
         return;
     }
     let packet_id = st.next_packet_id;
@@ -667,6 +929,7 @@ fn send_udp(
 
     if data.len() <= payload_limit {
         send_one_udp(
+            &st.dropped_udp,
             conn,
             &UdpMessage {
                 session_id,
@@ -681,10 +944,12 @@ fn send_udp(
     }
     let frag_count = data.len().div_ceil(payload_limit);
     if frag_count > u8::MAX as usize {
+        note_drop(&st.dropped_udp, "fragment count overflow");
         return;
     }
     for (i, chunk) in data.chunks(payload_limit).enumerate() {
-        send_one_udp(
+        if !send_one_udp(
+            &st.dropped_udp,
             conn,
             &UdpMessage {
                 session_id,
@@ -694,19 +959,38 @@ fn send_udp(
                 addr: addr.to_string(),
                 data: chunk.to_vec(),
             },
-        );
-    }
-}
-
-fn send_one_udp(conn: &mut quiche::Connection, msg: &UdpMessage) {
-    if let Ok(encoded) = proto::encode_udp_message(msg) {
-        if let Err(e) = conn.dgram_send(&encoded) {
-            tracing::debug!("hysteria2 could not queue UDP datagram: {e}");
+        ) {
+            // Later fragments meet the same queue state — the datagram
+            // is already incomplete, so stop spending encode and count
+            // passes on it.
+            break;
         }
     }
 }
 
-fn cleanup_streams(st: &mut State, conn: &mut quiche::Connection) {
+/// Queue one encoded datagram; `false` means it was dropped and the
+/// caller's fragment loop should give up on the datagram.
+fn send_one_udp(dropped: &AtomicU64, conn: &mut quiche::Connection, msg: &UdpMessage) -> bool {
+    match proto::encode_udp_message(msg) {
+        Ok(encoded) => {
+            if let Err(e) = conn.dgram_send(&encoded) {
+                note_drop(dropped, format_args!("dgram_send: {e}"));
+                return false;
+            }
+        }
+        Err(e) => {
+            note_drop(dropped, format_args!("dgram encode: {e}"));
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when a RESET_STREAM/STOP_SENDING was queued into quiche —
+/// same flush rule as [`pump_writes`]. Read-direction `stream_shutdown` may
+/// report `Ok` without queueing; that errs toward an early flush — the safe
+/// direction.
+fn cleanup_streams(st: &mut State, conn: &mut quiche::Connection) -> bool {
     let done: Vec<u64> = st
         .streams
         .iter()
@@ -717,14 +1001,16 @@ fn cleanup_streams(st: &mut State, conn: &mut quiche::Connection) {
         })
         .map(|(&id, _)| id)
         .collect();
+    let mut queued = false;
     for id in done {
         if let Some(s) = st.streams.remove(&id) {
             if !s.shutdown.load(Ordering::Acquire) || s.failure.is_some() {
-                let _ = conn.stream_shutdown(id, quiche::Shutdown::Write, 0);
+                queued |= conn.stream_shutdown(id, quiche::Shutdown::Write, 0).is_ok();
             }
         }
-        let _ = conn.stream_shutdown(id, quiche::Shutdown::Read, 0);
+        queued |= conn.stream_shutdown(id, quiche::Shutdown::Read, 0).is_ok();
     }
+    queued
 }
 
 /// Drain quiche's send queue to the socket, applying obfs and port-hopping.
@@ -764,33 +1050,46 @@ async fn flush_send(
     }
 }
 
-/// Feed the datagrams queued on the socket to quiche, at most
-/// [`RECV_BATCH`] of them, undoing obfs and port-hopping.
+/// Drain the datagrams still queued on the socket after the select arm's
+/// awaited read — at most [`RECV_BATCH`] per wakeup, undoing obfs and
+/// port-hopping. Returns how many datagrams quiche accepted — obfs rejects
+/// and packets `conn.recv` refuses owe no ACK, so they don't count toward
+/// coalescing.
 fn recv_batch(
     st: &mut State,
     conn: &mut quiche::Connection,
     buf: &mut [u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<u32> {
+    let mut received = 0;
     for _ in 0..RECV_BATCH {
-        let (n, from) = match st.socket.try_recv_from(buf) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) => return Err(e),
+        let Some((n, from)) = st.socket.try_recv_from(buf)? else {
+            return Ok(received);
         };
-        let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
-        let info = quiche::RecvInfo { from, to: st.local };
-        let received = match st.obfs.as_mut() {
-            Some(obfs) => match obfs.decode(&buf[..n], from) {
-                Some(mut dgram) => conn.recv(&mut dgram, info),
-                None => continue,
-            },
-            None => conn.recv(&mut buf[..n], info),
-        };
-        if let Err(e) = received {
+        received += accept(st, conn, &mut buf[..n], from);
+    }
+    Ok(received)
+}
+
+/// Feed one received datagram to quiche, undoing obfs and port-hopping.
+/// Returns 1 when quiche accepted it (counts toward ACK coalescing), 0 when
+/// the datagram was rejected.
+fn accept(st: &mut State, conn: &mut quiche::Connection, pkt: &mut [u8], from: SocketAddr) -> u32 {
+    let from = st.hop.as_ref().map_or(from, |h| h.normalize_source(from));
+    let info = quiche::RecvInfo { from, to: st.local };
+    let accepted = match st.obfs.as_mut() {
+        Some(obfs) => match obfs.decode(pkt, from) {
+            Some(mut dgram) => conn.recv(&mut dgram, info),
+            None => return 0,
+        },
+        None => conn.recv(pkt, info),
+    };
+    match accepted {
+        Ok(_) => 1,
+        Err(e) => {
             tracing::debug!("hysteria2 could not receive QUIC packet: {e}");
+            0
         }
     }
-    Ok(())
 }
 
 fn fail(ready_tx: &mut Option<oneshot::Sender<Result<bool>>>, _st: &mut State, err: Error) {
