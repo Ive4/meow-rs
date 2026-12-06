@@ -393,6 +393,31 @@ Server-side / unsupported options (`certificate`, `private-key`, `ech-opts`, `cw
 
 ---
 
+## TUIC — `tuic`
+
+TUIC v4 uses `token`. TUIC v5 uses `uuid` and `password` together. Both
+versions carry TCP and UDP over QUIC and use the same outbound configuration.
+
+```yaml
+proxies:
+  - name: tuic-v5
+    type: tuic
+    server: proxy.example.com
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    password: replace-me
+    udp-relay-mode: native
+```
+
+- `udp-relay-mode: native` sends QUIC datagrams. V5 can fragment packets that exceed a single datagram. Use `quic` for UDP packets carried by QUIC streams.
+- `ip` sets the dial address. `sni` sets the TLS server name and defaults to `server`. `name-cert-verify` sets the certificate identity when it differs from the SNI. `disable-sni` omits the extension and keeps the configured certificate checks.
+- TLS uses the trusted CA bundle by default. `fingerprint` pins the leaf certificate's SHA-256 digest. `skip-cert-verify` disables CA verification when the fingerprint is absent. ALPN defaults to `h3`.
+- `dialer-proxy` carries the QUIC socket through the named front's UDP relay. `congestion-controller` accepts `cubic`, `new_reno`, or `bbr`.
+
+Each TCP connection or UDP session opens a fresh QUIC connection. `reduce-rtt: true`
+logs a warning and uses a full handshake. Configuration validation rejects the
+separate `udp-over-stream` extension, ECH, client certificates, and custom BBR profiles.
+
 ## Snell — `snell`
 
 | Field | Type | Required | Default | Notes |

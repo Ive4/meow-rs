@@ -463,7 +463,12 @@ impl ProxyDialer {
     }
 }
 
-#[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+#[cfg(any(
+    feature = "kcptun",
+    feature = "hysteria2",
+    feature = "trusttunnel-h3",
+    feature = "tuic"
+))]
 mod packet_conn_socket {
     //! `SocketIo` over a front proxy's UDP relay — the `dialer-proxy`
     //! counterpart of `DirectDialer`'s raw `UdpSocket`. `ProxyPacketConn`
@@ -904,7 +909,12 @@ mod packet_conn_socket {
     }
 }
 
-#[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+#[cfg(any(
+    feature = "kcptun",
+    feature = "hysteria2",
+    feature = "trusttunnel-h3",
+    feature = "tuic"
+))]
 pub(crate) use packet_conn_socket::PacketConnSocket;
 
 /// Add the front hop of a `dialer-proxy` dial to the current connection's

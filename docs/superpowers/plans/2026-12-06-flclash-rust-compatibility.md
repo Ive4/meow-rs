@@ -81,14 +81,14 @@
 
 ### Task 5: TUIC 出站
 
-**Files:** crates/meow-proxy/src/tuic.rs、crates/meow-proxy/Cargo.toml、crates/meow-config/src/proxy_parser.rs、crates/meow-app/tests/tuic_outbound.rs。
+**Files:** `crates/meow-proxy/src/tuic.rs`、`crates/meow-proxy/src/tuic/`、`crates/meow-proxy/src/quic_tls.rs`、`crates/meow-proxy/src/hysteria2/tls.rs`、`crates/meow-proxy/src/dialer.rs`、`crates/meow-proxy/src/lib.rs`、`crates/meow-common/src/adapter_type.rs`、`crates/meow-config/src/proxy_parser.rs`、`crates/meow-app/tests/tuic_outbound.rs`、相关构建清单和出站文档。
 
 **Interfaces:** 按 ProxyAdapter 的 TCP 与 UDP 拨号接口注册 type: tuic。
 
 - [ ] **写失败用例。** 新增 tuic_outbound，验证 token v4 与 UUID/密码 v5，经独立固定版本对端 TCP 和 UDP 往返。验证错误鉴权、两种凭据冲突及 UDP relay 模式。
-- [ ] **执行 RED。** `cargo test --locked -p meow-app --test tuic_outbound`。基线拒绝 type: tuic。
+- [ ] **执行 RED。** 设置 `MEOW_TEST_MIHOMO_EXE` 为经校验的 v1.19.34 可执行文件，运行 `cargo test --locked -p meow-app --test tuic_outbound -- --include-ignored`。基线拒绝 `type: tuic`。
 - [ ] **实现。** 对照固定 Go 解析器和 adapter/outbound/tuic.go 实现协商、认证及 relay，验证配置后注册适配器并将功能纳入 Core 构建。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 meow-config 单元及相邻 QUIC 出站回归，核对发布构建特性。
+- [ ] **验证 GREEN 和回归。** 同一命令通过。四组 v4/v5 与 native/quic 组合均经本地 SOCKS5 入站和 Go 参考服务传输 TCP 与 UDP。运行 `meow-config` 库测试、Hysteria2 单元与集成测试，核对 `meow-app` 默认和最小构建特性。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(proxy): support TUIC v4 and v5` 并记录 `git rev-parse HEAD`。
 
 ### Task 6: ShadowsocksR 出站

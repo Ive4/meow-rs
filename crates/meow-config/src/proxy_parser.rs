@@ -170,7 +170,16 @@ impl WrappedProxy {
         config: &HashMap<String, serde_json::Value>,
         dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
     ) -> Self {
-        let host = config.get("server").and_then(serde_json::Value::as_str);
+        let endpoint_override = if self.adapter.adapter_type() == AdapterType::Tuic {
+            config
+                .get("ip")
+                .and_then(serde_json::Value::as_str)
+                .filter(|ip| !ip.is_empty())
+        } else {
+            None
+        };
+        let host =
+            endpoint_override.or_else(|| config.get("server").and_then(serde_json::Value::as_str));
         let port = config
             .get("port")
             .and_then(serde_json::Value::as_u64)
@@ -951,6 +960,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "socks5" => AdapterType::Socks5,
         "anytls" => AdapterType::Anytls,
         "hysteria2" => AdapterType::Hysteria2,
+        "tuic" => AdapterType::Tuic,
         "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
@@ -1417,6 +1427,13 @@ fn parse_proxy_adapter(
                 .with_node_dialer_opts(node_opts)
                 .dialing_through(config, dialer))
         }
+        #[cfg(feature = "tuic")]
+        "tuic" => {
+            let adapter = parse_tuic(name, config, dialer)?;
+            Ok(WrappedProxy::new(Box::new(adapter))
+                .with_node_dialer_opts(node_opts)
+                .dialing_through(config, dialer))
+        }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
@@ -1475,6 +1492,10 @@ fn parse_proxy_adapter(
         #[cfg(not(feature = "hysteria2"))]
         "hysteria2" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "hysteria2",
+        ))),
+        #[cfg(not(feature = "tuic"))]
+        "tuic" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "tuic",
         ))),
         #[cfg(not(feature = "vmess"))]
         "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -2575,6 +2596,169 @@ fn reject_unsupported_anytls_options(
 /// - unsupported security/transport options (mTLS, ECH, realm).
 ///
 /// upstream: `adapter/outbound/hysteria2.go`
+#[cfg(feature = "tuic")]
+fn parse_tuic(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
+) -> std::result::Result<meow_proxy::tuic::TuicAdapter, String> {
+    use meow_proxy::tuic::{Credentials, RelayMode, TuicAdapter, TuicOptions};
+    use std::time::Duration;
+
+    let string = |key: &str| -> std::result::Result<Option<String>, String> {
+        config
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("tuic[{name}]: {key} must be a string"))
+            })
+            .transpose()
+    };
+    let number =
+        |key: &str, default: u64, min: u64, max: u64| -> std::result::Result<u64, String> {
+            let Some(value) = config.get(key).filter(|value| !value.is_null()) else {
+                return Ok(default);
+            };
+            match value.as_u64() {
+                Some(0) if default != 0 => Ok(default),
+                Some(n) if (min..=max).contains(&n) => Ok(n),
+                _ => Err(format!(
+                    "tuic[{name}]: {key} must be an integer between {min} and {max}"
+                )),
+            }
+        };
+    let boolean = |key: &str| -> std::result::Result<bool, String> {
+        config
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map_or(Ok(false), |value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| format!("tuic[{name}]: {key} must be a boolean"))
+            })
+    };
+
+    let server = string("server")?
+        .filter(|s| !s.is_empty())
+        .ok_or("tuic: missing server")?;
+    let port = number("port", 0, 1, u64::from(u16::MAX))? as u16;
+    if port == 0 {
+        return Err("tuic: missing port".into());
+    }
+    let token = string("token")?.filter(|s| !s.is_empty());
+    let uuid = string("uuid")?.filter(|s| !s.is_empty());
+    let password = string("password")?.filter(|s| !s.is_empty());
+    let credentials = match (token, uuid, password) {
+        (Some(token), None, None) => Credentials::Token(token),
+        (Some(_), _, _) => {
+            return Err("tuic: v4 token and v5 uuid/password are mutually exclusive".into())
+        }
+        (None, Some(uuid), Some(password)) => Credentials::User {
+            uuid: parse_uuid(&uuid)?,
+            password,
+        },
+        (None, None, _) => {
+            return Err("tuic: configure a v4 token or a v5 uuid and password".into())
+        }
+        (None, _, None) => return Err("tuic: v5 requires a non-empty password".into()),
+    };
+    let packet_overhead = if matches!(&credentials, Credentials::Token(_)) {
+        27
+    } else {
+        29
+    };
+    let max_payload = number("max-udp-relay-packet-size", 1252, 1, u64::from(u16::MAX))?;
+    let max_datagram = number(
+        "max-datagram-frame-size",
+        max_payload + packet_overhead,
+        packet_overhead + 1,
+        u64::from(u16::MAX),
+    )?
+    .min(1400);
+    let relay = match string("udp-relay-mode")?.as_deref() {
+        None | Some("") | Some("native") => RelayMode::Native,
+        Some("quic") => RelayMode::Quic,
+        _ => return Err("tuic: udp-relay-mode must be native or quic".into()),
+    };
+    let ip = string("ip")?
+        .filter(|s| !s.is_empty())
+        .map(|ip| meow_common::metadata_ip_literal(&ip).ok_or("tuic: ip must be an IP address"))
+        .transpose()?;
+    let alpn = match config.get("alpn").filter(|value| !value.is_null()) {
+        None => vec!["h3".into()],
+        Some(list) => list
+            .as_array()
+            .filter(|list| !list.is_empty())
+            .ok_or("tuic: alpn must be a non-empty list")?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .filter(|protocol| (1..=255).contains(&protocol.len()))
+                    .map(str::to_string)
+                    .ok_or("tuic: each ALPN protocol must be 1 to 255 bytes")
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+    };
+
+    if boolean("udp-over-stream")? {
+        return Err("tuic: mihomo's udp-over-stream extension is unavailable; use udp-relay-mode: quic for TUIC stream relay".into());
+    }
+    for key in ["certificate", "private-key", "bbr-profile"] {
+        if string(key)?
+            .is_some_and(|value| !value.is_empty() && (key != "bbr-profile" || value != "standard"))
+        {
+            return Err(format!(
+                "tuic[{name}]: mihomo's {key} option is unavailable"
+            ));
+        }
+    }
+    if config
+        .get("ech-opts")
+        .and_then(|value| value.get("enable"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err("tuic: mihomo's ech-opts is unavailable".into());
+    }
+    if boolean("reduce-rtt")? {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!("TUIC reduce-rtt uses a full QUIC handshake"));
+    }
+    let window = number("cwnd", 0, 0, 4096)? as usize;
+    let options = TuicOptions {
+        name: name.into(),
+        server,
+        port,
+        ip,
+        sni: string("sni")?.filter(|name| !name.is_empty()),
+        disable_sni: boolean("disable-sni")?,
+        name_cert_verify: string("name-cert-verify")?.filter(|name| !name.is_empty()),
+        skip_cert_verify: boolean("skip-cert-verify")?,
+        fingerprint: string("fingerprint")?.unwrap_or_default(),
+        alpn,
+        credentials,
+        relay,
+        request_timeout: Duration::from_millis(number("request-timeout", 8000, 1, 600_000)?),
+        heartbeat: Duration::from_millis(number("heartbeat-interval", 10_000, 1, 600_000)?),
+        fast_open: boolean("fast-open")?,
+        max_payload: (max_datagram - packet_overhead) as usize,
+        max_datagram: max_datagram as usize,
+        max_streams: number("max-open-streams", 100, 1, 4096)?,
+        stream_window: number("recv-window-conn", 1024 * 1024, 1, 64 * 1024 * 1024)?,
+        connection_window: number("recv-window", 8 * 1024 * 1024, 1, 64 * 1024 * 1024)?,
+        congestion: string("congestion-controller")?
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "cubic".into()),
+        congestion_window: (window > 0).then_some(window),
+        disable_mtu_discovery: boolean("disable-mtu-discovery")?,
+    };
+    TuicAdapter::new(options, Arc::clone(dialer)).map_err(|error| error.to_string())
+}
+
 #[cfg(feature = "hysteria2")]
 fn parse_hysteria2(
     name: &str,
@@ -5220,7 +5404,7 @@ fn parse_reality_short_id(s: &str) -> std::result::Result<Vec<u8>, String> {
 ///
 /// Accepts: `"b831381d-6324-4d53-ad4f-8cda48b30811"` or
 ///          `"b831381d63244d53ad4f8cda48b30811"`.
-#[cfg(feature = "vless")]
+#[cfg(any(feature = "vless", feature = "tuic"))]
 fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
