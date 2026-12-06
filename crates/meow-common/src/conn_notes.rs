@@ -22,6 +22,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::{AdapterType, ProxyAdapter};
 use parking_lot::Mutex;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::Serialize;
@@ -152,7 +153,7 @@ impl ConnNotes {
         self.len() == 0
     }
 
-    pub fn start_tcp_diagnostic(&self, host: &str) {
+    pub fn start_diagnostic(&self, host: &str) {
         self.0.lock().diagnostic = Some((
             host.into(),
             ConnectionDiagnostic {
@@ -172,14 +173,14 @@ impl ConnNotes {
             .map(|(_, data)| data.clone())
     }
 
-    pub fn record_tcp_policy(&self, policy: &str) {
+    pub fn record_policy(&self, policy: &str) {
         if let Some((_, diagnostic)) = &mut self.0.lock().diagnostic {
             diagnostic.policy = Some(policy.into());
             diagnostic.outcome = ConnectionOutcome::Dialing;
         }
     }
 
-    pub fn record_tcp_outcome(&self, outcome: ConnectionOutcome, outbound: Option<&str>) {
+    pub fn record_outcome(&self, outcome: ConnectionOutcome, outbound: Option<&str>) {
         if let Some((_, diagnostic)) = &mut self.0.lock().diagnostic {
             // Relay errors on a rejection's EOF stream do not change the decision.
             if matches!(diagnostic.outcome, ConnectionOutcome::Rejected) {
@@ -190,6 +191,35 @@ impl ConnNotes {
                 diagnostic.outbound = Some(outbound.into());
             }
         }
+    }
+
+    pub fn record_dial_outcome(&self, chosen: &dyn ProxyAdapter, connected: bool) {
+        let kind = chosen.adapter_type();
+        let outbound = (!matches!(
+            kind,
+            AdapterType::Selector
+                | AdapterType::Fallback
+                | AdapterType::UrlTest
+                | AdapterType::LoadBalance
+                | AdapterType::AppRoute
+                | AdapterType::Relay
+        ))
+        .then(|| chosen.name());
+        // REJECT can return a discarded stream or packet conn successfully.
+        let outcome = if matches!(
+            kind,
+            AdapterType::Reject
+                | AdapterType::RejectDrop
+                | AdapterType::Pass
+                | AdapterType::PassRule
+        ) {
+            ConnectionOutcome::Rejected
+        } else if connected {
+            ConnectionOutcome::Connected
+        } else {
+            ConnectionOutcome::DialFailed
+        };
+        self.record_outcome(outcome, outbound);
     }
 
     /// Keep the answer returned to this flow, including after a joined lookup.
@@ -433,7 +463,7 @@ mod tests {
         let second = ConnNotes::new();
         let record = |notes: ConnNotes, ip: IpAddr| {
             ConnNotes::scope(Some(notes), async move {
-                with_current(|notes| notes.start_tcp_diagnostic("example.test"));
+                with_current(|notes| notes.start_diagnostic("example.test"));
                 tokio::task::yield_now().await;
                 with_current(|notes| {
                     notes.record_destination_dns("Example.Test.", &Ok(Some(vec![ip; 20])));

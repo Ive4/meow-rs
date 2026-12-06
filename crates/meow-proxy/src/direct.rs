@@ -371,6 +371,11 @@ impl ProxyPacketConn for DirectPacketConn {
         })
     }
 
+    fn local_udp_reply_source(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        self.reply_as
+            .or_else(|| self.local_udp_destination(requested))
+    }
+
     /// A raw UDP socket — poll-capable by definition (one
     /// `poll_recv_from`/`poll_send[_to]` per datagram).
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {

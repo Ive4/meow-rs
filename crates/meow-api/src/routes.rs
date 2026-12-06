@@ -1233,7 +1233,7 @@ async fn close_connection(
 ) -> StatusCode {
     match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => {
-            state.tunnel.statistics().close_connection(uuid);
+            state.tunnel.close_connection(uuid);
             StatusCode::NO_CONTENT
         }
         Err(_) => StatusCode::BAD_REQUEST,
@@ -2270,7 +2270,7 @@ async fn flush_fakeip_cache(
 }
 
 async fn close_all_connections(State(state): State<Arc<AppState>>) -> StatusCode {
-    state.tunnel.statistics().close_all_connections();
+    state.tunnel.close_all_connections();
     StatusCode::NO_CONTENT
 }
 

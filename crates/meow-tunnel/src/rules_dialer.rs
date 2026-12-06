@@ -228,6 +228,10 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
                 .unwrap_or(self.peer),
         )
     }
+
+    fn local_udp_reply_source(&self, _requested: SocketAddr) -> Option<SocketAddr> {
+        Some(meow_common::canonical_socket_addr(self.peer))
+    }
 }
 
 /// mihomo's `IsL3Protocol` for the adapter that would terminate this dial:

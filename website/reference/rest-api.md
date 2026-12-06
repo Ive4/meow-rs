@@ -148,9 +148,13 @@ evicting the least recently written first.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/connections` | Snapshot: totals + per-connection `metadata`/`chains`/`rule`/`upload`/`download`/`start` (`metadata.dscp` is `0` when the inbound saw none) |
+| `GET` | `/connections` | HTTP snapshot or WebSocket updates with totals and per-flow metadata, rule, chain and payload counters for TCP and routed UDP. `metadata.dscp` is `0` when the inbound saw none. |
 | `DELETE` | `/connections` | Close all connections → 204 |
 | `DELETE` | `/connections/{id}` | Close one connection by UUID → 204 |
+
+UDP flows leave the list on close, idle expiration or a full configuration reload.
+`GET /connections/{id}` includes optional diagnostics and retains recent closed
+flows when `connection-notes: true` enabled recording for the flow.
 
 ## Config
 

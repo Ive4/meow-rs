@@ -1891,6 +1891,10 @@ impl ProxyPacketConn for CountedHopPacketConn {
         self.conn.local_udp_destination(requested)
     }
 
+    fn local_udp_reply_source(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        self.conn.local_udp_reply_source(requested)
+    }
+
     /// The counting wrapper keeps the inner conn's fast path *through
     /// itself*: handing out the inner handle would let a `PacketConnSocket`
     /// move datagrams the hop counters never see.

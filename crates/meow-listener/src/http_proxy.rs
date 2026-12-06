@@ -368,7 +368,7 @@ async fn handle_http_inner(
                         // pipelined request back, and marks the final response close.
                         remote.write_all(&rewritten).await.inspect_err(|_| {
                             conn_notes::with_current(|notes| {
-                                notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                                notes.record_outcome(ConnectionOutcome::RelayFailed, None);
                             });
                         })?;
                         let up = Arc::clone(_guard.counters());
@@ -428,7 +428,7 @@ async fn handle_http_inner(
                             Err(e) => {
                                 debug!("HTTP single-request relay error: {}", e);
                                 conn_notes::with_current(|notes| {
-                                    notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                                    notes.record_outcome(ConnectionOutcome::RelayFailed, None);
                                 });
                                 // A response head the proxy rejects (oversized,
                                 // malformed, invalid status line) aborts the relay
@@ -454,7 +454,7 @@ async fn handle_http_inner(
             .await;
         if result.is_none() {
             conn_notes::with_current(|notes| {
-                notes.record_tcp_outcome(ConnectionOutcome::Cancelled, None);
+                notes.record_outcome(ConnectionOutcome::Cancelled, None);
             });
         }
         result.unwrap_or(Ok(()))?;

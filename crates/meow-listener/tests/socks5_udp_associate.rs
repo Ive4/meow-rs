@@ -12,6 +12,7 @@ mod common;
 use common::direct_tunnel;
 use meow_common::Network;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{timeout, Duration};
@@ -68,7 +69,7 @@ async fn socks5_udp_associate_relays_to_echo_server() {
 
     let tunnel = direct_tunnel();
     tunnel.set_connection_notes(true);
-    let stats = tunnel.statistics().clone();
+    let stats = Arc::clone(tunnel.statistics());
     let association = tokio::spawn(async move {
         meow_listener::socks5::handle_socks5(
             &tunnel,
@@ -119,6 +120,12 @@ async fn socks5_udp_associate_relays_to_echo_server() {
     assert_eq!(src, echo_addr, "reply source must be the echo server");
 
     // Keep `client` alive until here so the association stays open.
+    let active = stats.active_connections();
+    assert_eq!(active.len(), 1);
+    let active = &active[0];
+    assert_eq!(active.metadata.network, Network::Udp);
+    assert_eq!(active.counters.upload_bytes(), 4);
+    assert_eq!(active.counters.download_bytes(), 4);
     assert!(stats.recently_closed().is_empty());
     drop(client);
     timeout(Duration::from_secs(2), association)
@@ -138,6 +145,8 @@ async fn socks5_udp_associate_relays_to_echo_server() {
     .expect("closed UDP relay in history");
     assert_eq!(closed.len(), 1);
     let info = &closed[0].info;
+    assert_eq!(stats.active_connection_count(), 0);
+    assert_eq!(info.id, active.id);
     assert_eq!(info.metadata.network, Network::Udp);
     assert_eq!(info.metadata.dst_ip, Some(echo_addr.ip()));
     assert_eq!(info.metadata.dst_port, echo_addr.port());

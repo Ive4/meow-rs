@@ -58,16 +58,11 @@
 //!   meow-tunnel's counted wrapper forwards the variant matchable and
 //!   counts no download bytes for the dropped datagram.
 //! * The reply-source domain rewrite keys on the conn's own answer to
-//!   `ProxyPacketConn::local_udp_destination` — locally-known evidence
-//!   of where the dial truly went. A connect()ed DIRECT/COMPATIBLE
-//!   socket answers its bound peer, so a rewrite fires exactly when the
-//!   reply comes from the peer the dial used (canonicalized on both
-//!   sides of the comparison inside `reply_source`); proxied and
-//!   remote-resolution paths answer `None` and their real sources go on
-//!   the wire unchanged. The pre-dial resolution is deliberately never
-//!   consulted: under `dns.direct-nameserver` a DIRECT outbound
-//!   re-resolves and connect()s elsewhere, and keying on it would pin
-//!   the domain onto replies nothing local can attribute.
+//!   `ProxyPacketConn::local_udp_reply_source` — locally-known evidence
+//!   for replies from the dialed peer. A connected DIRECT/COMPATIBLE
+//!   socket may report an alias for its bound peer. A rewrite fires
+//!   when the canonical reply source matches the canonical evidence.
+//!   Proxied and remote-resolution paths report the sources they receive.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -1015,17 +1010,10 @@ async fn run_xudp_flow(
             return;
         }
     };
-    // Reply-source rewrite evidence comes from the conn itself: a
-    // connect()ed raw socket answers its bound peer (the kernel only
-    // passes replies from there, so a match IS the dial), an unbound one
-    // the canonical write destination, and every proxied or synthetic
-    // conn answers None — no local evidence ties its replies to the dial,
-    // so their real sources go on the wire unchanged. The pre-dial
-    // resolution in `metadata.dst_ip` is never consulted: a DIRECT
-    // outbound under `dns.direct-nameserver` re-resolves and connect()s
-    // elsewhere, and keying on it would attribute those replies to a
-    // source nothing was sent to.
-    let dialed_ip = conn.local_udp_destination(dst_addr).map(|a| a.ip());
+    // A connected DIRECT socket may alias its replies to the address
+    // the inbound requested. Use the address this conn reports for the
+    // dialed peer so XUDP can restore the hostname from the request.
+    let expected_reply_ip = conn.local_udp_reply_source(dst_addr).map(|a| a.ip());
 
     // Reply reader, writer, flush watch and idle deadline — ALL polled
     // as plain futures inside THIS task: whichever ends first retires
@@ -1058,7 +1046,7 @@ async fn run_xudp_flow(
                 }
                 Err(_) => break,
             };
-            let wire_source = reply_source(&target, dialed_ip, src);
+            let wire_source = reply_source(&target, expected_reply_ip, src);
             // Reserve exactly the frame's bytes before allocating/copying
             // it; encoding first would pay the allocation while the meter
             // is already full.

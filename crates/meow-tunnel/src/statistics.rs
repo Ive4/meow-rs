@@ -360,7 +360,7 @@ impl ConnCounters {
         );
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.close_notify.notify_waiters();
     }
@@ -374,6 +374,10 @@ impl ConnCounters {
         if !self.closed.load(Ordering::Acquire) {
             notified.await;
         }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     pub fn upload_bytes(&self) -> Int {
@@ -966,13 +970,13 @@ impl Statistics {
         self.close_all_connections_counted();
     }
 
-    /// Request closure of all tracked TCP connections and remove their entries.
+    /// Request closure of all tracked connections and remove their entries.
     /// Returns the number of closure requests, not completed socket teardowns.
     pub fn close_all_connections_counted(&self) -> usize {
-        self.close_connections_counted_where(|_| true)
+        self.close_tracked_connections(false, |_| true)
     }
 
-    /// [`Self::close_all_connections_counted`] with a leaf filter: `should_close`
+    /// Close tracked TCP connections matching a leaf filter. `should_close`
     /// receives the connection's committed leaf name (`chains[0]`; `None` for
     /// entries that never resolved one) and returns whether it is closed.
     /// Surviving entries keep tracking untouched — used so `type: dns` leaf
@@ -982,12 +986,22 @@ impl Statistics {
         &self,
         should_close: impl Fn(Option<&str>) -> bool,
     ) -> usize {
+        self.close_tracked_connections(true, should_close)
+    }
+
+    fn close_tracked_connections(
+        &self,
+        tcp_only: bool,
+        should_close: impl Fn(Option<&str>) -> bool,
+    ) -> usize {
         let mut closed = 0;
         // Signal and remove under the same shard lock. A separate iteration
         // followed by clear could erase newly inserted, unsignalled entries.
         let mut noted = Vec::new();
         self.connections.retain(|_, info| {
-            if !should_close(info.chains.first().map(std::convert::AsRef::as_ref)) {
+            if (tcp_only && info.metadata.network != meow_common::Network::Tcp)
+                || !should_close(info.chains.first().map(std::convert::AsRef::as_ref))
+            {
                 return true;
             }
             info.counters.close();
@@ -1044,7 +1058,9 @@ impl ProxyTrafficSource for Statistics {
 impl traffic_ledger::Source for Statistics {
     fn settle(&self) {
         for entry in &self.connections {
-            entry.counters.settle_ledger();
+            if entry.metadata.network == meow_common::Network::Tcp {
+                entry.counters.settle_ledger();
+            }
         }
         if let Some(connections) = self.headless_connections.get() {
             for entry in connections {

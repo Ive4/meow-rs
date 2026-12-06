@@ -7,9 +7,7 @@ use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
 use meow_common::conn_note;
 use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
 use meow_common::traffic_ledger::Route;
-use meow_common::{
-    with_dial_timeout, AdapterType, Metadata, Proxy, ProxyAdapter, ProxyConn, WriteBytes,
-};
+use meow_common::{with_dial_timeout, Metadata, Proxy, ProxyAdapter, ProxyConn, WriteBytes};
 use smallvec::{smallvec, SmallVec};
 use smol_str::SmolStr;
 use std::sync::Arc;
@@ -319,7 +317,7 @@ impl<'a> TcpAdmission<'a> {
         rule_payload: SmolStr,
         adapter: &dyn ProxyAdapter,
     ) -> Option<ConnectionGuard<'a>> {
-        conn_notes::with_current(|notes| notes.record_tcp_policy(adapter.name()));
+        conn_notes::with_current(|notes| notes.record_policy(adapter.name()));
         let generation = self.inner.tcp_generation.read();
         if *generation != self.generation {
             drop(generation);
@@ -583,7 +581,7 @@ async fn route_inbound_tcp_scoped<C>(
                             );
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             conn_notes::with_current(|notes| {
-                                notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                                notes.record_outcome(ConnectionOutcome::RelayFailed, None);
                             });
                             return;
                         }
@@ -634,7 +632,7 @@ async fn route_inbound_tcp_scoped<C>(
                             );
                             conn_note!(Relay, "Ended with an error: {e}");
                             conn_notes::with_current(|notes| {
-                                notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                                notes.record_outcome(ConnectionOutcome::RelayFailed, None);
                             });
                         }
                     }
@@ -659,7 +657,7 @@ async fn route_inbound_tcp_scoped<C>(
     if outcome.is_none() {
         conn_note!(Connection, "Closed by the API or a config reload");
         conn_notes::with_current(|notes| {
-            notes.record_tcp_outcome(ConnectionOutcome::Cancelled, None);
+            notes.record_outcome(ConnectionOutcome::Cancelled, None);
         });
     }
 }
@@ -667,7 +665,7 @@ async fn route_inbound_tcp_scoped<C>(
 /// Prepare the metadata and start a diagnostic under the inbound's note scope.
 pub fn prepare_tcp_route(inner: &TunnelInner, metadata: &mut Metadata) -> bool {
     let verdict = inner.pre_handle_metadata(metadata);
-    conn_notes::with_current(|notes| notes.start_tcp_diagnostic(&metadata.host));
+    conn_notes::with_current(|notes| notes.start_diagnostic(&metadata.host));
     if matches!(verdict, crate::tunnel::PreHandleVerdict::Drop) {
         remember_tcp_route_failure(inner, metadata);
         return false;
@@ -678,7 +676,7 @@ pub fn prepare_tcp_route(inner: &TunnelInner, metadata: &mut Metadata) -> bool {
 /// File a failed attempt that never registered a live connection.
 pub fn remember_tcp_route_failure(inner: &TunnelInner, metadata: &Metadata) {
     conn_notes::with_current(|notes| {
-        notes.record_tcp_outcome(ConnectionOutcome::RouteFailed, None);
+        notes.record_outcome(ConnectionOutcome::RouteFailed, None);
         let _record = ConnectionGuard::track(
             &inner.stats,
             metadata.pure(),
@@ -706,32 +704,7 @@ pub async fn dial_routed_tcp(
         let chosen = pick
             .as_deref()
             .map_or(proxy, |member| member as &dyn ProxyAdapter);
-        let kind = chosen.adapter_type();
-        let outbound = (!matches!(
-            kind,
-            AdapterType::Selector
-                | AdapterType::Fallback
-                | AdapterType::UrlTest
-                | AdapterType::LoadBalance
-                | AdapterType::AppRoute
-                | AdapterType::Relay
-        ))
-        .then(|| chosen.name());
-        // A REJECT adapter can successfully return an EOF stream.
-        let outcome = if matches!(
-            kind,
-            AdapterType::Reject
-                | AdapterType::RejectDrop
-                | AdapterType::Pass
-                | AdapterType::PassRule
-        ) {
-            ConnectionOutcome::Rejected
-        } else if dial.is_ok() {
-            ConnectionOutcome::Connected
-        } else {
-            ConnectionOutcome::DialFailed
-        };
-        notes.record_tcp_outcome(outcome, outbound);
+        notes.record_dial_outcome(chosen, dial.is_ok());
     });
     (dial, pick)
 }

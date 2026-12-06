@@ -69,14 +69,14 @@
 
 ### Task 4: UDP 连接可见性
 
-**Files:** `crates/meow-tunnel/src/udp.rs`、`crates/meow-tunnel/src/tunnel.rs`、`crates/meow-tunnel/src/statistics.rs`、`crates/meow-api/src/routes.rs` 和 `crates/meow-api/tests/api_test.rs`。
+**Files:** `crates/meow-tunnel/src/{udp,tunnel,statistics,tcp,rules_dialer}.rs`、`crates/meow-common/src/{conn,conn_notes}.rs`、`crates/meow-api/{src/routes.rs,tests/api_test.rs}`、`crates/meow-listener/{src/http_proxy.rs,src/vless_xudp.rs,tests/socks5_udp_associate.rs}`、`crates/meow-proxy/src/{direct.rs,dialer.rs,group/dialer_proxy.rs}` 和 REST API 文档。
 
-**Interfaces:** 扩展 /connections 的现有连接标识、network、链路和流量字段，关闭仍使用 DELETE /connections/{id}。
+**Interfaces:** 通过 `GET /connections` 的 HTTP 和 WebSocket 返回已有连接字段。关闭使用 `DELETE /connections/{id}` 或 `DELETE /connections`。
 
 - [ ] **写失败用例。** 新增 udp_session_connection_lifecycle，用本地 UDP 回声验证会话 ID 和双向计数。断言关闭、过期和重载后旧会话消失，迟到清理不删同地址的新会话。验证连接列表和详情报告 UDP。
 - [ ] **执行 RED。** `cargo test -p meow-api --locked --test api_test udp_session_connection_lifecycle`。基线 /connections 缺少对应会话。
 - [ ] **实现。** 把登记、计数及关闭挂到现有 UDP 会话生成和撤销路径，清理以会话标识区分。复用 HTTP、WebSocket 和连接详情入口。
-- [ ] **验证 GREEN 和回归。** 同一命令通过，运行 meow-tunnel 单元和 API 连接回归。用实际 `meow` 的 SOCKS5 UDP 转发核对 REST 流量和清理。
+- [ ] **验证 GREEN 和回归。** 同一命令通过，运行 `meow-common`、`meow-tunnel`、`meow-api`、`meow-listener` 库测试，覆盖 SOCKS5 UDP、TCP HTTP 和默认发布配置中的 WireGuard、Shadowsocks、VLESS 入站回归。VLESS 用 `xudp_direct_nameserver_reply_rewrites_to_the_real_dial_peer` 锁定直连 DNS 改写时的 UDP 回包归属。用 `cargo build --locked -p meow-app --bin meow` 构建实际程序，经 SOCKS5 转发 UDP，核对 REST 列表、详情、WebSocket 和关闭后的重建。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(tunnel): track UDP connection lifecycle` 并记录 `git rev-parse HEAD`。
 
 ### Task 5: TUIC 出站

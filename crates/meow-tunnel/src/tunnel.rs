@@ -2413,7 +2413,8 @@ impl Tunnel {
     /// the old routing decision (including a decision delayed by DNS). New
     /// setup can capture the new generation only after publication completes.
     /// Returns closure requests for tracked TCP flows, not completed teardowns;
-    /// unregistered setups are rejected later and UDP sessions are unaffected.
+    /// unregistered TCP setups are rejected later. UDP sessions are flushed
+    /// after the new routing table is published.
     ///
     /// `dialer_registry` is the registry generation the build published
     /// `proxies` into; the new route table owns it so the map's `dialer-proxy`
@@ -2447,8 +2448,31 @@ impl Tunnel {
         ));
         let (old, closed) = self.install_routing(route, Some(&dns_leaves), mode);
         drop(old);
+        self.close_all_udp_sessions();
         info!("Routing configuration reloaded");
         closed
+    }
+
+    /// Close a tracked connection and evict a cancelled UDP NAT session.
+    pub fn close_connection(&self, id: uuid::Uuid) {
+        let stats = &self.inner.stats;
+        let udp = stats
+            .connections
+            .get(&id)
+            .is_some_and(|info| info.metadata.network == Network::Udp);
+        if stats.close_connection_if_active(id) && udp {
+            self.evict_closed_udp_sessions();
+        }
+    }
+
+    /// Cancel every tracked connection and remove the cancelled NAT sessions.
+    pub fn close_all_connections(&self) {
+        self.inner.stats.close_all_connections();
+        self.evict_closed_udp_sessions();
+    }
+
+    fn evict_closed_udp_sessions(&self) {
+        udp::close_udp_sessions_where(&self.inner.nat_table, |session| session.conn.is_closed());
     }
 
     /// Close every UDP session the tunnel can reach and return how many:
@@ -2457,17 +2481,15 @@ impl Tunnel {
     /// their own once signalled, including flows still dialling. Clients'
     /// next datagrams open fresh flows with fresh dials. Issue #695.
     pub fn close_all_udp_sessions(&self) -> usize {
-        let mut closed = 0;
-        self.inner.nat_table.retain(|_, session| {
-            let _ = session.conn.close();
-            closed += 1;
-            false
+        let mut generation = 0;
+        let listeners = self.inner.udp_flush.receiver_count();
+        self.inner.udp_flush.send_modify(|current| {
+            *current = current.checked_add(1).expect("UDP generation exhausted");
+            generation = *current;
         });
-        closed += self.inner.udp_flush.receiver_count();
-        self.inner
-            .udp_flush
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
-        closed
+        udp::close_udp_sessions_where(&self.inner.nat_table, |session| {
+            session.generation < generation
+        }) + listeners
     }
 
     /// Tear down every outbound session that may ride a socket created

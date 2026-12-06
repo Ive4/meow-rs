@@ -96,15 +96,19 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 
 #[async_trait::async_trait]
 pub trait ProxyPacketConn: Send + Sync {
-    /// Per-packet conns return the real wire source; bound conns may
-    /// report the bound remote or an unspecified address when the
-    /// underlying transport carries no source information. Consumers
-    /// filtering on the source must skip the check for unspecified
-    /// addresses or they would wedge bound conns.
+    /// Per-packet conns return the wire source. Bound conns may report
+    /// the bound remote, its inbound-facing alias, or an unspecified
+    /// address when the transport provides no source information. Source
+    /// filters skip unspecified addresses so bound conns can still reply.
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)>;
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize>;
     fn local_addr(&self) -> Result<SocketAddr>;
     fn close(&self) -> Result<()>;
+
+    /// Whether the owning tunnel has closed this UDP flow.
+    fn is_closed(&self) -> bool {
+        false
+    }
 
     /// This conn's synchronous-poll view, if it has one — a capability
     /// interface in the spirit of [`ProxyConn::tcp_stream`]: `Some` only
@@ -124,11 +128,10 @@ pub trait ProxyPacketConn: Send + Sync {
     }
 
     /// The peer a datagram written with `requested` as the write address
-    /// actually reaches through this conn — locally-known evidence for
-    /// reply-source attribution (a server inbound restoring a domain
-    /// target onto replies must key on where the dial truly went, not on
-    /// the pre-dial resolution: a DIRECT outbound under
-    /// `dns.direct-nameserver` re-resolves and `connect()`s elsewhere).
+    /// actually reaches through this conn. A DIRECT outbound under
+    /// `dns.direct-nameserver` may re-resolve and connect elsewhere.
+    /// Inbounds matching the address reported by [`Self::read_packet`]
+    /// use [`Self::local_udp_reply_source`].
     ///
     /// `Some` only where the answer is local fact: a `connect()`ed raw
     /// socket answers its bound peer; an unbound raw socket answers the
@@ -142,6 +145,13 @@ pub trait ProxyPacketConn: Send + Sync {
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
         let _ = requested;
         None
+    }
+
+    /// Source address [`Self::read_packet`] reports for replies from the
+    /// locally known destination. An inbound-facing alias may differ from
+    /// the socket's real peer. Transparent wrappers forward this answer.
+    fn local_udp_reply_source(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        self.local_udp_destination(requested)
     }
 }
 

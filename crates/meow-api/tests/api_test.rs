@@ -7647,6 +7647,169 @@ async fn rule_preview_preserves_fake_ip_routing() {
 }
 
 #[tokio::test]
+async fn udp_session_connection_lifecycle() {
+    use base64::Engine as _;
+    use meow_common::{ConnType, Metadata, Network};
+    use serde_json::json;
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::net::UdpSocket;
+    use tokio::time::{sleep, timeout};
+
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_ephemeral(RawConfig {
+        mode: Some("rule".into()),
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..RawConfig::default()
+    });
+    state.tunnel.set_connection_notes(true);
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = echo.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut buf = [0; 64];
+        loop {
+            let (n, source) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], source).await.unwrap();
+        }
+    });
+    let src: SocketAddr = "127.0.0.1:56952".parse().unwrap();
+    let exchange = |payload: &'static [u8]| {
+        let inner = Arc::clone(state.tunnel.inner());
+        async move {
+            let metadata = Metadata {
+                src_ip: Some(src.ip()),
+                src_port: src.port(),
+                dst_ip: Some(dst.ip()),
+                dst_port: dst.port(),
+                network: Network::Udp,
+                conn_type: ConnType::Socks5,
+                ..Default::default()
+            };
+            meow_tunnel::udp::handle_udp(&inner, payload, src, metadata).await;
+            let session = Arc::clone(inner.nat_table.get(&(src, dst)).unwrap().value());
+            let mut reply = [0; 64];
+            let (len, from) = timeout(Duration::from_secs(5), session.conn.read_packet(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, dst);
+            assert_eq!(&reply[..len], payload);
+            session
+        }
+    };
+    let app = create_router(Arc::clone(&state));
+    let call = |method: &'static str, uri: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let listing = || async {
+        body_json(call("GET", "/connections".into()).await).await["connections"].clone()
+    };
+
+    let original = exchange(b"ping").await;
+    let rows = listing().await;
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    let id = rows[0]["id"].as_str().unwrap();
+    assert_eq!(rows[0]["metadata"]["network"], "udp");
+    assert_eq!(rows[0]["chains"], json!(["DIRECT"]));
+    assert_eq!(rows[0]["upload"], 4);
+    assert_eq!(rows[0]["download"], 4);
+    assert!(Arc::ptr_eq(&original, &exchange(b"again").await));
+    let detail_path = format!("/connections/{id}");
+    let active = body_json(call("GET", detail_path.clone()).await).await;
+    assert_eq!(active["id"], id);
+    assert_eq!(active["closed"], false);
+    assert_eq!(active["upload"], 9);
+    assert_eq!(active["download"], 9);
+    assert_eq!(active["diagnostic"]["policy"], "DIRECT");
+    assert_eq!(active["diagnostic"]["outbound"], "DIRECT");
+
+    assert_eq!(
+        call("DELETE", detail_path.clone()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(listing().await, json!([]));
+    let closed = body_json(call("GET", detail_path).await).await;
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["id"], id);
+    let replacement = exchange(b"new").await;
+    let replacement_rows = listing().await;
+    assert_ne!(replacement_rows[0]["id"], id);
+    drop(original);
+    assert_eq!(listing().await, replacement_rows);
+
+    let sweeper = meow_tunnel::udp::spawn_nat_sweeper(
+        &state.tunnel.inner().nat_table,
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+    );
+    timeout(Duration::from_secs(2), async {
+        while listing().await != json!([]) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sweeper.abort();
+    assert!(state.tunnel.inner().nat_table.is_empty());
+    assert!(timeout(
+        Duration::from_secs(2),
+        replacement.conn.read_packet(&mut [0; 64])
+    )
+    .await
+    .unwrap()
+    .is_err());
+
+    state.tunnel.set_connection_notes(false);
+    let flushed = exchange(b"before reload").await;
+    assert_eq!(listing().await.as_array().unwrap().len(), 1);
+    let payload =
+        base64::engine::general_purpose::STANDARD.encode("mode: rule\nrules: ['MATCH,DIRECT']\n");
+    let reload = app
+        .clone()
+        .oneshot(
+            Request::put("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"payload": payload}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload.status(), StatusCode::NO_CONTENT);
+    assert_eq!(listing().await, json!([]));
+    assert!(state.tunnel.inner().nat_table.is_empty());
+    assert!(timeout(
+        Duration::from_secs(2),
+        flushed.conn.read_packet(&mut [0; 64])
+    )
+    .await
+    .unwrap()
+    .is_err());
+
+    let after_reload = exchange(b"after reload").await;
+    assert!(!Arc::ptr_eq(&after_reload, &flushed));
+    assert_eq!(listing().await.as_array().unwrap().len(), 1);
+    assert_eq!(
+        call("DELETE", "/connections".into()).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(listing().await, json!([]));
+    assert!(state.tunnel.inner().nat_table.is_empty());
+    peer.abort();
+}
+
+#[tokio::test]
 async fn delete_connection_by_id_returns_204_and_removes_entry() {
     use meow_common::{ConnType, Metadata, Network};
     let state = test_state_default();
