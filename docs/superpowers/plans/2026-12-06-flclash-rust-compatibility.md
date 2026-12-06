@@ -138,15 +138,24 @@ cargo check --locked -p meow-app --no-default-features --features hysteria,liste
 
 ### Task 8: SSH 出站
 
-**Files:** crates/meow-proxy/src/ssh.rs、crates/meow-proxy/Cargo.toml、crates/meow-config/src/proxy_parser.rs、crates/meow-app/tests/ssh_outbound.rs。
+本项涉及 `crates/meow-proxy/src/ssh.rs`、出站类型及构建开关、配置解析与来源校验、`crates/meow-app/tests/ssh_outbound.rs`、Go 对端夹具和迁移指南。
 
 **Interfaces:** 注册 type: ssh，通过 ProxyAdapter 建立 direct-tcpip，报告 UDP 不可用。
 
-- [ ] **写失败用例。** 新增 ssh_outbound，验证密码、私钥及口令、固定正确和错误的 host-key、无 host-key 时的校验提示、错误认证以及 UDP 不回退为直连。
-- [ ] **执行 RED。** `cargo test --locked -p meow-app --test ssh_outbound`。基线拒绝 type: ssh。
-- [ ] **实现。** 在统一解析入口复用配置验证和授权语义，遵循设计已批准的 Go 主机身份缺省行为。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 meow-config 单元和锁定 Core 构建。
+- [ ] **写失败用例。** 用 `meow -t` 和真实转发验证密码、加密私钥、主机密钥列表和算法选择。检查错误凭据、密钥或算法无法建立转发。将本地监听器显式绑定到 SSH，验证 UDP 在该入口被拒绝。
+- [ ] **执行 RED。** 构建下述本地对端，执行 `cargo test --locked -p meow-app --test ssh_outbound -- --include-ignored`。基线拒绝 `type: ssh`。
+- [ ] **实现。** 复用配置加载、TCP 拨号和路径校验入口。每个出站复用已认证的 SSH 会话，在同一连接上建立独立的 `direct-tcpip` 通道。未配置主机密钥时在校验日志中提示，并采用 Go 基线的信任行为。
+- [ ] **验证 GREEN 和回归。** 同一命令通过。运行配置、代理和订阅回归，并检查默认、最小和仅启用 SSH 的构建。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(proxy): support SSH outbounds` 并记录 `git rev-parse HEAD`。
+
+在 [SSH 测试夹具目录](../../../crates/meow-app/tests/fixtures/ssh) 执行 `go build -mod=readonly -trimpath -o ssh-loopback.exe .`，将 `MEOW_TEST_SSH_PEER_EXE` 设为生成文件的绝对路径。夹具绑定 IPv4 回环，使用 Go 基线同版本的 `github.com/metacubex/ssh v0.1.0`。
+
+```text
+cargo test --locked -p meow-app --test ssh_outbound --test subscription_refresh_test -- --include-ignored
+cargo test --locked -p meow-common -p meow-config -p meow-proxy --features meow-config/ssh,meow-config/hysteria,meow-config/ssr,meow-config/tuic,meow-proxy/ssh,meow-proxy/hysteria,meow-proxy/ssr,meow-proxy/tuic --lib --test config_test --test yaml_boundary_test
+cargo check --locked -p meow-app --no-default-features --features minimal --bin meow
+cargo check --locked -p meow-app --no-default-features --features ssh,listener-mixed --bin meow
+```
 
 ### Task 9: Mieru 出站
 

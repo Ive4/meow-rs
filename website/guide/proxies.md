@@ -467,6 +467,33 @@ Server-side / unsupported options (`certificate`, `private-key`, `ech-opts`, `cw
 
 ---
 
+## SSH — `ssh`
+
+The `ssh` feature is enabled in the `full` build. An authenticated SSH
+session carries TCP through `direct-tcpip` channels.
+
+```yaml
+proxies:
+  - name: ssh-example
+    type: ssh
+    server: example.com
+    port: 22
+    username: my-user
+    password: "change-me"
+```
+
+- Set `private-key` to inline PEM or a file relative to the meow home
+  directory. Absolute paths must be within a configured safe root. For
+  encrypted keys, set `private-key-passphrase`. Provider and subscription
+  entries accept inline keys.
+- `host-key` takes a list of trusted OpenSSH public keys. Omitting it follows
+  mihomo and emits a configuration warning about the unpinned host.
+  `host-key-algorithms` can restrict negotiation to supported plain-key
+  algorithms such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`.
+- The adapter reuses its authenticated session for concurrent channels and
+  connects again after the session closes. `dialer-proxy` sets the TCP path
+  to the SSH server. A listener pinned to the SSH outbound rejects UDP.
+
 ## TUIC — `tuic`
 
 TUIC v4 uses `token`. TUIC v5 uses `uuid` and `password` together. Both

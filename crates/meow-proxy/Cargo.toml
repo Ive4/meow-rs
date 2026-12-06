@@ -68,6 +68,7 @@ anytls = ["dep:meow-anytls"]
 hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 hysteria = ["dep:quiche", "dep:boring", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 tuic = ["dep:quiche", "dep:boring", "dep:boring-sys", "dep:foreign-types", "dep:blake3", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
+ssh = ["dep:russh"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
@@ -132,6 +133,10 @@ ipnet = { workspace = true, optional = true }
 # quiche = QUIC + HTTP/3 for the hysteria2 outbound, on BoringSSL (shares the
 # `boring` crate's vendored copy). No rustls, no second crypto library.
 quiche = { workspace = true, optional = true }
+russh = { version = "0.66.1", default-features = false, optional = true, features = [
+    "ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa",
+    "key-encryption", "key-rsa", "hash-sha1",
+] }
 # BoringSSL SslContextBuilder for the quiche TLS config (cert verify / pin),
 # and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
 # `boring` crate (and vendored library) meow-transport links.

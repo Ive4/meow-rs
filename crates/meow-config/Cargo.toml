@@ -38,6 +38,7 @@ anytls = ["meow-proxy/anytls"]
 hysteria2 = ["meow-proxy/hysteria2"]
 hysteria = ["meow-proxy/hysteria"]
 tuic = ["meow-proxy/tuic"]
+ssh = ["meow-proxy/ssh"]
 # WireGuard userspace outbound (issue #899 Phase-1) — vendored ring-free
 # boringtun noise over a smoltcp stack; opt-in, bundled into the app `full`
 # profile, kept out of `default`/`minimal` (ADR-0007 binary-size caps).

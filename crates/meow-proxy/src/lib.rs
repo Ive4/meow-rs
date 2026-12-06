@@ -103,6 +103,8 @@ mod quic_tls;
 mod quic_wire;
 #[cfg(feature = "ssr")]
 pub mod shadowsocksr;
+#[cfg(feature = "ssh")]
+pub mod ssh;
 #[cfg(feature = "tuic")]
 pub mod tuic;
 /// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp —

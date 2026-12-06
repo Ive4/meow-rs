@@ -963,6 +963,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "hysteria" => AdapterType::Hysteria,
         "hysteria2" => AdapterType::Hysteria2,
         "tuic" => AdapterType::Tuic,
+        "ssh" => AdapterType::Ssh,
         "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
@@ -1039,6 +1040,12 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
     provider: Option<&str>,
     effective_dialer: Option<&str>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    #[cfg(feature = "ssh")]
+    if node_has_ssh_key_path(config) {
+        return Err(StaticProxyError::invalid(
+            "ssh: provider-sourced private-key must be inline".to_string(),
+        ));
+    }
     if !allow_external_plugin && node_selects_external_plugin(config) {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
@@ -1450,6 +1457,13 @@ fn parse_proxy_adapter(
                 .with_node_dialer_opts(node_opts)
                 .dialing_through(config, dialer))
         }
+        #[cfg(feature = "ssh")]
+        "ssh" => {
+            let adapter = parse_ssh(name, config, dialer)?;
+            Ok(WrappedProxy::new(Box::new(adapter))
+                .with_node_dialer_opts(node_opts)
+                .dialing_through(config, dialer))
+        }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
@@ -1519,6 +1533,8 @@ fn parse_proxy_adapter(
         "tuic" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "tuic",
         ))),
+        #[cfg(not(feature = "ssh"))]
+        "ssh" => Err(StaticProxyError::build_gap(feature_gated_proxy_type("ssh"))),
         #[cfg(not(feature = "vmess"))]
         "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "vmess",
@@ -2822,6 +2838,74 @@ fn parse_tuic(
         disable_mtu_discovery: boolean("disable-mtu-discovery")?,
     };
     TuicAdapter::new(options, Arc::clone(dialer)).map_err(|error| error.to_string())
+}
+
+pub(crate) fn node_has_ssh_key_path(config: &HashMap<String, serde_json::Value>) -> bool {
+    config.get("type").and_then(serde_json::Value::as_str) == Some("ssh")
+        && config
+            .get("private-key")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| !key.is_empty() && !key.contains("PRIVATE KEY"))
+}
+
+#[cfg(feature = "ssh")]
+fn parse_ssh(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn TcpDialer>,
+) -> std::result::Result<meow_proxy::ssh::SshAdapter, String> {
+    use meow_proxy::ssh::{SshAdapter, SshOptions};
+
+    let context = format!("ssh '{name}'");
+    let field = |key: &str| config.get(key).filter(|value| !value.is_null());
+    let text = |key: &str| match field(key) {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| format!("{context}: {key} must be a string")),
+        None => Ok(""),
+    };
+    let strings = |key: &str| match field(key) {
+        Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| format!("{context}: {key} must be a list of strings")),
+        None => Ok(Vec::new()),
+    };
+    let server = text("server")?;
+    let username = text("username")?;
+    let password = text("password")?;
+    let key = text("private-key")?;
+    let passphrase = text("private-key-passphrase")?;
+    if server.is_empty() || username.is_empty() {
+        return Err(format!("{context}: server and username are required"));
+    }
+    if key.is_empty() && !passphrase.is_empty() {
+        return Err(format!(
+            "{context}: private-key-passphrase requires private-key"
+        ));
+    }
+    let private_key = if key.is_empty() {
+        None
+    } else if node_has_ssh_key_path(config) {
+        let path = crate::resolve_home_contained(std::path::Path::new(key)).map_err(|_| {
+            format!("{context}: private-key path escapes the configured safe roots")
+        })?;
+        let pem = std::fs::read_to_string(path)
+            .map_err(|error| format!("{context}: private-key file cannot be read: {error}"))?;
+        Some(pem)
+    } else {
+        Some(key.to_string())
+    };
+    let options = SshOptions {
+        name: name.to_string(),
+        server: server.to_string(),
+        port: required_port(config, &context)?,
+        username: username.to_string(),
+        password: (!password.is_empty()).then(|| password.to_string()),
+        private_key,
+        private_key_passphrase: (!passphrase.is_empty()).then(|| passphrase.to_string()),
+        host_keys: strings("host-key")?,
+        host_key_algorithms: strings("host-key-algorithms")?,
+    };
+    SshAdapter::new(options, Arc::clone(dialer)).map_err(|error| format!("{context}: {error}"))
 }
 
 #[cfg(feature = "hysteria")]
@@ -9610,6 +9694,35 @@ tls: true
             "name: s\ntype: ss\nserver: 1.2.3.4\nport: 8388\npassword: p\ncipher: aes-128-gcm\n\
              plugin: evil-plugin-from-provider\n",
         )
+    }
+
+    #[test]
+    fn ssh_private_key_paths_are_local_configuration_only() {
+        let node = "name: path-key\ntype: ssh\nserver: 192.0.2.1\nport: 22\nusername: client\n\
+                    private-key: client.key\n";
+        #[cfg(feature = "ssh")]
+        {
+            let Err(error) = super::parse_proxy_provider_node(
+                &proxy_config(node),
+                true,
+                false,
+                &direct_dialer(),
+            ) else {
+                panic!("provider configured a local SSH identity file");
+            };
+            assert!(
+                error.contains("provider-sourced private-key must be inline"),
+                "{error}"
+            );
+        }
+
+        let subscription = format!(
+            "proxies:\n  - {}\n  - name: password\n    type: ssh\n    server: 192.0.2.1\n    port: 22\n    username: client\n    password: fixture\n",
+            node.trim_end().replace('\n', "\n    ")
+        );
+        let data = crate::subscription::parse_subscription_yaml(&subscription, false).unwrap();
+        assert_eq!(data.proxies.len(), 1);
+        assert_eq!(data.proxies[0]["name"], "password");
     }
 
     /// Default: the provider path rejects external SIP003 plugins before the
