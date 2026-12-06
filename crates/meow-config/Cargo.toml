@@ -11,6 +11,7 @@ homepage.workspace = true
 [features]
 default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"]
 ss = ["meow-proxy/ss"]
+ssr = ["meow-proxy/ssr"]
 # Built-in SIP003 plugin transports on the `ss` outbound — opt-in, each
 # implies `ss`; plain `ss` carries none of them. The app `minimal`
 # bundle ships `ss-obfs`; `ss-v2ray-plugin` stays out (ADR-0007 8 MiB

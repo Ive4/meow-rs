@@ -66,6 +66,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — SOCKS5 outbound | ✓ | Full parity (M1.B-4). |
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
+| `proxies:` — ShadowsocksR | ✓ | Legacy stream ciphers, SSR protocol and obfs options, and TCP/UDP relay via the `ssr` feature in the `full` build. |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
 | `proxies:` — TUIC / SSH | ✗ | Not implemented. |
@@ -968,11 +969,10 @@ cargo build --release --no-default-features -p meow-dns
 
 Most common format from public providers. Typical issues:
 
-1. **Unsupported proxy types** — TUIC, SSH, ShadowsocksR, and other niche
-   upstream protocols still need replacement or removal. AnyTLS and WireGuard
-   work out of the box in the release binaries (the `full` bundle); a
-   `minimal` build needs `--features anytls` for AnyTLS and the `wireguard`
-   feature for WireGuard.
+1. **Protocol availability.** SSH and other unsupported upstream protocols
+   still need replacement or removal. ShadowsocksR, TUIC, AnyTLS and
+   WireGuard are in the release binaries. A `minimal` build needs the
+   corresponding `ssr`, `tuic`, `anytls` or `wireguard` feature.
 2. **`enhanced-mode: fake-ip`** — supported. Migration from a prior
    meow-rs release that warned-and-fell-back to `normal` is automatic;
    no config change required.
@@ -1093,7 +1093,9 @@ These have been tested against a real subscription and confirmed working:
 The following are unsupported or intentionally rejected:
 
 - **`quic://` nameservers** — hard error; replace with `tls://` or `https://`.
-- **TUIC / SSH / ShadowsocksR proxies** — hard error; no adapter.
+- **SSH proxies** — hard error.
+- **ShadowsocksR with an AEAD cipher** — configuration error. Use the
+  stream cipher configured on the SSR server.
 - **AnyTLS or WireGuard proxies in a `minimal` build** — hard error; the
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.

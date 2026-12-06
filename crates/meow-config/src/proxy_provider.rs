@@ -292,13 +292,16 @@ impl GroupFilter {
 
 /// Match an `exclude-type` token against a parsed adapter's type. Accepts
 /// both the adapter display name ("Shadowsocks") and the config-file alias
-/// ("ss") so either spelling works, case-insensitively.
+/// ("ss" and "ssr" for the Shadowsocks protocols), case-insensitively.
 fn adapter_type_matches(token: &str, adapter_type: meow_common::AdapterType) -> bool {
     if token.eq_ignore_ascii_case(&adapter_type.to_string()) {
         return true;
     }
-    matches!(adapter_type, meow_common::AdapterType::Shadowsocks)
-        && token.eq_ignore_ascii_case("ss")
+    match adapter_type {
+        meow_common::AdapterType::Shadowsocks => token.eq_ignore_ascii_case("ss"),
+        meow_common::AdapterType::ShadowsocksR => token.eq_ignore_ascii_case("ssr"),
+        _ => false,
+    }
 }
 
 /// `exclude-type` accepts a YAML list or a mihomo-style `|`-separated string
@@ -3488,6 +3491,27 @@ header:
         // mihomo-style `|`-separated string form.
         let piped = provider.derived_slot(&group_filter(None, None, Some(&["ss|direct"])));
         assert!(slot_names(&piped).is_empty());
+    }
+
+    #[cfg(all(feature = "ss", feature = "ssr"))]
+    #[tokio::test]
+    async fn derived_slot_excludes_ssr_by_alias_and_keeps_ss() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            "proxies:
+  - {name: ssr, type: ssr, server: example.com, port: 443, cipher: aes-128-cfb, protocol: origin, obfs: plain, password: sample}
+  - {name: ss, type: ss, server: example.com, port: 443, cipher: aes-128-gcm, password: sample}
+",
+        )
+        .unwrap();
+        let provider = file_provider(tmp.path()).await;
+        for filter in ["ssr", "ShadowsocksR"] {
+            let filtered = provider.derived_slot(&group_filter(None, None, Some(&[filter])));
+            assert_eq!(slot_names(&filtered), ["ss"], "{filter}");
+        }
+        let filtered = provider.derived_slot(&group_filter(None, None, Some(&["ss"])));
+        assert_eq!(slot_names(&filtered), ["ssr"]);
     }
 
     #[test]

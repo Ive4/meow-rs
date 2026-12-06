@@ -215,6 +215,40 @@ exactly as upstream (upstream itself flattens `nodelay` to a bool).
 
 ---
 
+## ShadowsocksR — `ssr`
+
+`ssr` carries TCP and can relay UDP when `udp: true` is set. The
+`full` build enables the `ssr` feature. Add `--features ssr` to custom
+builds that need these outbounds.
+
+```yaml
+proxies:
+  - name: ssr-example
+    type: ssr
+    server: example.com
+    port: 8388
+    password: "change-me"
+    cipher: aes-128-cfb
+    protocol: auth_aes128_md5
+    obfs: http_simple
+    obfs-param: example.com
+    udp: true
+```
+
+- Stream ciphers include AES-128/192/256 in CFB and CTR modes, `rc4-md5`,
+  `chacha20`, `chacha20-ietf`, and `xchacha20`. The `none` and `dummy`
+  names disable the outer stream cipher.
+- Set `protocol` to `origin`, `auth_sha1_v4`, `auth_aes128_md5`,
+  `auth_aes128_sha1`, `auth_chain_a`, or `auth_chain_b`. AES128 and chain
+  authentication accept an optional `protocol-param` in `uid:key` form.
+- Set `obfs` to `plain`, `http_simple`, `http_post`, `random_head`,
+  `tls1.2_ticket_auth`, or `tls1.2_ticket_fastauth`. Both ticket modes use
+  the same SSR handshake as mihomo. HTTP and ticket modes accept a
+  comma-separated host list in `obfs-param`. HTTP modes also accept custom
+  headers after a `#` delimiter. Obfuscation applies to TCP.
+- `dialer-proxy` carries the SSR server connection through another node.
+  UDP through that chain requires a UDP-capable front node.
+
 ## Trojan — `trojan`
 
 | Field | Type | Required | Default | Notes |

@@ -93,14 +93,14 @@
 
 ### Task 6: ShadowsocksR 出站
 
-**Files:** crates/meow-proxy/src/shadowsocksr.rs、crates/meow-proxy/Cargo.toml、crates/meow-config/src/proxy_parser.rs、crates/meow-app/tests/shadowsocksr_outbound.rs。
+本项涉及 `crates/meow-proxy/src/shadowsocksr.rs`、`crates/meow-proxy/src/shadowsocksr/`、`crates/meow-common/src/adapter_type.rs`、`crates/meow-config/src/proxy_parser.rs`、`crates/meow-config/src/proxy_provider.rs`、`crates/meow-app/tests/shadowsocksr_outbound.rs`、出站测试夹具、构建清单和出站文档。
 
-**Interfaces:** 沿 ProxyAdapter 注册 type: ssr，现有 SSR 分享链接映射到同一节点字段。
+在 `meow -t` 和常规 YAML 启动路径注册 `type: ssr`，沿 `ProxyAdapter` 从混合入站转发 TCP、UDP。原有链接解码器生成相同的节点字段。
 
 - [ ] **写失败用例。** 新增 shadowsocksr_outbound，用固定对端验证目标 cipher、protocol 和 obfs 样例的 TCP、UDP 功能；断言缺必填项、未知组合和错误凭据有确定失败。
-- [ ] **执行 RED。** `cargo test --locked -p meow-app --test shadowsocksr_outbound`。基线拒绝 type: ssr。
+- [ ] **执行 RED。** 用 `MEOW_TEST_SSR_REPO` 指定固定版本的 ShadowsocksR 源码，用 `MEOW_TEST_SSR_OPENSSL` 指定参考进程所需的 OpenSSL 库，再运行 `cargo test --locked -p meow-app --test shadowsocksr_outbound -- --include-ignored`。基线拒绝 `type: ssr`。
 - [ ] **实现。** 核对 Go shadowsocksr.go 的字段、加密和传输组合。复用能等价的现有组件，明确校验配置和不兼容组合。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 meow-config 单元与既有 Shadowsocks 测试，核查锁文件。
+- [ ] **验证 GREEN 和回归。** 用同一命令验证六种协议和六种混淆的代表性组合。参考对端收到完整 TCP 流量和重复 UDP 数据报，显式认证字段和链式拨号可用，错误凭据无法到达回显服务。运行 `meow-config` 和 `meow-proxy` 库测试、Shadowsocks 独立对端测试和引用共用夹具的 TUIC 测试。核对默认构建、最小构建和锁文件。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(proxy): support ShadowsocksR outbounds` 并记录 `git rev-parse HEAD`。
 
 ### Task 7: Hysteria v1 出站

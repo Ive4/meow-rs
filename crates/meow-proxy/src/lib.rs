@@ -97,6 +97,8 @@ pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
 
 #[cfg(any(feature = "hysteria2", feature = "tuic"))]
 mod quic_tls;
+#[cfg(feature = "ssr")]
+pub mod shadowsocksr;
 #[cfg(feature = "tuic")]
 pub mod tuic;
 /// WireGuard outbound (`type: wireguard`), userspace boringtun + smoltcp —

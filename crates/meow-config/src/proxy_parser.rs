@@ -954,6 +954,7 @@ pub(crate) fn static_placeholder_adapter_type(
     }
     match kind {
         "ss" => AdapterType::Shadowsocks,
+        "ssr" => AdapterType::ShadowsocksR,
         "trojan" => AdapterType::Trojan,
         "vless" => AdapterType::Vless,
         "http" => AdapterType::Http,
@@ -1387,6 +1388,13 @@ fn parse_proxy_adapter(
                 .with_node_dialer_opts(node_opts)
                 .dialing_through(config, dialer))
         }
+        #[cfg(feature = "ssr")]
+        "ssr" => {
+            let adapter = parse_shadowsocksr(name, config, dialer)?;
+            Ok(WrappedProxy::new(Box::new(adapter))
+                .with_node_dialer_opts(node_opts)
+                .dialing_through(config, dialer))
+        }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
             let adapter = parse_direct(name, config, ipv6, None)?;
@@ -1477,6 +1485,8 @@ fn parse_proxy_adapter(
         ))),
         #[cfg(not(feature = "ss"))]
         "ss" => Err(StaticProxyError::build_gap(feature_gated_proxy_type("ss"))),
+        #[cfg(not(feature = "ssr"))]
+        "ssr" => Err(StaticProxyError::build_gap(feature_gated_proxy_type("ssr"))),
         #[cfg(not(feature = "trojan"))]
         "trojan" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "trojan",
@@ -2596,6 +2606,49 @@ fn reject_unsupported_anytls_options(
 /// - unsupported security/transport options (mTLS, ECH, realm).
 ///
 /// upstream: `adapter/outbound/hysteria2.go`
+#[cfg(feature = "ssr")]
+fn parse_shadowsocksr(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn TcpDialer>,
+) -> std::result::Result<meow_proxy::shadowsocksr::SsrAdapter, String> {
+    use meow_proxy::shadowsocksr::{SsrAdapter, SsrOptions};
+
+    let context = format!("ssr '{name}'");
+    let required = |key: &str| {
+        config
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("{context}: {key} must be a non-empty string"))
+    };
+    let optional = |key: &str| match config.get(key) {
+        None => Ok(""),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| format!("{context}: {key} must be a string")),
+    };
+    let udp = match config.get("udp") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("{context}: udp must be a boolean"))?,
+    };
+    let options = SsrOptions {
+        name,
+        server: required("server")?,
+        port: required_port(config, &context)?,
+        password: required("password")?,
+        cipher: required("cipher")?,
+        protocol: required("protocol")?,
+        protocol_param: optional("protocol-param")?,
+        obfs: required("obfs")?,
+        obfs_param: optional("obfs-param")?,
+        udp,
+    };
+    SsrAdapter::new(&options, Arc::clone(dialer)).map_err(|error| format!("{context}: {error}"))
+}
+
 #[cfg(feature = "tuic")]
 fn parse_tuic(
     name: &str,

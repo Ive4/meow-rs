@@ -1526,18 +1526,18 @@ proxies:
 }
 
 #[tokio::test]
-async fn test_unsupported_proxy_type_skipped() {
+async fn test_unknown_proxy_type_keeps_an_unavailable_placeholder() {
     let yaml = r#"
 proxies:
-  - name: "tuic-server"
-    type: tuic
+  - name: "unknown-server"
+    type: unknown-fixture-protocol
     server: "1.2.3.4"
     port: 443
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
     assert_dead_placeholder(
         &config,
-        "tuic-server",
+        "unknown-server",
         meow_common::AdapterType::Unavailable,
     );
 }
