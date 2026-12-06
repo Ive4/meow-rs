@@ -964,6 +964,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "hysteria2" => AdapterType::Hysteria2,
         "tuic" => AdapterType::Tuic,
         "ssh" => AdapterType::Ssh,
+        "mieru" => AdapterType::Mieru,
         "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
@@ -1464,6 +1465,13 @@ fn parse_proxy_adapter(
                 .with_node_dialer_opts(node_opts)
                 .dialing_through(config, dialer))
         }
+        #[cfg(feature = "mieru")]
+        "mieru" => {
+            let adapter = parse_mieru(name, config, dialer)?;
+            Ok(WrappedProxy::new(Box::new(adapter))
+                .with_node_dialer_opts(node_opts)
+                .dialing_through(config, dialer))
+        }
         #[cfg(feature = "vmess")]
         "vmess" => {
             let adapter = parse_vmess(name, config, dialer, global_client_fingerprint)?;
@@ -1535,6 +1543,10 @@ fn parse_proxy_adapter(
         ))),
         #[cfg(not(feature = "ssh"))]
         "ssh" => Err(StaticProxyError::build_gap(feature_gated_proxy_type("ssh"))),
+        #[cfg(not(feature = "mieru"))]
+        "mieru" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "mieru",
+        ))),
         #[cfg(not(feature = "vmess"))]
         "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "vmess",
@@ -2846,6 +2858,96 @@ pub(crate) fn node_has_ssh_key_path(config: &HashMap<String, serde_json::Value>)
             .get("private-key")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|key| !key.is_empty() && !key.contains("PRIVATE KEY"))
+}
+
+#[cfg(feature = "mieru")]
+fn parse_mieru(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn TcpDialer>,
+) -> std::result::Result<meow_proxy::mieru::MieruAdapter, String> {
+    use meow_proxy::mieru::{MieruAdapter, MieruOptions, Transport};
+
+    let context = format!("mieru '{name}'");
+    let field = |key: &str| config.get(key).filter(|value| !value.is_null());
+    let string = |key: &str| match field(key) {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| format!("{context}: {key} must be a string")),
+        None => Ok(""),
+    };
+    let port = field("port")
+        .filter(|value| value.as_u64() != Some(0))
+        .map(|_| required_port(config, &context))
+        .transpose()?;
+    let ports = match (port, string("port-range")?) {
+        (Some(port), "") => port..=port,
+        (Some(_), _) => {
+            return Err(format!(
+                "{context}: port and port-range are mutually exclusive"
+            ))
+        }
+        (None, "") => return Err(format!("{context}: port or port-range is required")),
+        (None, range) => {
+            let (start, end) = range
+                .split_once('-')
+                .and_then(|(start, end)| {
+                    Some((start.parse::<u16>().ok()?, end.parse::<u16>().ok()?))
+                })
+                .filter(|(start, end)| *start != 0 && *start <= *end)
+                .ok_or_else(|| format!("{context}: invalid port-range"))?;
+            start..=end
+        }
+    };
+    let transport = match string("transport")? {
+        "TCP" => Transport::Tcp,
+        "UDP" => Transport::Udp,
+        _ => return Err(format!("{context}: transport must be TCP or UDP")),
+    };
+    let multiplex = match string("multiplexing")? {
+        "MULTIPLEXING_OFF" => 0,
+        "" | "MULTIPLEXING_DEFAULT" | "MULTIPLEXING_LOW" => 1,
+        "MULTIPLEXING_MIDDLE" => 2,
+        "MULTIPLEXING_HIGH" => 3,
+        _ => return Err(format!("{context}: invalid multiplexing level")),
+    };
+    let no_wait = match string("handshake-mode")? {
+        "" | "HANDSHAKE_DEFAULT" | "HANDSHAKE_STANDARD" => false,
+        "HANDSHAKE_NO_WAIT" => true,
+        _ => return Err(format!("{context}: invalid handshake-mode")),
+    };
+    if !string("traffic-pattern")?.is_empty() {
+        return Err(format!("{context}: custom traffic-pattern is unavailable"));
+    }
+    let server = string("server")?;
+    let username = string("username")?;
+    let password = string("password")?;
+    if server.is_empty() || username.is_empty() || password.is_empty() {
+        return Err(format!(
+            "{context}: server, username and password are required"
+        ));
+    }
+    if username.len() > 64 {
+        return Err(format!("{context}: username exceeds 64 bytes"));
+    }
+    let udp = match field("udp") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("{context}: udp must be a boolean"))?,
+        None => false,
+    };
+    let options = MieruOptions {
+        name: name.to_string(),
+        server: server.to_string(),
+        ports,
+        transport,
+        username: username.to_string(),
+        password: password.to_string(),
+        udp,
+        multiplex,
+        no_wait,
+    };
+    MieruAdapter::new(options, Arc::clone(dialer)).map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "ssh")]

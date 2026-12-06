@@ -467,6 +467,36 @@ Server-side / unsupported options (`certificate`, `private-key`, `ech-opts`, `cw
 
 ---
 
+## Mieru — `mieru`
+
+The `mieru` feature is enabled in the `full` build. The adapter uses the
+Mieru v3.39.0 wire format. [Protocol specification](https://github.com/enfein/mieru/blob/v3.39.0/docs/protocol.md)
+
+```yaml
+proxies:
+  - name: mieru-example
+    type: mieru
+    server: example.com
+    port: 50443
+    transport: TCP
+    username: my-user
+    password: "change-me"
+    udp: true
+```
+
+- Set `transport` to `TCP` or `UDP` to match the server. `udp: true` enables
+  application UDP forwarding over either carrier. Supply one `port` or
+  `port-range` such as `50443-50446`.
+- `multiplexing` accepts `MULTIPLEXING_OFF`, `MULTIPLEXING_LOW`,
+  `MULTIPLEXING_MIDDLE`, and `MULTIPLEXING_HIGH`. Omission and
+  `MULTIPLEXING_DEFAULT` use one shared carrier. `MULTIPLEXING_OFF` opens a
+  separate carrier for each session. `MULTIPLEXING_MIDDLE` allows two
+  shared carriers and `MULTIPLEXING_HIGH` allows three.
+- `handshake-mode` defaults to `HANDSHAKE_STANDARD`. `HANDSHAKE_NO_WAIT`
+  returns the stream before the proxy target replies. UDP carrier sessions
+  acknowledge, reorder, and retry packets within a bounded send window.
+- The loader rejects custom `traffic-pattern` values.
+
 ## SSH — `ssh`
 
 The `ssh` feature is enabled in the `full` build. An authenticated SSH

@@ -159,15 +159,25 @@ cargo check --locked -p meow-app --no-default-features --features ssh,listener-m
 
 ### Task 9: Mieru 出站
 
-**Files:** crates/meow-proxy/src/mieru.rs、crates/meow-proxy/Cargo.toml、crates/meow-config/src/proxy_parser.rs、crates/meow-app/tests/mieru_outbound.rs。
+本项涉及 `crates/meow-proxy/src/mieru.rs` 和协议模块、出站类型、配置解析、Rust 仓库内的 Mieru 链接解码、真实对端用例和出站文档。
 
 **Interfaces:** 按 ProxyAdapter 注册 type: mieru 并承接 profile-codec 的 Mieru 链接字段。
 
-- [ ] **写失败用例。** 新增 mieru_outbound，用固定对端验证 Go 基线可用传输、端口范围、TCP、启用时 UDP、复用和握手选项。覆盖非法传输和鉴权失败。
-- [ ] **执行 RED。** `cargo test --locked -p meow-app --test mieru_outbound`。基线拒绝 type: mieru。
-- [ ] **实现。** 实现适配器和字段校验，通过已有统一注册入口连接路由。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 meow-config 单元与 links 的默认行为回归。
+- [ ] **写失败用例。** 使用本地 v3.39.0 对端验证两种传输下的 TCP 回显、310 和 3,600 字节 UDP 回显、端口范围、TCP 会话复用和两种握手模式。验证非法配置和错误口令。调用运行时的会话复位入口，核对旧承载关闭和新承载拨号。
+- [ ] **执行 RED。** `cargo test --locked -p meow-app --test mieru_outbound -- --include-ignored`。基线拒绝 `type: mieru`。在链接用例检查端口范围生成的配置只含一项端口字段。
+- [ ] **实现。** 复用出站注册和 TCP、UDP 拨号入口。实现 v3.39.0 会话格式、流量转发、确认、重组和重传，并让端口范围链接只生成 `port-range`。自定义 `traffic-pattern` 返回配置错误。
+- [ ] **验证 GREEN 和回归。** 运行同一真实对端用例，并复验配置、代理、链接解码和默认、最小、仅 Mieru 三种构建。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(proxy): support Mieru outbounds` 并记录 `git rev-parse HEAD`。
+
+在 [Mieru 测试夹具目录](../../../crates/meow-app/tests/fixtures/mieru) 用 `go build -mod=readonly -trimpath -o mieru-loopback.exe .` 构建对端，将 `MEOW_TEST_MIERU_PEER_EXE` 设为生成文件的绝对路径。对端绑定回环并使用 Go 基线的 `github.com/enfein/mieru/v3 v3.39.0`。
+
+```text
+cargo test --locked -p meow-app --test mieru_outbound -- --include-ignored
+cargo test --locked --manifest-path integrations/flclash/Cargo.toml -p flclash-profile-codec
+cargo test --locked -p meow-common -p meow-config -p meow-proxy --features meow-config/mieru,meow-config/ssh,meow-config/hysteria,meow-config/ssr,meow-config/tuic,meow-proxy/mieru,meow-proxy/ssh,meow-proxy/hysteria,meow-proxy/ssr,meow-proxy/tuic --lib --test config_test --test yaml_boundary_test
+cargo check --locked -p meow-app --no-default-features --features minimal --bin meow
+cargo check --locked -p meow-app --no-default-features --features mieru,listener-mixed --bin meow
+```
 
 ### Task 10: 监听配置热更新
 

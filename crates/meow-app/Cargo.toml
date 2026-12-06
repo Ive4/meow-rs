@@ -58,6 +58,7 @@ hysteria2 = ["meow-config/hysteria2", "meow-proxy/hysteria2"]
 hysteria = ["meow-config/hysteria", "meow-proxy/hysteria"]
 tuic = ["meow-config/tuic", "meow-proxy/tuic"]
 ssh = ["meow-config/ssh", "meow-proxy/ssh"]
+mieru = ["meow-config/mieru", "meow-proxy/mieru"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["meow-config/trusttunnel", "meow-proxy/trusttunnel"]
 # `quic: true` for that outbound; see meow-proxy's `trusttunnel-h3`.
@@ -149,7 +150,7 @@ listener-vless = ["meow-listener/listener-vless"]
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
     "ss", "ssr", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria", "hysteria2", "tuic", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
-    "shadow-tls", "restls", "jls", "gost-plugin", "ssh",
+    "shadow-tls", "restls", "jls", "gost-plugin", "ssh", "mieru",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
     "listener-shadowsocks", "listener-wireguard", "listener-anytls", "listener-vless",

@@ -69,6 +69,7 @@ hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:tokio-util", "meow-t
 hysteria = ["dep:quiche", "dep:boring", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 tuic = ["dep:quiche", "dep:boring", "dep:boring-sys", "dep:foreign-types", "dep:blake3", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 ssh = ["dep:russh"]
+mieru = ["dep:chacha20poly1305", "dep:pbkdf2", "dep:tokio-util"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["dep:h2", "dep:tokio-util"]
 # The HTTP/3 transport for that outbound (`quic: true`). Rides quiche on the
@@ -147,6 +148,8 @@ blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true }
+pbkdf2 = { version = "0.12", optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
 hex = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }

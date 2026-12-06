@@ -21,7 +21,7 @@ time = { workspace = true }
 bytes = { workspace = true }
 tracing = { workspace = true }
 httparse = { version = "1", default-features = false }
-ipnet = { workspace = true }
+ipnet = { workspace = true, features = ["serde"] }
 subtle = { workspace = true }
 socket2 = { workspace = true }
 # The logbook's database (ADR-0014), behind `logbook`, which the `minimal`

@@ -3321,6 +3321,7 @@ dependencies = [
  "meow-wireguard",
  "ml-kem",
  "parking_lot",
+ "pbkdf2 0.12.2",
  "psl",
  "quiche",
  "rand 0.9.5",

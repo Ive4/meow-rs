@@ -303,7 +303,10 @@ pub fn decode(text: &str) -> Result<Value> {
                 get("protocol")
             });
             if get("port").contains('-') {
-                proxy["port-range"] = json!(get("port"));
+                if let Some(fields) = proxy.as_object_mut() {
+                    fields.remove("port");
+                    fields.insert("port-range".into(), json!(get("port")));
+                }
             }
             for field in ["multiplexing", "handshake-mode", "traffic-pattern"] {
                 if !get(field).is_empty() {
@@ -766,4 +769,19 @@ fn transport_query(proxy: &Value, query: &mut Vec<(String, String)>) -> Result<(
         _ => bail!("No share-link encoding for transport {network}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, encode};
+
+    #[test]
+    fn mieru_range_links_declare_one_endpoint() {
+        let proxy = decode("mierus://loopback:fixture@127.0.0.1?port=8001-8003&protocol=UDP#range")
+            .unwrap();
+        assert_eq!(proxy["port-range"], "8001-8003");
+        assert!(proxy.get("port").is_none(), "{proxy}");
+        let decoded = decode(&encode(&proxy).unwrap()).unwrap();
+        assert_eq!(decoded, proxy);
+    }
 }
