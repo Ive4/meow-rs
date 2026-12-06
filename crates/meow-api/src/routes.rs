@@ -572,6 +572,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/configs",
             get(get_configs).put(put_configs).patch(update_configs),
         )
+        .route("/configs/geo", post(update_geodata))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -3290,7 +3291,14 @@ pub fn install_resolver_everywhere(
         "caller must hold the CONFIG_MUTATION lane"
     );
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
+    install_dns_consumers(tunnel, dns_server, dns);
+}
 
+fn install_dns_consumers(
+    tunnel: &Tunnel,
+    dns_server: &RwLock<Option<DnsServerHandle>>,
+    dns: &meow_config::DnsConfig,
+) {
     // Bind the dns-outbound indirection to the tunnel's live slot
     // (issue #974): `type: dns` leaves parsed under this or any earlier
     // config — including provider nodes — read the *generation* inside
@@ -6617,6 +6625,113 @@ fn reload_rejected(status: StatusCode, message: &str) -> Response {
     .field("error", message)
     .record();
     (status, Json(serde_json::json!({ "message": message }))).into_response()
+}
+
+async fn update_geodata(
+    State(state): State<Arc<AppState>>,
+    embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
+) -> Response {
+    let mutation = CONFIG_MUTATION.lock().await;
+    let raw = state.raw_config.read().clone();
+    let geo = match meow_config::geodata::parse_geodata(&raw) {
+        Ok(geo) => geo,
+        Err(err) => return geodata_failed(&err),
+    };
+    let view = state.tunnel.inner().routing_view();
+    let proxy_providers: HashMap<_, _> = state
+        .proxy_providers
+        .iter()
+        .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+        .collect();
+    let egress = meow_config::resolve_geodata_egress(
+        &raw,
+        &geo,
+        state.tunnel.mode(),
+        &view.route.proxies,
+        &proxy_providers
+            .iter()
+            .filter(|(_, provider)| !provider.declared_dialer_names().is_empty())
+            .map(|(name, _)| name.clone())
+            .collect(),
+    );
+    let cache_dir = state
+        .config_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .map(|path| config_cache_dir(&raw, path))
+        .or_else(|| embedded.map(|axum::Extension(root)| root.0));
+    let embedded_payloads = raw.flclash_require_provider_payloads == Some(true);
+    let rule_providers = state.rule_providers.read().clone();
+    let candidate = match meow_config::geodata::prepare_update(
+        raw.clone(),
+        cache_dir,
+        Arc::clone(&view.route.proxies),
+        view.route.dialer_registry.clone(),
+        rule_providers,
+        view.resolver,
+        egress,
+    )
+    .await
+    {
+        Ok(Some(candidate)) => candidate,
+        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+        Err(err) => return geodata_failed(&err),
+    };
+    if let Err((_, message)) = listener_route_deps_guard(
+        &state.listeners,
+        &raw,
+        &view.route.proxies,
+        &candidate.views().sub_rules,
+        &proxy_providers,
+    ) {
+        return geodata_failed(&anyhow::anyhow!("{message}"));
+    }
+    let (_lane, result) = run_owned_mutation(&state, mutation, move |state| async move {
+        let meow_config::geodata::GeoDataViews {
+            rules,
+            sub_rules,
+            rule_providers,
+            dns,
+        } = candidate.install().await?;
+        // Attach the dialer while the new resolver is still private.
+        publish_respect_rules(&dns, &state.tunnel);
+        state.tunnel.update_rules_and_resolver(
+            rules,
+            sub_rules,
+            meow_dns::ResolverGen {
+                resolver: Arc::clone(&dns.resolver),
+                enabled: dns.enabled,
+            },
+        );
+        install_dns_consumers(&state.tunnel, &state.dns_server, &dns);
+        if embedded_payloads {
+            *state.rule_providers.write() = rule_providers;
+        } else {
+            state
+                .rule_provider_refresh
+                .commit_registry(&state.rule_providers, rule_providers);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match result {
+        Ok(()) => {
+            logbook::event(
+                logbook::kind::GEODATA_UPDATE,
+                Level::Info,
+                "Replaced GeoData",
+            )
+            .record();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(err) => geodata_failed(&err),
+    }
+}
+
+fn geodata_failed(err: &anyhow::Error) -> Response {
+    let message = format!("GeoData update failed: {err:#}");
+    logbook::event(logbook::kind::GEODATA_UPDATE, Level::Error, message.clone()).record();
+    msg_err(StatusCode::INTERNAL_SERVER_ERROR, &message)
 }
 
 /// The logbook event of a committed `PUT /configs`; a warning when `force`

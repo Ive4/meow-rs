@@ -193,14 +193,14 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 11: GeoData 热替换
 
-**Files:** crates/meow-config/src/geodata.rs、crates/meow-api/src/routes.rs、crates/meow-tunnel/src/tunnel.rs、crates/meow-api/tests/api_test.rs。
+**Files:** `crates/meow-config/src/{geodata,rule_provider}.rs`、`crates/meow-config/Cargo.toml`、`crates/meow-api/src/routes.rs`、`crates/meow-api/tests/api_test.rs`、`crates/meow-app/src/geodata_fetch.rs`、`crates/meow-tunnel/src/{tunnel,tcp,udp}.rs`、使用同一快照的 HTTP、SOCKS5 UDP、TProxy、TUN、WireGuard、VLESS、AnyTLS 和 SS 入站，以及 API 兼容文档。
 
-**Interfaces:** POST /configs/geo 提交可校验的候选 GeoData 代际，并给出成功或保留上一代际的状态。
+**Interfaces:** `POST /configs/geo` 使用已提交配置的 URL 和出站策略。只刷新已引用的 GeoIP Country、ASN 和 GeoSite。成功返回 204，候选构建或文件安装失败时返回 500。规则匹配和 DNS 策略使用本次发布的同一代数据。
 
-- [ ] **写失败用例。** 新增 geodata_replacement_keeps_committed_generation，验证本地 fixture 改变规则和 DNS 观察结果，损坏数据、下载失败、并发读取均遵循旧或新完整代际。
-- [ ] **执行 RED。** `cargo test -p meow-api --locked --test api_test geodata_replacement_keeps_committed_generation`。基线无可用的热替换端点或旧结果不变。
-- [ ] **实现。** 校验所有引用后同步发布 GeoData 与规则、DNS 视图，沿用配置事务和回滚路径。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 meow-config GeoData 与 meow-api 配置回归。
+- [ ] **写失败用例。** 新增 `geodata_replacement_keeps_committed_generation`，通过本地 HTTP 数据源验证规则、classical 提供器与 DNS。覆盖损坏数据、缺失类别、HTTP 失败、下载期间读取及跨更新持有历史快照。
+- [ ] **执行 RED。** `cargo test -p meow-api --locked --test api_test geodata_replacement_keeps_committed_generation`。旧数据可查询，更新请求在基线上返回 404。
+- [ ] **实现。** 校验临时文件并构建候选规则和 DNS。文件安装失败时回滚已替换的文件。发布时保留现有代理和选择状态。手动与定时任务共用配置修改锁，定时任务保留原来的调度和失败处理。Classical 提供器使用已配置的文件、内联内容或 HTTP 缓存。
+- [ ] **验证 GREEN 和回归。** 运行目标 API 用例、`cargo test --locked -p meow-config --lib geodata` 与配置、转发和 DNS 回归。使用真实 `meow` 和本地 HTTP 数据源验证 Country MMDB、ASN MMDB、GeoSite、UDP DNS、错误数据回滚与后续全量重载。官方测试 MMDB 来源固定在 MaxMind-DB 的 `a48de898b69694c7d177c8918d98df91912338fc`。 [MaxMind 测试数据](https://github.com/maxmind/MaxMind-DB/tree/a48de898b69694c7d177c8918d98df91912338fc/test-data)
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(api): replace geodata without restarting` 并记录 `git rev-parse HEAD`。
 
 ### Task 12: Shadowrocket 配置导入

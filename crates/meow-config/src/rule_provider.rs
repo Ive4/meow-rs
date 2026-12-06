@@ -989,6 +989,35 @@ fn http_source<'a>(
     Ok((url, resolve_path(cfg, cache_dir, name, false)?))
 }
 
+/// Use the configured file or the last successfully parsed HTTP cache for a
+/// GeoData rebuild. All other providers can keep their current instances.
+pub(crate) fn cached_classical_geo_payloads(
+    providers: &HashMap<String, RawRuleProvider>,
+    cache_dir: Option<&Path>,
+) -> Result<PrefetchedPayloads> {
+    let mut payloads = PrefetchedPayloads::new();
+    for (name, config) in providers {
+        let entry = match config.provider_type.as_str() {
+            "inline" => continue,
+            "file" => read_file_payload(name, config, cache_dir)?,
+            "http" => {
+                let (_, path) = http_source(name, config, cache_dir)?;
+                let Some(Prefetched::Cached { bytes, .. }) = read_cache(path.as_deref()) else {
+                    return Err(anyhow!("rule-provider '{name}' has no usable cached payload for GeoData replacement"));
+                };
+                bytes
+            }
+            other => {
+                return Err(anyhow!(
+                    "rule-provider '{name}' has unsupported type '{other}'"
+                ))
+            }
+        };
+        payloads.insert(name.clone(), entry);
+    }
+    Ok(payloads)
+}
+
 /// The on-disk cache of an http provider, if it has a readable one.
 fn read_cache(cache_path: Option<&Path>) -> Option<Prefetched> {
     let path = cache_path?;

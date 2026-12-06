@@ -324,10 +324,9 @@ pub async fn missing_geosite_retry_loop(
     }
 }
 
-/// One auto-update round: download each DB the startup `needs` snapshot
-/// marks as referenced (each failure is logged and skipped — a partial
-/// update still commits), then serialize through the config lane to
-/// rebuild rules and republish the resolver. Split out of
+/// One auto-update round: hold the config lane across file replacements
+/// and the runtime rebuild. The startup `needs` snapshot selects DBs and
+/// each successful scheduled download can be published. Split out of
 /// `auto_update_loop` so the orchestration is directly testable without
 /// driving the ticker (issue #543 review).
 #[allow(clippy::too_many_arguments)]
@@ -350,6 +349,9 @@ async fn auto_update_tick(
     if !needs.asn && !needs.geosite {
         return;
     }
+    // The manual GeoData transaction stages, backs up and installs the
+    // same targets under this lane. Keep scheduled writes out of it.
+    let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
     let mut updated = Vec::new();
 
     let route = tunnel.route_snapshot();
@@ -388,10 +390,7 @@ async fn auto_update_tick(
         return;
     }
 
-    // Serialize against config commits and rebuild from the raw
-    // committed *inside* the lane — otherwise this rebuild could
-    // revert rules committed by a concurrent PUT (issue #514).
-    let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+    // Read the committed document while holding the same mutation lane.
     let raw = raw_config.read().clone();
     // Share the tunnel's resolver slot so the rebuilt DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).

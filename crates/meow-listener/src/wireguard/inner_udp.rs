@@ -119,22 +119,23 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
     // shared, not cloned: the flow-args Arc is dead after this point.
     metadata.special_route = route_override;
 
+    let routing = inner.routing_view();
     if matches!(
-        inner.pre_handle_metadata(&mut metadata),
+        inner.pre_handle_metadata_on(&routing, &mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         return Err("unmapped fake-ip destination".into());
     }
-    inner.pre_resolve(&mut metadata).await;
-    let probed = inner.resolve_udp_dst(&mut metadata).await;
+    let probed = inner.prepare_udp_route(&routing, &mut metadata).await;
 
     // A `resolve_udp_dst` probe already produced the committed decision —
     // use it so the direct-nameserver verdict and the route agree
     // (issue #974).
     let resolved = match probed {
         Some(target) => Some(target),
-        None => inner.resolve_proxy_flow(&mut metadata).await,
+        None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
     };
+    drop(routing);
     let Some(target) = resolved else {
         return Err(format!(
             "no matching rule for {}",

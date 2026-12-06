@@ -3,7 +3,7 @@ use crate::relay::{
     RELAY_BUF_SIZE,
 };
 use crate::statistics::Statistics;
-use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
+use crate::tunnel::{MatchedRule, ResolvedTarget, RoutingView, TunnelInner, UsingProxy};
 use meow_common::conn_note;
 use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
 use meow_common::traffic_ledger::Route;
@@ -487,15 +487,15 @@ async fn route_inbound_tcp_scoped<C>(
     // snooping-cache hostname fill-in). An unmapped fake-IP destination
     // is dropped — dialing it loops back into a fake-IP-routed inbound
     // (issue #618).
-    if !prepare_tcp_route(inner, &mut metadata) {
+    let admission = inner.tcp_admission();
+    let routing = inner.routing_view();
+    if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
         return;
     }
 
-    let admission = inner.tcp_admission();
-
     // Match rules with lazy enrichment: DNS pre-resolution and process
     // lookup run only if the scan reaches a rule that demands them.
-    let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
+    let Some(target) = inner.resolve_proxy_lazy_on(&routing, &mut metadata).await else {
         warn!(
             "{} no matching rule for {}",
             metadata.conn_type,
@@ -504,6 +504,7 @@ async fn route_inbound_tcp_scoped<C>(
         remember_tcp_route_failure(inner, &metadata);
         return;
     };
+    drop(routing);
 
     info!(
         "{} --> {} match {} using {}",
@@ -664,7 +665,15 @@ async fn route_inbound_tcp_scoped<C>(
 
 /// Prepare the metadata and start a diagnostic under the inbound's note scope.
 pub fn prepare_tcp_route(inner: &TunnelInner, metadata: &mut Metadata) -> bool {
-    let verdict = inner.pre_handle_metadata(metadata);
+    prepare_tcp_route_on(inner, &inner.routing_view(), metadata)
+}
+
+pub fn prepare_tcp_route_on(
+    inner: &TunnelInner,
+    view: &RoutingView,
+    metadata: &mut Metadata,
+) -> bool {
+    let verdict = inner.pre_handle_metadata_on(view, metadata);
     conn_notes::with_current(|notes| notes.start_diagnostic(&metadata.host));
     if matches!(verdict, crate::tunnel::PreHandleVerdict::Drop) {
         remember_tcp_route_failure(inner, metadata);

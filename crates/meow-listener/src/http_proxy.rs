@@ -2,7 +2,7 @@ use crate::sniffer::SnifferRuntime;
 use base64::Engine;
 use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
 use meow_common::{AuthConfig, ConnType, InboundRouteOverride, Metadata, Network};
-use meow_tunnel::tcp::{dial_routed_tcp, prepare_tcp_route, remember_tcp_route_failure};
+use meow_tunnel::tcp::{dial_routed_tcp, prepare_tcp_route_on, remember_tcp_route_failure};
 use meow_tunnel::{
     copy_bidirectional_buf_tracked_idle, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
     UsingProxy, RELAY_BUF_SIZE,
@@ -311,16 +311,18 @@ async fn handle_http_inner(
         debug!("HTTP {} to {}:{}", method, host, port);
 
         let inner = tunnel.inner();
-        if !prepare_tcp_route(inner, &mut metadata) {
+        let admission = inner.tcp_admission();
+        let routing = inner.routing_view();
+        if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
             write_bad_gateway(stream).await?;
             return Err("unmapped fake-ip destination".into());
         }
-        let admission = inner.tcp_admission();
-        let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
+        let Some(target) = inner.resolve_proxy_lazy_on(&routing, &mut metadata).await else {
             remember_tcp_route_failure(inner, &metadata);
             write_bad_gateway(stream).await?;
             return Err("no matching rule".into());
         };
+        drop(routing);
 
         info!(
             "{} --> {} match {} using {}",

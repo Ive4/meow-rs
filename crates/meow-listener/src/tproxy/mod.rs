@@ -910,11 +910,13 @@ async fn handle_tproxy_flow(
     );
 
     let inner = tunnel.inner();
+    let admission = inner.tcp_admission();
+    let routing = inner.routing_view();
     // Fake-IP → host rewrite / unmapped-fake-IP drop (issue #618). Runs
     // after the sniffer + snoop recovery above so a still-known host
     // rescues the flow instead of dropping it.
     if matches!(
-        inner.pre_handle_metadata(&mut metadata),
+        inner.pre_handle_metadata_on(&routing, &mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         return Err("unmapped fake-ip destination".into());
@@ -926,16 +928,16 @@ async fn handle_tproxy_flow(
     // matched by a domain rule never pays the resolution (issue #974
     // review — the eager `pre_resolve` could not answer a staged demand
     // at all).
-    let admission = inner.tcp_admission();
     let Some(ResolvedTarget {
         adapter: proxy,
         rule_name,
         rule_payload,
         route,
-    }) = inner.resolve_proxy_lazy(&mut metadata).await
+    }) = inner.resolve_proxy_lazy_on(&routing, &mut metadata).await
     else {
         return Err("no matching rule".into());
     };
+    drop(routing);
     // The registry pin is needed only until the dial resolves its chained
     // front hops — a long-lived relay must not pin the generation.
     let mut route = Some(route);

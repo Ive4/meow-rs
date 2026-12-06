@@ -72,6 +72,12 @@ pub struct RouteTable {
     pub rule_stats: Arc<crate::rule_stats::RuleStats>,
 }
 
+/// One lookup's rule table and resolver, pinned across its awaits.
+pub struct RoutingView {
+    pub route: Arc<RouteTable>,
+    pub resolver: Arc<Resolver>,
+}
+
 impl RouteTable {
     /// A table for `rules`, carrying the per-rule state (disabled switch,
     /// hits) of equal rules over from `prior` — a commit or subscription
@@ -130,8 +136,8 @@ impl RouteTable {
     }
 
     /// Whether the TOP-LEVEL rule set demands a resolved `dst_ip`.
-    /// Feeds the `needs_ip_resolution` atomic `pre_resolve` consults for
-    /// flows that scan the main table. A `sub-rules:` block's demand is
+    /// Feeds the eager resolver for flows that scan the main table.
+    /// A `sub-rules:` block's demand is
     /// deliberately not folded in: only a `rule:`-override flow can scan
     /// its block, so [`TunnelInner::pre_resolve`] reads the demand of the
     /// block the flow actually selected instead of holding unrelated
@@ -352,6 +358,14 @@ impl TunnelInner {
         Arc::clone(&self.route.read())
     }
 
+    pub fn routing_view(&self) -> RoutingView {
+        let route = self.route.read();
+        RoutingView {
+            route: Arc::clone(&route),
+            resolver: self.resolver(),
+        }
+    }
+
     /// Snapshot the current resolver generation: one short read lock +
     /// `Arc` clone. Always reflects the latest `Tunnel::set_resolver`.
     pub fn resolver(&self) -> Arc<Resolver> {
@@ -433,6 +447,18 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
+        Self::pre_handle_with(metadata, &self.resolver())
+    }
+
+    pub fn pre_handle_metadata_on(
+        &self,
+        view: &RoutingView,
+        metadata: &mut Metadata,
+    ) -> PreHandleVerdict {
+        Self::pre_handle_with(metadata, &view.resolver)
+    }
+
+    fn pre_handle_with(metadata: &mut Metadata, resolver: &Resolver) -> PreHandleVerdict {
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
@@ -463,7 +489,6 @@ impl TunnelInner {
             return PreHandleVerdict::Continue;
         };
         metadata.dst_ip = Some(ip);
-        let resolver = self.resolver();
         if resolver.in_fake_ip_range(ip) {
             match resolver.reverse_lookup(ip) {
                 Some(host) if !is_valid_host(&host) => {
@@ -616,15 +641,19 @@ impl TunnelInner {
     /// overwriting `dst_ip` here does not change which destination the proxy
     /// adapter dials.
     pub async fn pre_resolve(&self, metadata: &mut Metadata) {
+        Self::pre_resolve_on(&self.routing_view(), metadata).await;
+    }
+
+    async fn pre_resolve_on(view: &RoutingView, metadata: &mut Metadata) {
         if metadata.host.is_empty() || metadata.dst_ip.is_some() {
             return;
         }
         let needed = if !metadata.special_proxy().is_empty() {
             false
         } else if metadata.special_rules().is_empty() {
-            self.needs_ip_resolution.load(Ordering::Relaxed)
+            view.route.needs_ip_resolution()
         } else {
-            self.route()
+            view.route
                 .sub_rules
                 .get(metadata.special_rules())
                 .is_some_and(|b| b.compiled.needs_ip_resolution())
@@ -632,7 +661,7 @@ impl TunnelInner {
         if !needed {
             return;
         }
-        if let Some(real_ip) = self.resolver().resolve_ip_real(&metadata.host).await {
+        if let Some(real_ip) = view.resolver.resolve_ip_real(&metadata.host).await {
             debug!("pre_resolve: {} -> {}", metadata.host, real_ip);
             metadata.dst_ip = Some(real_ip);
         }
@@ -658,10 +687,30 @@ impl TunnelInner {
     /// reads and group selections can diverge again (issue #974 review).
     /// `None` means no probe ran; a live resolve carries no split window.
     pub async fn resolve_udp_dst(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
+        self.resolve_udp_dst_on(&self.routing_view(), metadata)
+            .await
+    }
+
+    /// Resolve the UDP destination using the view the caller retains for
+    /// policy lookup after checking its session cache.
+    pub async fn prepare_udp_route(
+        &self,
+        view: &RoutingView,
+        metadata: &mut Metadata,
+    ) -> Option<ResolvedTarget> {
+        Self::pre_resolve_on(view, metadata).await;
+        self.resolve_udp_dst_on(view, metadata).await
+    }
+
+    async fn resolve_udp_dst_on(
+        &self,
+        view: &RoutingView,
+        metadata: &mut Metadata,
+    ) -> Option<ResolvedTarget> {
         if metadata.dst_ip.is_some() || metadata.host.is_empty() {
             return None;
         }
-        let resolver = self.resolver();
+        let resolver = &view.resolver;
         metadata.dst_ip = resolver.resolve_ip_real(&metadata.host).await;
         if metadata.dst_ip.is_some() {
             return None;
@@ -673,12 +722,11 @@ impl TunnelInner {
         // bookkeeping is deferred into `hits` and tallied here exactly
         // once — the probe IS the flow's resolve, so its outcome is
         // counted but never doubled by a second scan (issue #882/#974).
-        let route = self.route();
         let mut probe_metadata = metadata.clone();
         let mut hits = DecisionHits::default();
         let target = self
             .resolve_proxy_inner_on(
-                &route,
+                view,
                 &mut probe_metadata,
                 RouteEvaluation::Live {
                     allow_ip: false,
@@ -701,7 +749,7 @@ impl TunnelInner {
         // `target-rematch-name` is part of the committed decision — and
         // charge the deferred bookkeeping.
         metadata.set_rematch_name(probe_metadata.rematch_name());
-        hits.record(&route, &self.stats);
+        hits.record(&view.route, &self.stats);
         // The probe skipped the pre-dispatch lookup (`record_hit = false`
         // in `resolve_proxy_inner_on`); the kept decision still owes
         // `always` mode its one scan, memo-shared like any flow's.
@@ -747,6 +795,24 @@ impl TunnelInner {
     /// consumes it. Every inbound listener should prefer this.
     pub async fn resolve_proxy_flow(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
         self.resolve_proxy_inner(metadata, true).await
+    }
+
+    pub async fn resolve_proxy_flow_on(
+        &self,
+        view: &RoutingView,
+        metadata: &mut Metadata,
+    ) -> Option<ResolvedTarget> {
+        self.resolve_proxy_inner_on(
+            view,
+            metadata,
+            RouteEvaluation::Live {
+                allow_ip: false,
+                record_hit: true,
+            },
+            None,
+        )
+        .await
+        .ok()
     }
 
     /// [`Self::resolve_proxy_flow`] with the hit bookkeeping optional:
@@ -879,9 +945,8 @@ impl TunnelInner {
         metadata: &mut Metadata,
         record_hit: bool,
     ) -> Option<ResolvedTarget> {
-        let route = self.route();
         self.resolve_proxy_inner_on(
-            &route,
+            &self.routing_view(),
             metadata,
             RouteEvaluation::Live {
                 allow_ip: false,
@@ -898,14 +963,15 @@ impl TunnelInner {
         &self,
         mut metadata: Metadata,
     ) -> std::result::Result<RoutePreview, RoutePreviewError> {
+        let view = self.routing_view();
         if matches!(
-            self.pre_handle_metadata(&mut metadata),
+            Self::pre_handle_with(&mut metadata, &view.resolver),
             PreHandleVerdict::Drop
         ) {
             return Err(RoutePreviewError::UnusableDestination);
         }
         let target = self
-            .resolve_proxy_inner_on(&self.route(), &mut metadata, RouteEvaluation::Preview, None)
+            .resolve_proxy_inner_on(&view, &mut metadata, RouteEvaluation::Preview, None)
             .await?;
         let outbound = crate::tcp::leaf_proxy(target.adapter.as_ref(), &metadata)
             .map(|leaf| SmolStr::from(leaf.name()));
@@ -925,11 +991,12 @@ impl TunnelInner {
     /// (`resolve_udp_dst`), callers that discard it pass `None`.
     async fn resolve_proxy_inner_on(
         &self,
-        route: &Arc<RouteTable>,
+        view: &RoutingView,
         metadata: &mut Metadata,
         evaluation: RouteEvaluation,
         deferred: Option<&mut DecisionHits>,
     ) -> std::result::Result<ResolvedTarget, RoutePreviewError> {
+        let route = &view.route;
         let mut scratch = DecisionHits::default();
         let hits = deferred.unwrap_or(&mut scratch);
         // Sample the live `find-process-mode` once for the whole
@@ -993,7 +1060,7 @@ impl TunnelInner {
                 // Eager callers own destination resolution (the UDP NAT key
                 // is built from `resolve_udp_dst` output), so IP demand may
                 // not stop the scan — only process demand may.
-                self.rule_route(route, metadata, process_mode, evaluation, hits)
+                self.rule_route(view, metadata, process_mode, evaluation, hits)
                     .await
             }
         }
@@ -1011,19 +1078,27 @@ impl TunnelInner {
     /// UDP paths must keep calling `pre_resolve`: their NAT session key
     /// requires a resolved `dst_ip` regardless of what the rules demand.
     pub async fn resolve_proxy_lazy(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
+        self.resolve_proxy_lazy_on(&self.routing_view(), metadata)
+            .await
+    }
+
+    pub async fn resolve_proxy_lazy_on(
+        &self,
+        view: &RoutingView,
+        metadata: &mut Metadata,
+    ) -> Option<ResolvedTarget> {
         let mode = *self.mode.read();
         // A forced `proxy:` overrides every mode upstream — it must win
         // before this early-out; the special-proxy flow then resolves
         // inside `resolve_proxy_inner` and never reaches lazy scanning.
         if mode != TunnelMode::Rule || !metadata.special_proxy().is_empty() {
-            return self.resolve_proxy_flow(metadata).await;
+            return self.resolve_proxy_flow_on(view, metadata).await;
         }
         let process_mode = self.process_policy.get();
         self.maybe_lookup_flow_process(metadata, process_mode).await;
-        let route = self.route();
         let mut hits = DecisionHits::default();
         self.rule_route(
-            &route,
+            view,
             metadata,
             process_mode,
             RouteEvaluation::Live {
@@ -1055,12 +1130,13 @@ impl TunnelInner {
     /// warns once at build and scans the main list instead.
     async fn rule_route(
         &self,
-        route: &Arc<RouteTable>,
+        view: &RoutingView,
         metadata: &mut Metadata,
         process_mode: ProcessLookupMode,
         evaluation: RouteEvaluation,
         hits: &mut DecisionHits,
     ) -> std::result::Result<ResolvedTarget, RoutePreviewError> {
+        let route = &view.route;
         const MAX_REMATCH_TRANSITIONS: usize = 32;
         let mut active = SmolStr::from(metadata.special_rules());
         let mut listener_seeded = !active.is_empty();
@@ -1088,7 +1164,7 @@ impl TunnelInner {
             };
             let (result, candidate) = self
                 .match_rule_route(
-                    route,
+                    view,
                     scan,
                     metadata,
                     evaluation,
@@ -1171,7 +1247,7 @@ impl TunnelInner {
     /// resolve is cached across rematch passes too.
     async fn match_rule_route<'a>(
         &self,
-        route: &'a Arc<RouteTable>,
+        view: &'a RoutingView,
         scan: RuleScan<'a>,
         metadata: &mut Metadata,
         evaluation: RouteEvaluation,
@@ -1181,6 +1257,7 @@ impl TunnelInner {
         (Option<CompiledMatchResult<'a>>, Option<RematchCandidate>),
         RoutePreviewError,
     > {
+        let route = &view.route;
         // A prior pass or the UDP route probe can have resolved the owner.
         if !evaluation.is_preview() && process_mode != ProcessLookupMode::Off {
             apply_stored_process(metadata);
@@ -1246,8 +1323,7 @@ impl TunnelInner {
                         // next rematch pass either.
                         *ip_attempted = true;
                         let started = std::time::Instant::now();
-                        if let Some(real_ip) = self.resolver().resolve_ip_real(&metadata.host).await
-                        {
+                        if let Some(real_ip) = view.resolver.resolve_ip_real(&metadata.host).await {
                             debug!("lazy resolve: {} -> {}", metadata.host, real_ip);
                             conn_note!(
                                 Rule,
@@ -2204,7 +2280,7 @@ impl Tunnel {
     }
 
     pub fn update_rules(&self, rules: Vec<Box<dyn Rule>>) {
-        self.update_rules_inner(rules, None);
+        self.update_rules_inner(rules, None, None);
     }
 
     /// [`Self::update_rules`] plus the `sub-rules:` blocks from the same
@@ -2217,13 +2293,24 @@ impl Tunnel {
         rules: Vec<Box<dyn Rule>>,
         sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
     ) {
-        self.update_rules_inner(rules, Some(sub_rules));
+        self.update_rules_inner(rules, Some(sub_rules), None);
+    }
+
+    /// Replace the rule table and its resolver from one GeoData build.
+    pub fn update_rules_and_resolver(
+        &self,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        resolver: meow_dns::ResolverGen,
+    ) {
+        self.update_rules_inner(rules, Some(sub_rules), Some(resolver));
     }
 
     fn update_rules_inner(
         &self,
         rules: Vec<Box<dyn Rule>>,
         sub_rules: Option<HashMap<String, meow_rules::sub_rule::SubRuleBlock>>,
+        resolver: Option<meow_dns::ResolverGen>,
     ) {
         let rule_stats = {
             let prior = self.route_snapshot();
@@ -2263,10 +2350,11 @@ impl Tunnel {
             self.inner
                 .needs_process_lookup
                 .store(needs_proc, Ordering::Relaxed);
-            (
-                std::mem::replace(&mut *route, Arc::new(new_route)),
-                needs_ip,
-            )
+            let previous = std::mem::replace(&mut *route, Arc::new(new_route));
+            if let Some(resolver) = resolver {
+                *self.inner.resolver.write() = resolver;
+            }
+            (previous, needs_ip)
         };
         // The superseded table's destructor cascade (rules, adapters,
         // possibly the last registry cell) runs outside the lock so

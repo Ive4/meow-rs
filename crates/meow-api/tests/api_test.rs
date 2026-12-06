@@ -8745,6 +8745,222 @@ async fn listener_shutdown_releases_current_acceptor_and_retired_sessions() {
     .expect("shutdown must join active and retired listener work");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn geodata_replacement_keeps_committed_generation() {
+    use meow_rules::mrs_parser::{write_geosite_mrs, GeositePayload};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let geosite_path = dir.path().join("geosite.mrs");
+    let site = |first: &str, second: &str| {
+        write_geosite_mrs(&GeositePayload {
+            categories: vec![
+                ("testcat".into(), vec![first.into()]),
+                ("provider-cat".into(), vec![second.into()]),
+            ],
+        })
+        .unwrap()
+    };
+    let before = site("other.example", "unused.example");
+    let after = site("hit.example", "provider.example");
+    std::fs::write(&geosite_path, &before).unwrap();
+
+    let source = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = source.local_addr().unwrap();
+    let served = after.clone();
+    let incomplete = write_geosite_mrs(&GeositePayload {
+        categories: vec![("testcat".into(), vec!["new.example".into()])],
+    })
+    .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let download_started = Arc::clone(&started);
+    let download_release = Arc::clone(&release);
+    let downloads = tokio::spawn(async move {
+        for (index, (status, bytes)) in [
+            ("200 OK", served.as_slice()),
+            ("200 OK", b"invalid geosite bytes".as_slice()),
+            ("200 OK", incomplete.as_slice()),
+            ("503 Service Unavailable", b"".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (socket, _) = source.accept().await.unwrap();
+            let mut input = BufReader::new(socket);
+            let mut line = String::new();
+            input.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /geosite "));
+            while !line.is_empty() && line != "\r\n" {
+                line.clear();
+                input.read_line(&mut line).await.unwrap();
+            }
+            if index == 0 {
+                download_started.notify_one();
+                download_release.notified().await;
+            }
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            input.get_mut().write_all(header.as_bytes()).await.unwrap();
+            input.get_mut().write_all(bytes).await.unwrap();
+        }
+    });
+
+    let yaml = format!(
+        "geodata:\n  geosite-path: '{}'\n  proxy: DIRECT\n  \
+         url: {{geosite: 'http://{address}/geosite'}}\n\
+         dns:\n  enable: true\n  nameserver: ['rcode://success']\n  \
+         nameserver-policy: {{'geosite:testcat': 'rcode://name_error', 'rule-set:site-provider': 'rcode://name_error'}}\n\
+         rule-providers:\n  site-provider: {{type: inline, behavior: classical, payload: ['GEOSITE,provider-cat']}}\n\
+         rules: ['GEOSITE,testcat,REJECT', 'RULE-SET,site-provider,REJECT', 'MATCH,DIRECT']\n",
+        geosite_path.display()
+    );
+    let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+    let state = test_state_ephemeral(raw.clone());
+    let providers = meow_config::rebuild_from_raw(&raw).unwrap().rule_providers;
+    *state.rule_providers.write() = providers.clone();
+    let route = state.tunnel.route_snapshot();
+    let original_dns = meow_config::parse_dns_from_raw(
+        &raw,
+        Some(dir.path()),
+        &route.proxies,
+        Some(&providers),
+        None,
+        None,
+        Some(&route.dialer_registry),
+    )
+    .await
+    .unwrap();
+    state.tunnel.set_resolver(original_dns.resolver, true);
+    let app = create_router(Arc::clone(&state));
+    let call = |method: &'static str, path: &'static str, body: &'static str| {
+        let app = app.clone();
+        async move {
+            let reply = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = reply.status();
+            let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = if bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            (status, json)
+        }
+    };
+    let observe = || async {
+        let (rule, dns) = tokio::join!(
+            call(
+                "POST",
+                "/rules/preview",
+                r#"{"host":"hit.example","port":443,"network":"tcp"}"#
+            ),
+            call("GET", "/dns/query?name=hit.example&type=TXT", ""),
+        );
+        assert_eq!(rule.0, StatusCode::OK);
+        assert_eq!(dns.0, StatusCode::OK);
+        (rule.1["policy"].clone(), dns.1["Status"].clone())
+    };
+
+    async fn observe_view(
+        tunnel: &Tunnel,
+        view: &meow_tunnel::tunnel::RoutingView,
+        hostname: &str,
+    ) -> (String, u16) {
+        let mut meta = meow_common::Metadata {
+            host: hostname.into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let target = tunnel
+            .inner()
+            .resolve_proxy_flow_on(view, &mut meta)
+            .await
+            .unwrap();
+        let name = format!("{hostname}.").parse().unwrap();
+        let answer = view
+            .resolver
+            .forward_generic(hostname, &name, hickory_proto::rr::RecordType::TXT)
+            .await
+            .unwrap();
+        (
+            target.adapter.name().to_owned(),
+            answer.metadata.response_code.into(),
+        )
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let old = (serde_json::json!("DIRECT"), serde_json::json!(0));
+        let new = (serde_json::json!("REJECT"), serde_json::json!(3));
+        assert_eq!(observe().await, old);
+        let original = state.tunnel.inner().routing_view();
+        let request = call("POST", "/configs/geo", "");
+        tokio::pin!(request);
+        tokio::select! {
+            () = started.notified() => {},
+            response = &mut request => panic!("update completed before fetching the candidate: {response:?}"),
+        }
+        assert_eq!(observe().await, old);
+        assert_eq!(std::fs::read(&geosite_path).unwrap(), before);
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn({
+            let tunnel = state.tunnel.clone();
+            async move {
+                loop {
+                    let view = tunnel.inner().routing_view();
+                    for host in ["hit.example", "provider.example"] {
+                        let (policy, rcode) = observe_view(&tunnel, &view, host).await;
+                        assert!(matches!((policy.as_str(), rcode), ("DIRECT", 0) | ("REJECT", 3)),
+                            "mixed GeoData for {host}: {policy}, {rcode}");
+                    }
+                    if stopped.try_recv().is_ok() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        release.notify_one();
+        let (status, message) = request.await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{message}");
+        assert_eq!(observe().await, new);
+        stop.send(()).unwrap();
+        reader.await.unwrap();
+        assert_eq!(observe_view(&state.tunnel, &original, "provider.example").await, ("DIRECT".into(), 0));
+        let installed = state.tunnel.inner().routing_view();
+        assert_eq!(observe_view(&state.tunnel, &installed, "provider.example").await, ("REJECT".into(), 3));
+        assert_eq!(std::fs::read(&geosite_path).unwrap(), after);
+
+        for _ in 0..3 {
+            let (status, error) = call("POST", "/configs/geo", "").await;
+            assert!(
+                status.is_server_error(),
+                "unexpected response {status}: {error}"
+            );
+            assert_eq!(observe().await, new);
+            assert_eq!(std::fs::read(&geosite_path).unwrap(), after);
+        }
+        downloads.await.unwrap();
+    })
+    .await
+    .expect("local GeoData fixture and updates must finish promptly");
+    meow_common::clear_host_resolver();
+}
+
 /// Force the real routing/DNS await to straddle two completed PUT requests.
 /// Before #510, this flow registers only after close_all and dials DIRECT
 /// using the old IP-CIDR rule, even though the active policy is now REJECT.

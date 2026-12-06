@@ -1345,16 +1345,16 @@ async fn run_ss_udp_flow<S>(
 
     // Re-run the fake-IP gate — idempotent, and it catches a fake-IP pool
     // state change in the loop→task gap (socks5_udp parity, #625 review).
+    let routing = inner.routing_view();
     if matches!(
-        inner.pre_handle_metadata(&mut metadata),
+        inner.pre_handle_metadata_on(&routing, &mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         return;
     }
     // UDP keeps the eager pre_resolve (no lazy enrichment): transports
     // dial `dst_ip` regardless of what the rules demand.
-    inner.pre_resolve(&mut metadata).await;
-    let probed = inner.resolve_udp_dst(&mut metadata).await;
+    let probed = inner.prepare_udp_route(&routing, &mut metadata).await;
 
     // Taken before the dial so a flush landing mid-dial still ends the flow
     // (issue #695): its socket may predate the new outbound binding.
@@ -1370,8 +1370,9 @@ async fn run_ss_udp_flow<S>(
         // route agree (issue #974).
         let resolved = match probed {
             Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
+            None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
         };
+        drop(routing);
         let Some(target) = resolved else {
             debug!(
                 "ss udp flow: no matching rule for {}",

@@ -518,8 +518,9 @@ pub async fn handle_udp(
     // snooping-cache hostname fill-in). An unmapped fake-IP destination
     // is dropped — dialing it loops back into a fake-IP-routed inbound
     // (issue #618).
+    let routing = tunnel.routing_view();
     if matches!(
-        tunnel.pre_handle_metadata(&mut metadata),
+        tunnel.pre_handle_metadata_on(&routing, &mut metadata),
         crate::tunnel::PreHandleVerdict::Drop
     ) {
         return;
@@ -551,7 +552,6 @@ pub async fn handle_udp(
     // the eager pre_resolve + resolve_proxy_flow pair (no lazy
     // enrichment): the NAT session key below requires a resolved dst_ip
     // regardless of what the rules demand.
-    tunnel.pre_resolve(&mut metadata).await;
 
     // Rule-demand gating is only an optimization. UDP still requires a real
     // address for its NAT key and outbound packet API, including after a
@@ -559,7 +559,7 @@ pub async fn handle_udp(
     // When the direct-nameserver probe ran it already produced the flow's
     // committed decision — use it verbatim; re-scanning after its dst_ip
     // fill could match a slot the probe legitimately skipped (issue #974).
-    let probed = tunnel.resolve_udp_dst(&mut metadata).await;
+    let probed = tunnel.prepare_udp_route(&routing, &mut metadata).await;
 
     // Build destination SocketAddr for the NAT key.
     // pre_resolve() populates dst_ip for any hostname; if it is still None
@@ -587,8 +587,9 @@ pub async fn handle_udp(
     // one socket-table scan per flow at most (issue #974).
     let resolved = match probed {
         Some(target) => Some(target),
-        None => tunnel.resolve_proxy_flow(&mut metadata).await,
+        None => tunnel.resolve_proxy_flow_on(&routing, &mut metadata).await,
     };
+    drop(routing);
     let Some(target) = resolved else {
         warn!("no matching rule for UDP {}", metadata.remote_address());
         return;

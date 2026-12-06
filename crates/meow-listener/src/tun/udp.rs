@@ -630,8 +630,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
     };
 
+    let inner = tunnel.inner();
+    let routing = inner.routing_view();
     if sniffer.is_some() {
-        crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
+        crate::sniffer::prefill_host(&routing.resolver, &mut metadata);
     }
     if let Some(rt) = sniffer.as_deref().filter(|rt| rt.wants_quic(&metadata)) {
         let deadline = Instant::now() + rt.timeout();
@@ -659,9 +661,8 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
     }
 
-    let inner = tunnel.inner();
     if matches!(
-        inner.pre_handle_metadata(&mut metadata),
+        inner.pre_handle_metadata_on(&routing, &mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         drop_held(&held);
@@ -670,8 +671,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     // UDP keeps eager destination resolution: the outbound
     // packet API below needs a resolved dst_ip regardless of what the rules
     // demand — including after a fake-IP was rewritten back to a hostname.
-    let mut probe_target = None;
-    tokio::select! {
+    let probe_target = tokio::select! {
         biased;
         () = flush.flushed() => {
             drop_held(&held);
@@ -679,11 +679,8 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             // metadata half-resolved; it is never read after this return.
             return Ok(());
         }
-        () = async {
-            inner.pre_resolve(&mut metadata).await;
-            probe_target = inner.resolve_udp_dst(&mut metadata).await;
-        } => {}
-    }
+        target = inner.prepare_udp_route(&routing, &mut metadata) => target,
+    };
     // Non-hijacked client traffic follows the same policy on every port.
     // A `resolve_udp_dst` probe already produced the committed decision —
     // use it so the direct-nameserver verdict and the route agree
@@ -691,7 +688,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let resolve = async {
         match probe_target {
             Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
+            None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
         }
     };
     let target = tokio::select! {
@@ -702,6 +699,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
         target = resolve => target,
     };
+    drop(routing);
     let Some(target) = target else {
         drop_held(&held);
         return Err(format!(

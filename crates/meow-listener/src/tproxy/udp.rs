@@ -117,8 +117,9 @@ pub(super) mod flow {
         metadata.special_route = route_override;
 
         let inner = tunnel.inner();
+        let routing = inner.routing_view();
         if matches!(
-            inner.pre_handle_metadata(&mut metadata),
+            inner.pre_handle_metadata_on(&routing, &mut metadata),
             meow_tunnel::PreHandleVerdict::Drop
         ) {
             return Err("unmapped fake-ip destination".into());
@@ -126,8 +127,7 @@ pub(super) mod flow {
         // UDP keeps the eager pre_resolve (no lazy enrichment): transports
         // dial `dst_ip` regardless of what the rules demand — including
         // after a fake-IP was rewritten back to a hostname.
-        inner.pre_resolve(&mut metadata).await;
-        let probed = inner.resolve_udp_dst(&mut metadata).await;
+        let probed = inner.prepare_udp_route(&routing, &mut metadata).await;
 
         // Port 53 follows ordinary routing — no implicit DNS hijack here
         // (external rules feed queries to the standalone DNS server if
@@ -141,8 +141,9 @@ pub(super) mod flow {
         // route agree (issue #974).
         let resolved = match probed {
             Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
+            None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
         };
+        drop(routing);
         let Some(target) = resolved else {
             return Err(format!(
                 "no matching rule for {}",

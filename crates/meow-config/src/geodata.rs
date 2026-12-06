@@ -1,7 +1,11 @@
 use crate::internal_http;
 use crate::raw::{RawConfig, RawGeoDataConfig};
+use crate::rule_provider::{self, RuleProvider};
 use anyhow::anyhow;
 use meow_common::adapter::Proxy;
+use meow_rules::RuleSetBehavior;
+use smol_str::SmolStr;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -386,10 +390,368 @@ pub async fn download_and_replace(
     Ok(())
 }
 
+/// Rules, providers and resolver compiled against the same set of GeoData.
+pub struct GeoDataViews {
+    pub rules: Vec<Box<dyn meow_common::Rule>>,
+    pub sub_rules: crate::sub_rules_parser::SubRuleBlocks,
+    pub rule_providers: HashMap<String, Arc<RuleProvider>>,
+    pub dns: crate::DnsConfig,
+}
+
+pub struct GeoDataUpdate {
+    files: GeoDataFiles,
+    views: GeoDataViews,
+}
+
+impl GeoDataUpdate {
+    pub fn views(&self) -> &GeoDataViews {
+        &self.views
+    }
+
+    /// Replace the cache files before handing the validated views to the
+    /// caller. The configuration mutation lane must cover both operations.
+    pub async fn install(self) -> anyhow::Result<GeoDataViews> {
+        let Self { files, views } = self;
+        crate::spawn_blocking_with_current_dispatcher(move || files.install()).await??;
+        Ok(views)
+    }
+}
+
+/// Build a GeoData-only update using the committed proxy map and provider
+/// sources. No producer starts serving the candidate during preparation.
+pub async fn prepare_update(
+    raw: RawConfig,
+    cache_dir: Option<PathBuf>,
+    proxies: Arc<HashMap<SmolStr, Arc<dyn Proxy>>>,
+    dialer_registry: meow_proxy::dialer::ProxyRegistry,
+    rule_providers: HashMap<String, Arc<RuleProvider>>,
+    prior_resolver: Arc<meow_dns::Resolver>,
+    egress: GeodataEgress,
+) -> anyhow::Result<Option<GeoDataUpdate>> {
+    let geo = parse_geodata(&raw)?;
+    let classical: HashMap<_, _> = raw
+        .rule_providers
+        .as_ref()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| {
+            rule_providers
+                .get(*name)
+                .is_some_and(|p| p.behavior == RuleSetBehavior::Classical)
+        })
+        .map(|(name, cfg)| (name.clone(), cfg.clone()))
+        .collect();
+    let (classical, payloads) = crate::spawn_blocking_with_current_dispatcher({
+        let cache_dir = cache_dir.clone();
+        move || -> anyhow::Result<_> {
+            let payloads =
+                rule_provider::cached_classical_geo_payloads(&classical, cache_dir.as_deref())?;
+            Ok((classical, payloads))
+        }
+    })
+    .await??;
+    let lines = crate::collect_geo_scan_lines(&raw, &payloads);
+    let needs = crate::geo_references(&raw, &lines);
+    if !(needs.mmdb || needs.asn || needs.geosite) {
+        return Ok(None);
+    }
+    let files = GeoDataFiles::stage(geo, needs, &egress).await?;
+    let (rules, sub_rules, rule_providers, geosite) = crate::spawn_blocking_with_current_dispatcher({
+        let proxies = Arc::clone(&proxies);
+        let registry = dialer_registry.clone();
+        let raw = raw.clone();
+        let cache_dir = cache_dir.clone();
+        let geo = files.config.clone();
+        move || -> anyhow::Result<_> {
+            use maxminddb::PathElement::Key;
+            if let Some(path) = geo.mmdb_path.as_deref().filter(|_| needs.mmdb) {
+                validate_mmdb::<String>(path, "GeoIP", &[Key("country"), Key("iso_code")])?;
+            }
+            if let Some(path) = geo.asn_path.as_deref().filter(|_| needs.asn) {
+                validate_mmdb::<u32>(path, "ASN", &[Key("autonomous_system_number")])?;
+            }
+            let ctx = crate::build_parser_context_with_geo(&raw, &geo, &payloads)?;
+            if needs.geosite {
+                let db = ctx.geosite.as_ref().ok_or_else(|| anyhow!("GeoSite candidate is missing or invalid"))?;
+                let mut categories = crate::collect_geosite_categories(&lines);
+                categories.extend(crate::collect_dns_policy_geosite_categories(&raw));
+                for key in categories {
+                    if db.resolve_keys(&key).is_none() {
+                        return Err(anyhow!("GeoSite candidate is missing the referenced category '{key}'"));
+                    }
+                }
+            }
+            let strict = raw.strict.unwrap_or(false);
+            let default_proxy = internal_http::first_named_proxy(raw.proxies.as_deref(), &proxies);
+            let mut providers = rule_providers;
+            let rebuilt = rule_provider::load_providers_prefetched(
+                &classical,
+                cache_dir.as_deref(),
+                &ctx,
+                default_proxy.as_ref(),
+                &|name| proxies.get(name).cloned(),
+                &payloads,
+                Some(&registry),
+                strict,
+                &mut crate::DroppedProviders::default(),
+            )?;
+            for name in classical.keys() {
+                let candidate = rebuilt.get(name)
+                    .filter(|p| p.has_payload())
+                    .ok_or_else(|| anyhow!("could not reparse rule-provider '{name}' with the candidate GeoData"))?;
+                providers.insert(name.clone(), Arc::clone(candidate));
+            }
+
+            let sets = rule_provider::live_ruleset_map(&providers);
+            let sub_rules = match &raw.sub_rules {
+                Some(blocks) => crate::sub_rules_parser::parse_sub_rules(blocks, &sets, &ctx, strict)?,
+                None => HashMap::new(),
+            };
+            let rules = crate::rule_parser::parse_rules_full(
+                raw.rules.as_deref().unwrap_or_default(), &sets, &ctx, &sub_rules, strict,
+            )?;
+            Ok((rules, sub_rules, providers, ctx.geosite))
+        }
+    }).await??;
+    crate::dns_parser::validate_node_policy_sources(&raw)?;
+    let bound_proxies = crate::dns_proxy::registry(&proxies, &dialer_registry);
+    let dns = crate::dns_parser::parse_dns(
+        &raw,
+        files.config.mmdb_path.as_deref(),
+        cache_dir.as_deref(),
+        &bound_proxies,
+        geosite,
+        &rule_providers,
+        Some(&prior_resolver),
+    )
+    .await?;
+    Ok(Some(GeoDataUpdate {
+        files,
+        views: GeoDataViews {
+            rules,
+            sub_rules,
+            rule_providers,
+            dns,
+        },
+    }))
+}
+
+fn validate_mmdb<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    kind: &str,
+    field: &[maxminddb::PathElement<'_>],
+) -> anyhow::Result<()> {
+    let reader = crate::load_mmdb_mmap(path, kind, "GeoData update")?;
+    for record in reader.networks(Default::default())? {
+        if record?.decode_path::<T>(field)?.is_some() {
+            return Ok(());
+        }
+    }
+    Err(anyhow!("{kind} candidate contains no {kind} records"))
+}
+
+fn current_geosite_path() -> PathBuf {
+    meow_rules::geosite::default_geosite_candidates()
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap_or_else(crate::default_geosite_path)
+}
+
+/// Candidate databases live on the destination volumes until both routing
+/// and DNS can be built against them.
+struct GeoDataFiles {
+    config: GeoDataConfig,
+    staged: Vec<StagedDatabase>,
+}
+
+struct StagedDatabase {
+    target: PathBuf,
+    workspace: tempfile::TempDir,
+    had_previous: bool,
+}
+
+impl StagedDatabase {
+    fn candidate(&self) -> PathBuf {
+        self.workspace.path().join("candidate")
+    }
+
+    fn backup(&self) -> PathBuf {
+        self.workspace.path().join("previous")
+    }
+
+    /// Copy the previous file before any candidate replaces its target.
+    fn backup_existing(&mut self) -> std::io::Result<()> {
+        match std::fs::copy(&self.target, self.backup()) {
+            Ok(_) => self.had_previous = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    fn restore(&self) -> std::io::Result<()> {
+        if self.had_previous {
+            std::fs::rename(self.backup(), &self.target)
+        } else {
+            std::fs::remove_file(&self.target)
+        }
+    }
+}
+
+impl GeoDataFiles {
+    async fn stage(
+        mut config: GeoDataConfig,
+        needs: crate::GeoDataNeeds,
+        egress: &GeodataEgress,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
+        let inputs = [
+            (
+                needs.mmdb,
+                &config.mmdb_url,
+                &mut config.mmdb_path,
+                crate::default_geoip_path as fn() -> PathBuf,
+            ),
+            (
+                needs.asn,
+                &config.asn_url,
+                &mut config.asn_path,
+                crate::default_asn_path,
+            ),
+            (
+                needs.geosite,
+                &config.geosite_url,
+                &mut config.geosite_path,
+                current_geosite_path,
+            ),
+        ];
+        let mut staged: Vec<StagedDatabase> = Vec::new();
+        for (needed, url, path, default) in inputs {
+            if !needed {
+                continue;
+            }
+            let target = path.clone().unwrap_or_else(default);
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            tokio::fs::create_dir_all(parent).await?;
+            let target = match tokio::fs::canonicalize(&target).await {
+                Ok(resolved) => resolved,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::fs::canonicalize(parent).await?.join(
+                        target
+                            .file_name()
+                            .context("GeoData target must be a file")?,
+                    )
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if staged.iter().any(|file| same_target(&file.target, &target)) {
+                return Err(anyhow!(
+                    "GeoData databases share target {}",
+                    target.display()
+                ));
+            }
+            let parent = target.parent().context("GeoData target has no parent")?;
+            let workspace = tempfile::Builder::new()
+                .prefix(".geodata-")
+                .tempdir_in(parent)?;
+            let file = StagedDatabase {
+                target,
+                workspace,
+                had_previous: false,
+            };
+            let candidate = file.candidate();
+            download_and_replace(url, &candidate, egress).await?;
+            *path = Some(candidate);
+            staged.push(file);
+        }
+        Ok(Self { config, staged })
+    }
+
+    fn install(mut self) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        for db in &mut self.staged {
+            db.backup_existing()
+                .with_context(|| format!("backing up {}", db.target.display()))?;
+        }
+        for (installed, db) in self.staged.iter().enumerate() {
+            if let Err(err) = std::fs::rename(db.candidate(), &db.target) {
+                let error = format!("installing {}: {err}", db.target.display());
+                let mut failed = vec![];
+                for previous in self.staged.drain(..installed).rev() {
+                    if let Err(rollback) = previous.restore() {
+                        let backup = previous.workspace.keep();
+                        failed.push(format!(
+                            "{}: {rollback} (recovery files at {})",
+                            previous.target.display(),
+                            backup.display()
+                        ));
+                    }
+                }
+                return Err(if failed.is_empty() {
+                    anyhow!(error)
+                } else {
+                    anyhow!("{error}; rollback failed for {}", failed.join(", "))
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn same_target(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::raw::{RawGeoDataConfig, RawGeoDataUrls, RawGeoXUrl};
+
+    #[test]
+    fn geo_update_restores_files_when_a_later_rename_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        for original in [Some(b"previous" as &[u8]), None] {
+            let first = StagedDatabase {
+                target: directory.path().join("first"),
+                workspace: tempfile::tempdir_in(directory.path()).unwrap(),
+                had_previous: false,
+            };
+            if let Some(original) = original {
+                std::fs::write(&first.target, original).unwrap();
+            }
+            std::fs::write(first.candidate(), b"candidate").unwrap();
+            let first_target = first.target.clone();
+            let second = StagedDatabase {
+                target: directory.path().join("second"),
+                workspace: tempfile::tempdir_in(directory.path()).unwrap(),
+                had_previous: false,
+            };
+            std::fs::write(&second.target, b"second previous").unwrap();
+            let second_target = second.target.clone();
+            // The second staged file is absent at install time.
+            let result = GeoDataFiles {
+                config: GeoDataConfig::default(),
+                staged: vec![first, second],
+            }
+            .install();
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&first_target).ok().as_deref(), original);
+            assert_eq!(std::fs::read(second_target).unwrap(), b"second previous");
+            if original.is_some() {
+                std::fs::remove_file(first_target).unwrap();
+            }
+        }
+    }
 
     fn raw_defaults() -> RawGeoDataConfig {
         RawGeoDataConfig::default()
