@@ -116,6 +116,35 @@ matching actions. Unmatched requests go through the regular forwarding
 path. CONNECT uses the tunnel path. Validate a new table with `meow -t`
 or apply it with `PUT /configs`.
 
+## Map Local
+
+Use a `map-local` entry in the same `http-actions` table to serve a file or
+an inline response. The first matching action wins.
+
+```yaml
+http-actions:
+  - match: '^http://example\.test/api/profile$'
+    action: map-local
+    file: fixtures/profile.json
+    content-type: application/json
+  - match: '^http://example\.test/health$'
+    action: map-local
+    status: 202
+    body: 'ready'
+```
+
+Set exactly one of `file` or `body`. Files resolve inside the Core home
+directory selected by `-d` or the default home. The core reads the files
+when it validates or reloads the configuration. Requests use that prepared
+version until the next successful reload. Missing, non-regular, and
+out-of-home files cause configuration validation to fail. The table can
+hold up to 128 MiB of response bodies in total.
+
+Map Local uses status 200 by default. Provide `content-type` to override
+the default of `application/octet-stream` for files or
+`text/plain; charset=utf-8` for inline text. HEAD returns the corresponding
+GET response headers.
+
 ## Static hosts
 
 `hosts` maps names to one or more IPs, consulted before upstream DNS (when

@@ -10102,7 +10102,7 @@ async fn build_config_inner(
     // must reject the document without the ECH pre-resolution or provider
     // fetches below ever opening a socket. The resolvers are pure over
     // `raw` — nothing they read is mutated by the passes that follow.
-    let http_actions = resolve_http_actions(&raw)?;
+    let http_actions = resolve_http_actions(&raw).await?;
     let ntp_resolved_for_config = resolve_ntp(&raw)?;
     // `tcp-idle-timeout` — resolution and validation live in
     // [`resolve_tcp_idle_timeout`], which `PUT /configs` also gates

@@ -1606,6 +1606,15 @@ pub enum RawHttpAction {
         status: Option<u16>,
         location: String,
     },
+    MapLocal {
+        #[serde(rename = "match")]
+        pattern: String,
+        status: Option<u16>,
+        #[serde(rename = "content-type")]
+        content_type: Option<String>,
+        file: Option<String>,
+        body: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

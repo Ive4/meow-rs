@@ -244,14 +244,13 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 16: Map Local
 
-**Files:** crates/meow-config/src/raw.rs、crates/meow-config/src/safe_path.rs、crates/meow-listener/src/http_proxy.rs、crates/meow-listener/tests/http_proxy_strict.rs。
+**Files:** `crates/meow-config/src/{raw,http_actions,safe_path,lib}.rs`、`crates/meow-common/src/http_action.rs`、`crates/meow-listener/src/http_proxy.rs` 与 `tests/http_proxy_strict.rs`、控制器配置事务、锁文件及配置指南。
 
-**Interfaces:** 沿 URL 重写引入的有序规则表增加本地文件和固定响应动作。
+**Interfaces:** 同一张 `http-actions` 表接收 `map-local`。每条动作提供文件或固定正文，按表中先后与重定向一同匹配。文件在配置校验时限制在 Core home 并读成待发布内容。
 
-- [ ] **写失败用例。** 新增 http_map_local_first_match，验证字节、状态、缺文件、越界拒绝、未命中代理，以及重写与本地响应同时匹配时以表中首项为准。
-- [ ] **执行 RED。** `cargo test -p meow-listener --locked --test http_proxy_strict http_map_local_first_match`。基线不识别本地响应动作。
-- [ ] **实现。** 在同一匹配结果处理动作，使用现有安全路径能力校验文件，保留直接匹配的性能边界。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 http_proxy_strict 全套及实际 Core 的局部响应路径。
+- [ ] **写失败用例并执行 RED。** `cargo test --locked -p meow-listener --features listener-http,listener-mixed --test http_proxy_strict http_map_local_first_match`。基线不识别 `map-local`。
+- [ ] **实现。** 复用安全路径和有界读取。候选预先生成状态、头和响应内容，命中后返回字节。HEAD 返回相应的响应头。
+- [ ] **验证 GREEN 和回归。** 检查正文、状态、重叠顺序、缺文件、越界、正常转发及无效更新回滚。用实际 `meow` 在端口更新时验证文件内容一起发布。运行 HTTP、配置、API 和应用回归及构建检查。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(listener): map HTTP requests to local responses` 并记录 `git rev-parse HEAD`。
 
 ### Task 17: Windows TUN

@@ -304,7 +304,7 @@ http-actions:
         ))
         .unwrap();
         let tunnel = direct_tunnel();
-        tunnel.set_http_actions(meow_config::resolve_http_actions(&raw).unwrap());
+        tunnel.set_http_actions(meow_config::resolve_http_actions(&raw).await.unwrap());
 
         for (request, expected) in [
             (
@@ -342,4 +342,88 @@ http-actions:
     })
     .await
     .expect("explicit HTTP actions and origin forwarding must finish promptly");
+}
+
+#[tokio::test]
+async fn http_map_local_first_match() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        meow_common::set_home_dir(home.clone());
+        let expected = b"\0local\xffpayload";
+        std::fs::write(home.join("response.bin"), expected).unwrap();
+        std::fs::write(dir.path().join("outside.bin"), b"outside the profile").unwrap();
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"GET /untouched HTTP/1.1\r\n"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin")
+                .await.unwrap();
+        });
+
+        let prefix = format!(r"^http://127\.0\.0\.1:{}/", addr.port());
+        let yaml = format!(
+            r#"
+http-actions:
+  - {{match: '{prefix}redirect$', action: redirect, location: 'https://local.example/new'}}
+  - {{match: '{prefix}(file|redirect)$', action: map-local, file: response.bin, status: 201, content-type: application/x-fixture}}
+  - {{match: '{prefix}file$', action: redirect, location: 'https://local.example/wrong'}}
+  - {{match: '{prefix}stub$', action: map-local, body: 'offline fixture', status: 202}}
+"#
+        );
+
+        let raw = meow_config::parse_raw_yaml(&yaml).expect("Map Local parses in the shared table");
+        let tunnel = direct_tunnel();
+        tunnel.set_http_actions(meow_config::resolve_http_actions(&raw).await.unwrap());
+
+        for (method, path, status, body) in [
+            ("GET", "/file", 201, expected.as_slice()),
+            ("HEAD", "/file", 201, b""),
+            ("GET", "/stub", 202, b"offline fixture"),
+            ("GET", "/redirect", 302, b""),
+            ("GET", "/untouched", 200, b"origin"),
+        ] {
+            let (server, mut client) = loopback_pair().await;
+            let tunnel = tunnel.clone();
+            let handler = tokio::spawn(async move {
+                meow_listener::http_proxy::handle_http(
+                    &tunnel, server, "127.0.0.1:1".parse().unwrap(), None, None, "test", 0, None,
+                ).await;
+            });
+            client.write_all(format!(
+                "{method} http://{addr}{path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = std::str::from_utf8(&response[..split]).unwrap();
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+            assert_eq!(&response[split + 4..], body, "{method} {path}");
+            if path == "/file" {
+                assert!(head.contains("Content-Type: application/x-fixture"), "{head}");
+                assert!(head.contains(&format!("Content-Length: {}", expected.len())), "{head}");
+            }
+            if path == "/redirect" {
+                assert!(head.contains("Location: https://local.example/new"), "{head}");
+            }
+            handler.await.unwrap();
+        }
+        origin.await.unwrap();
+
+        for (file, expected) in [("missing.bin", "cannot read"), ("../outside.bin", "escapes")] {
+            let invalid = meow_config::parse_raw_yaml(&yaml.replace("response.bin", file)).unwrap();
+            let result = meow_config::resolve_http_actions(&invalid).await;
+            assert!(matches!(result, Err(ref err) if format!("{err:#}").contains(expected)));
+        }
+    })
+    .await
+    .expect("Map Local wire requests and the controlled origin must finish");
 }

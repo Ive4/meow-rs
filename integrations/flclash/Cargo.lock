@@ -2537,6 +2537,7 @@ dependencies = [
  "dashmap",
  "fancy-regex",
  "hickory-proto",
+ "http",
  "httparse",
  "indexmap",
  "ipnet",

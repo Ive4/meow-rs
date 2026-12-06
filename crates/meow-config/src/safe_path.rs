@@ -181,6 +181,19 @@ pub fn resolve_home_contained(requested: &Path) -> Result<PathBuf, String> {
     )
 }
 
+/// Map Local publishes the file to HTTP clients. Keep its root at the
+/// Core home independently of the provider path exceptions.
+pub(crate) fn resolve_map_local_file(requested: &Path) -> Result<PathBuf, String> {
+    resolve_contained_impl(
+        &meow_common::resolved_home_dir(),
+        requested,
+        false,
+        &SafePaths::default(),
+        false,
+    )
+    .map_err(|_| "response file escapes the meow home or cannot be resolved".to_owned())
+}
+
 fn warn_skip_active(requested: &Path, base: &Path, how: &str, redact_input: bool) {
     if redact_input {
         warn!(

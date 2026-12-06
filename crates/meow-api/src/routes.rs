@@ -5584,7 +5584,7 @@ async fn put_configs(
         }
     };
 
-    let http_actions = match meow_config::resolve_http_actions(&raw_config) {
+    let http_actions = match meow_config::resolve_http_actions(&raw_config).await {
         Ok(actions) => actions,
         Err(err) => {
             return reload_rejected(
@@ -5788,6 +5788,8 @@ async fn put_configs(
         let (_lane, ()) = run_owned_mutation(&state, mutation, |state| async move {
             update.stop_replaced().await;
             let mut committed = state.raw_config.write();
+            // An unchanged Map Local path can resolve to newly prepared bytes.
+            state.tunnel.set_http_actions(http_actions);
             *committed = raw_config;
             update.publish();
         })

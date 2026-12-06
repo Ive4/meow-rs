@@ -293,6 +293,9 @@ async fn handle_http_inner(
             if let Some(url) = absolute_url {
                 if let Some(action) = actions.iter().find(|action| action.matcher.is_match(&url)) {
                     stream.write_all(&action.response_head).await?;
+                    if !method.eq_ignore_ascii_case("HEAD") && !action.response_body.is_empty() {
+                        stream.write_all(&action.response_body).await?;
+                    }
                     stream.shutdown().await?;
                     return Ok(());
                 }
