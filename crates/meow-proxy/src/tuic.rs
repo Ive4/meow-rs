@@ -127,14 +127,14 @@ impl TuicAdapter {
         let conn = self.dialer.dial_udp_conn(target, internal).await?;
         let peer = conn.local_udp_destination(write_dst).unwrap_or(write_dst);
         let socket = PacketConnSocket::new(conn, write_dst);
-        let mut wire = transport::Wire::new(
+        let mut wire = transport::connect(
             socket,
             peer,
             &self.quic,
             &self.options,
             self.dialer.is_proxy(),
         )?;
-        wire.authenticate(&self.options.credentials).await?;
+        transport::authenticate(&mut wire, &self.options.credentials).await?;
         Ok(wire)
     }
 }
@@ -178,12 +178,12 @@ impl ProxyAdapter for TuicAdapter {
             let mut wire = self.connect(metadata.is_internal()).await?;
             wire.write_stream(0, &header, false).await?;
             if wait_for_response {
-                wire.read_connect_response().await?;
+                transport::read_connect_response(&mut wire).await?;
             }
             Ok(wire)
         })
         .await?;
-        Ok(Box::new(transport::Tcp::start(
+        Ok(Box::new(transport::start_tcp(
             wire,
             version == 4 && !wait_for_response,
         )))

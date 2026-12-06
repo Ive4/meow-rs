@@ -55,6 +55,7 @@ snell = ["meow-config/snell", "meow-proxy/snell"]
 # binaries carry it; excluded from `minimal` (ADR-0007 binary-size caps).
 anytls = ["meow-config/anytls", "meow-proxy/anytls"]
 hysteria2 = ["meow-config/hysteria2", "meow-proxy/hysteria2"]
+hysteria = ["meow-config/hysteria", "meow-proxy/hysteria"]
 tuic = ["meow-config/tuic", "meow-proxy/tuic"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
 trusttunnel = ["meow-config/trusttunnel", "meow-proxy/trusttunnel"]
@@ -146,7 +147,7 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
-    "ss", "ssr", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "tuic", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "ssr", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria", "hysteria2", "tuic", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",

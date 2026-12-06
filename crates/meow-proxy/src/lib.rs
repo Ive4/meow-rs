@@ -95,8 +95,12 @@ pub use hysteria2::{DEFAULT_QUIC_CONNECTIONS, MAX_QUIC_CONNECTIONS};
 #[cfg(feature = "hysteria2")]
 pub use hysteria2_adapter::{Hy2Adapter, Hy2HopInterval, Hy2Obfs, Hy2Options};
 
-#[cfg(any(feature = "hysteria2", feature = "tuic"))]
+#[cfg(feature = "hysteria")]
+pub mod hysteria;
+#[cfg(any(feature = "hysteria", feature = "hysteria2", feature = "tuic"))]
 mod quic_tls;
+#[cfg(any(feature = "hysteria", feature = "tuic"))]
+mod quic_wire;
 #[cfg(feature = "ssr")]
 pub mod shadowsocksr;
 #[cfg(feature = "tuic")]

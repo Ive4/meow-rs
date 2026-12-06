@@ -65,6 +65,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — HTTP CONNECT outbound | ✓ | Full parity (M1.B-3). |
 | `proxies:` — SOCKS5 outbound | ✓ | Full parity (M1.B-4). |
 | `proxies:` — Snell | ✓ | v3/v4/v5/v6, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5), v6 `mode` (`default` / `unshaped` / `unsafe-raw`). |
+| `proxies:` — Hysteria v1 | Partial | TCP and UDP via the `hysteria` feature in the `full` build. Supports UDP and WeChat Video transports, XPlus, and server certificate validation. See the [outbound guide](../website/guide/proxies.md#hysteria-v1--hysteria). |
 | `proxies:` — Hysteria2 | ✓ | QUIC TCP/UDP, Salamander obfs, port hopping; `down` bandwidth hint only (`up` is parsed but ignored — warns at load). |
 | `proxies:` — ShadowsocksR | ✓ | Legacy stream ciphers, SSR protocol and obfs options, and TCP/UDP relay via the `ssr` feature in the `full` build. |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |

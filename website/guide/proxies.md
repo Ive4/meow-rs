@@ -399,6 +399,46 @@ AEAD VMess outbound (legacy `alterId` header mode is gone — `alterId` is coerc
 
 ---
 
+## Hysteria v1 — `hysteria`
+
+The `hysteria` feature is enabled in the `full` build. A v1 server needs
+`type: hysteria` and its configured transport and TLS ALPN.
+
+```yaml
+proxies:
+  - name: hy1-example
+    type: hysteria
+    server: example.com
+    port: 443
+    protocol: udp
+    auth-str: "change-me"
+    up: "30 Mbps"
+    down: "100 Mbps"
+    sni: example.com
+```
+
+- Use `auth-str` for a text password or `auth` for Base64-encoded
+  authentication bytes. When both fields are set, `auth` takes priority.
+  An unauthenticated server accepts an empty authentication payload.
+- `protocol` accepts `udp` and `wechat-video`. `obfs-protocol` is a
+  transport alias. Set `obfs` to the server's XPlus password if configured.
+- Both `up` and `down` take positive bandwidth values. A bare integer
+  means Mbps. `up-speed` and `down-speed` override the corresponding
+  values in Mbps. The client advertises both rates and caps upload using
+  the server's negotiated limit. It uses BBRv2 for congestion control.
+- TLS settings include `sni`, `name-cert-verify`, `fingerprint`,
+  `skip-cert-verify` and `alpn`. The default ALPN is `hysteria`.
+- `fast-open` defers the TCP relay response to the data path after
+  successful connection authentication. The relay starts forwarding TCP
+  payload after the server accepts the request. UDP waits for a session ID.
+  Each TCP flow or UDP association has its own QUIC connection.
+- `dialer-proxy` uses the front node's UDP carrier for both TCP and UDP.
+  The loader reports an explicit error for `faketcp`, port hopping,
+  TLS client certificates and ECH.
+- The original v1.3.5 server may drop large UDP replies when its QUIC
+  datagram limit exceeds the path packet size. The client fragments uploads
+  and reassembles replies from servers that send v1 fragments.
+
 ## Hysteria2 — `hysteria2`
 
 QUIC-based, with Salamander or Gecko obfuscation and port hopping.

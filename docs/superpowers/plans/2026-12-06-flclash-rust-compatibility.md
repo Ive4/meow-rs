@@ -105,15 +105,36 @@
 
 ### Task 7: Hysteria v1 出站
 
-**Files:** crates/meow-proxy/src/hysteria.rs、crates/meow-proxy/Cargo.toml、crates/meow-config/src/proxy_parser.rs、crates/meow-app/tests/hysteria_outbound.rs。
+本项涉及 `crates/meow-proxy/src/hysteria.rs`、`crates/meow-proxy/src/hysteria/`、共用 QUIC 和 UDP 拨号传输、TUIC 调用方、出站类型、配置解析、真实对端用例和出站文档。
 
-**Interfaces:** 独立注册 type: hysteria，通过 ProxyAdapter 提供 TCP 和 UDP。
+在常规 YAML 和 `meow -t` 注册 `type: hysteria`，沿 `ProxyAdapter` 提供 TCP 和 UDP。使用独立的 v1 配置字段和会话协议。
 
 - [ ] **写失败用例。** 新增 hysteria_outbound，用固定 v1 对端和本地服务验证 TCP/UDP、auth 与 auth-str、速率、TLS 和混淆。错误认证和无效组合应拒绝。
-- [ ] **执行 RED。** `cargo test --locked -p meow-app --test hysteria_outbound`。基线拒绝 type: hysteria。
+- [ ] **执行 RED。** 将 `MEOW_TEST_HYSTERIA_V1_EXE` 指向校验过的官方 v1.3.5 二进制，再运行 `cargo test --locked -p meow-app --test hysteria_outbound -- --include-ignored`。基线拒绝 `type: hysteria`。
 - [ ] **实现。** 实现 v1 的连接和会话边界，保留 Hysteria2 适配器与字段。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 Hysteria2 现有协议及配置回归。
+- [ ] **验证 GREEN 和回归。** 官方二进制验证 UDP、XPlus 和 `wechat-video` 下的 TCP、UDP、错误口令、未受信任的证书和错误指纹。将 `MEOW_TEST_HYSTERIA_V1_FRAGMENT_EXE` 指向下方构建的对端，同一命令验证 3,600 字节 UDP 的双向分片。运行 Hysteria2 的协议和配置回归，并复验调用共用 QUIC 传输的 TUIC v4/v5。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(proxy): support Hysteria v1 outbounds` 并记录 `git rev-parse HEAD`。
+
+官方 v1.3.5 的旧 QUIC 发送逻辑会把超出路径包大小的数据报放入待发队列。Go mihomo v1.19.34 和 meow 都复现了 3,600 字节上传抵达本地服务、回包超时。分片测试对端使用官方 v1.3.5 的分片代码，将单条 QUIC 数据报限制为 1,100 字节。该补丁用于测试对端。
+
+在 v1.3.5 源码的独立检出目录中把 `$patch` 设为测试补丁的绝对路径，再应用补丁并进入 `app` 目录用 Go 1.20.14 构建。Windows x64 的官方二进制 SHA-256 为 `1001bd4a83f6addac166bfdfc3e777f3b751bb397e11b5d8f1d6ec1c2dd44023`。[v1.3.5 源码](https://github.com/apernet/hysteria/tree/57c5164854d6cfe00bead730cce731da2babe406) · [测试补丁](../../../crates/meow-app/tests/fixtures/hysteria-v1-udp-budget.patch)
+
+```powershell
+git apply --unidiff-zero $patch
+Set-Location app
+$env:GOTOOLCHAIN = 'go1.20.14'
+go build -mod=readonly -trimpath -ldflags '-X main.appVersion=v1.3.5-udp-test -X main.appCommit=57c5164854d6cfe00bead730cce731da2babe406' -o hysteria-v1-udp-test.exe ./cmd
+```
+
+设置 `MEOW_TEST_MIHOMO_EXE` 为 v1.19.34 对端，`MEOW_HYSTERIA_BIN` 为 v2.13.0 对端，并启用 `MIHOMO_REQUIRE_INTEGRATION_BINS=1`。预期以下回归通过。分别核对默认构建启用 `hysteria` 和最小构建停用 `hysteria`。
+
+```text
+cargo test --locked -p meow-app --test hysteria_outbound --test tuic_outbound -- --include-ignored
+cargo test --locked -p meow-proxy --features hysteria2,tuic,hysteria,ipnet/serde --test hysteria2_integration --test hysteria2_bootstrap_reentry
+cargo test --locked -p meow-common -p meow-config -p meow-proxy --features meow-config/hysteria,meow-config/ssr,meow-config/tuic,meow-proxy/hysteria,meow-proxy/ssr,meow-proxy/tuic --lib --test config_test --test yaml_boundary_test
+cargo check --locked -p meow-app --no-default-features --features minimal --bin meow
+cargo check --locked -p meow-app --no-default-features --features hysteria,listener-mixed --bin meow
+```
 
 ### Task 8: SSH 出站
 

@@ -465,6 +465,7 @@ impl ProxyDialer {
 
 #[cfg(any(
     feature = "kcptun",
+    feature = "hysteria",
     feature = "hysteria2",
     feature = "trusttunnel-h3",
     feature = "tuic"
@@ -911,6 +912,7 @@ mod packet_conn_socket {
 
 #[cfg(any(
     feature = "kcptun",
+    feature = "hysteria",
     feature = "hysteria2",
     feature = "trusttunnel-h3",
     feature = "tuic"

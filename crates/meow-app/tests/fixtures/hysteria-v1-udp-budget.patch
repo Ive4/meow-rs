@@ -1,0 +1,12 @@
+diff --git a/core/cs/server_client.go b/core/cs/server_client.go
+--- a/core/cs/server_client.go
++++ b/core/cs/server_client.go
+@@ -353 +353,7 @@ func (c *serverClient) handleUDP(stream quic.Stream) {
+-				sendErr := c.CC.SendMessage(msgBuf.Bytes())
++				// Force the reference fragmenter to use a loopback-safe budget.
++				var sendErr error
++				if msgBuf.Len() > 1100 {
++					sendErr = quic.ErrMessageTooLarge(1100)
++				} else {
++					sendErr = c.CC.SendMessage(msgBuf.Bytes())
++				}

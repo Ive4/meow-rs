@@ -960,6 +960,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "http" => AdapterType::Http,
         "socks5" => AdapterType::Socks5,
         "anytls" => AdapterType::Anytls,
+        "hysteria" => AdapterType::Hysteria,
         "hysteria2" => AdapterType::Hysteria2,
         "tuic" => AdapterType::Tuic,
         "vmess" => AdapterType::Vmess,
@@ -1420,6 +1421,13 @@ fn parse_proxy_adapter(
                 .with_node_dialer_opts(node_opts)
                 .dialing_through(config, dialer))
         }
+        #[cfg(feature = "hysteria")]
+        "hysteria" => {
+            let adapter = parse_hysteria(name, config, dialer)?;
+            Ok(WrappedProxy::new(Box::new(adapter))
+                .with_node_dialer_opts(node_opts)
+                .dialing_through(config, dialer))
+        }
         #[cfg(feature = "hysteria2")]
         "hysteria2" => {
             // A `dialer-proxy` chain carries the QUIC endpoint's UDP
@@ -1498,6 +1506,10 @@ fn parse_proxy_adapter(
         #[cfg(not(feature = "anytls"))]
         "anytls" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "anytls",
+        ))),
+        #[cfg(not(feature = "hysteria"))]
+        "hysteria" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "hysteria",
         ))),
         #[cfg(not(feature = "hysteria2"))]
         "hysteria2" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
@@ -2812,6 +2824,132 @@ fn parse_tuic(
     TuicAdapter::new(options, Arc::clone(dialer)).map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "hysteria")]
+fn parse_hysteria(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &Arc<dyn TcpDialer>,
+) -> std::result::Result<meow_proxy::hysteria::HysteriaAdapter, String> {
+    use base64::prelude::*;
+    use meow_proxy::hysteria::{HysteriaAdapter, HysteriaOptions, HysteriaTransport};
+    use std::num::NonZeroU64;
+
+    let context = format!("hysteria '{name}'");
+    let text = |key: &str| match config.get(key) {
+        None => Ok(""),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| format!("{context}: {key} must be a string")),
+    };
+    let flag = |key: &str| match config.get(key) {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("{context}: {key} must be a boolean")),
+    };
+    let number = |key: &str, default: u64| match config.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("{context}: {key} must be a nonnegative integer")),
+    };
+    let speed = |key: &str, override_key: &str| {
+        let rate = parse_hy2_bandwidth_field(name, key, config.get(key))
+            .map_err(|_| format!("{context}: invalid {key} bandwidth"))?;
+        let rate = NonZeroU64::new(rate)
+            .ok_or_else(|| format!("{context}: {key} must specify a positive bandwidth"))?;
+        let base_mbps = number(override_key, 0)?;
+        if base_mbps == 0 {
+            return Ok(rate);
+        }
+        base_mbps
+            .checked_mul(125_000)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| format!("{context}: {override_key} is out of range"))
+    };
+    let server = text("server")?;
+    if server.is_empty() {
+        return Err(format!("{context}: missing server"));
+    }
+    let encoded = text("auth")?;
+    let password = text("auth-str")?;
+    let auth = if encoded.is_empty() {
+        password.as_bytes().to_vec()
+    } else {
+        BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| format!("{context}: auth must be valid base64"))?
+    };
+    if auth.len() > u16::MAX as usize {
+        return Err(format!("{context}: authentication payload is too large"));
+    }
+    let alias = text("obfs-protocol")?;
+    let protocol = if alias.is_empty() {
+        text("protocol")?
+    } else {
+        alias
+    };
+    let transport = match protocol {
+        "" | "udp" => HysteriaTransport::Udp,
+        "wechat-video" => HysteriaTransport::WeChatVideo,
+        "faketcp" => return Err(format!("{context}: protocol faketcp is unavailable")),
+        _ => return Err(format!("{context}: unknown protocol")),
+    };
+    let alpn = match config.get("alpn") {
+        Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+            .map_err(|_| format!("{context}: alpn must be a list of protocol names"))?,
+        None => vec!["hysteria".to_string()],
+    };
+    if alpn.is_empty() || alpn.iter().any(|name| name.is_empty() || name.len() > 255) {
+        return Err(format!(
+            "{context}: alpn must contain protocol names of 1 to 255 bytes"
+        ));
+    }
+    for key in ["ports", "certificate", "private-key"] {
+        if config
+            .get(key)
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+        {
+            return Err(format!("{context}: {key} is unavailable for Hysteria v1"));
+        }
+    }
+    reject_enabled_map(
+        &context,
+        "ech-opts",
+        config.get("ech-opts").filter(|value| !value.is_null()),
+    )?;
+    let stream_window = number("recv-window-conn", 0)?;
+    let connection_window = number("recv-window", 0)?;
+    if stream_window >= 1 << 62 || connection_window >= 1 << 62 {
+        return Err(format!(
+            "{context}: recv-window or recv-window-conn is out of range"
+        ));
+    }
+    let obfs = text("obfs")?;
+    let sni = text("sni")?;
+    let verify_name = text("name-cert-verify")?;
+    let options = HysteriaOptions {
+        name: name.to_string(),
+        server: server.to_string(),
+        port: required_port(config, &context)?,
+        auth,
+        upload: speed("up", "up-speed")?,
+        download: speed("down", "down-speed")?,
+        transport,
+        obfs: (!obfs.is_empty()).then(|| obfs.as_bytes().to_vec()),
+        sni: (!sni.is_empty()).then(|| sni.to_string()),
+        verify_name: (!verify_name.is_empty()).then(|| verify_name.to_string()),
+        fingerprint: text("fingerprint")?.to_string(),
+        skip_cert_verify: flag("skip-cert-verify")?,
+        disable_mtu_discovery: flag("disable-mtu-discovery")?,
+        fast_open: flag("fast-open")?,
+        alpn,
+        stream_window,
+        connection_window,
+    };
+    HysteriaAdapter::new(options, Arc::clone(dialer)).map_err(|error| error.to_string())
+}
+
 #[cfg(feature = "hysteria2")]
 fn parse_hysteria2(
     name: &str,
@@ -3003,7 +3141,7 @@ fn optional_nonempty_str(config: &HashMap<String, serde_json::Value>, key: &str)
         .map(str::to_string)
 }
 
-#[cfg(feature = "hysteria2")]
+#[cfg(any(feature = "hysteria", feature = "hysteria2"))]
 fn parse_hy2_bandwidth_field(
     name: &str,
     field: &str,
@@ -3023,7 +3161,7 @@ fn parse_hy2_bandwidth_field(
     ))
 }
 
-#[cfg(feature = "hysteria2")]
+#[cfg(any(feature = "hysteria", feature = "hysteria2"))]
 fn parse_hy2_bandwidth(input: &str) -> std::result::Result<u64, String> {
     static RATE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(\d+)\s*([KMGTkmgt]?)([Bb])ps$").expect("valid rate regex")
@@ -3061,7 +3199,7 @@ fn parse_hy2_bandwidth(input: &str) -> std::result::Result<u64, String> {
     }
 }
 
-#[cfg(feature = "hysteria2")]
+#[cfg(any(feature = "hysteria", feature = "hysteria2"))]
 fn mbps_to_bytes_per_second(mbps: u64) -> u64 {
     mbps.saturating_mul(1_000_000) / 8
 }
@@ -3302,8 +3440,10 @@ fn reject_unsupported_hy2_options(
             ));
         }
     }
-    reject_enabled_hy2_map(name, config, "ech-opts")?;
-    reject_enabled_hy2_map(name, config, "realm-opts")?;
+    let context = format!("hysteria2[{name}]");
+    for key in ["ech-opts", "realm-opts"] {
+        reject_enabled_map(&context, key, config.get(key))?;
+    }
     reject_nonzero_hy2_option(name, config, "cwnd")?;
     reject_nonzero_hy2_option(name, config, "udp-mtu")?;
     if optional_nonempty_str(config, "bbr-profile").is_some() {
@@ -3314,23 +3454,18 @@ fn reject_unsupported_hy2_options(
     Ok(())
 }
 
-#[cfg(feature = "hysteria2")]
-fn reject_enabled_hy2_map(
-    name: &str,
-    config: &HashMap<String, serde_json::Value>,
+#[cfg(any(feature = "hysteria", feature = "hysteria2"))]
+fn reject_enabled_map(
+    context: &str,
     key: &str,
+    value: Option<&serde_json::Value>,
 ) -> std::result::Result<(), String> {
-    if let Some(value) = config.get(key) {
-        let enabled = value
-            .as_object()
-            .and_then(|map| map.get("enable"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        if enabled {
-            return Err(format!(
-                "hysteria2[{name}]: '{key}' is not supported by the Rust backend"
-            ));
-        }
+    if value.is_some_and(|value| {
+        value.get("enable").and_then(serde_json::Value::as_bool) != Some(false)
+    }) {
+        return Err(format!(
+            "{context}: '{key}' is not supported by the Rust backend"
+        ));
     }
     Ok(())
 }
