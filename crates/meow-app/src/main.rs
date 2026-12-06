@@ -157,6 +157,12 @@ enum Command {
         /// Output file (default: the source path with `.txt`)
         target: Option<std::path::PathBuf>,
     },
+    /// Preview a local Shadowrocket profile or emit validated Clash YAML
+    ImportShadowrocket {
+        source: std::path::PathBuf,
+        #[arg(long, value_enum, default_value = "json")]
+        format: ShadowrocketOutput,
+    },
     /// Uninstall the system service
     Uninstall,
     /// Show service status
@@ -165,6 +171,12 @@ enum Command {
     #[cfg(target_os = "windows")]
     #[command(hide = true)]
     RunService,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ShadowrocketOutput {
+    Json,
+    Yaml,
 }
 
 enum LogTarget {
@@ -1063,11 +1075,71 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             source,
             target,
         } => convert_ruleset(behavior, format, source, target.as_deref()),
+        Command::ImportShadowrocket { source, format } => {
+            import_shadowrocket(source, *format, args.directory.as_deref())
+        }
         Command::Uninstall => uninstall_service(),
         Command::Status => service_status(),
         #[cfg(target_os = "windows")]
         Command::RunService => windows_service::dispatch(),
     }
+}
+
+fn import_shadowrocket(
+    source: &Path,
+    format: ShadowrocketOutput,
+    home: Option<&str>,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let input = std::fs::read_to_string(source)
+        .with_context(|| format!("reading Shadowrocket profile {}", source.display()))?;
+    if let Some(home) = home {
+        meow_common::set_home_dir(PathBuf::from(home));
+    }
+    meow_config::set_offline_validate(true);
+    meow_config::set_external_plugins_allowed(false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let preview = runtime.block_on(async {
+        let mut preview = meow_config::shadowrocket::import_profile(&input)?;
+        if preview.can_apply {
+            let mut raw = meow_config::parse_raw_yaml(&preview.yaml)?;
+            raw.strict = Some(true);
+            if meow_config::build_config(raw, None).await.is_err() {
+                preview.reject_validation();
+            }
+        }
+        Ok::<_, anyhow::Error>(preview)
+    })?;
+    let mut stdout = std::io::stdout().lock();
+    match format {
+        ShadowrocketOutput::Json => {
+            serde_json::to_writer(&mut stdout, &preview)?;
+            writeln!(stdout)?;
+        }
+        ShadowrocketOutput::Yaml => {
+            for diagnostic in &preview.diagnostics {
+                let severity = if diagnostic.blocking {
+                    "error"
+                } else {
+                    "warning"
+                };
+                eprintln!(
+                    "{}:{} {severity} {}",
+                    diagnostic.line, diagnostic.column, diagnostic.message
+                );
+            }
+            if preview.can_apply {
+                stdout.write_all(preview.yaml.as_bytes())?;
+            }
+        }
+    }
+    if !preview.can_apply {
+        anyhow::bail!("Shadowrocket profile has blocking diagnostics");
+    }
+    Ok(())
 }
 
 /// `meow convert-ruleset <behavior> mrs <source> [<target>]`.

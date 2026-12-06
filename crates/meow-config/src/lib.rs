@@ -30,6 +30,7 @@ pub mod rule_provider;
 pub mod rule_provider_refresh;
 mod safe_path;
 pub use safe_path::resolve_home_contained;
+pub mod shadowrocket;
 pub mod sub_rules_parser;
 pub mod subscription;
 pub use meow_common::subscription_userinfo;

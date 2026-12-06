@@ -205,14 +205,14 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 12: Shadowrocket 配置导入
 
-**Files:** `crates/meow-config/src/shadowrocket.rs`、配置统一校验入口、`crates/meow-app/src/main.rs` 和 `crates/meow-app/tests/shadowrocket_profile_import.rs`。
+**Files:** `crates/meow-config/src/shadowrocket.rs`、`crates/meow-config/src/lib.rs`、`crates/meow-app/Cargo.toml`、`crates/meow-app/src/main.rs`、`website/guide/cli.md` 和 `crates/meow-app/tests/shadowrocket_profile_import.rs`。
 
-**Interfaces:** meow CLI 从 `.conf` 预览转换结果，输出 Clash YAML 和带源行列的不可转换项。通过现有配置校验及应用入口验证转换结果。
+**Interfaces:** `meow import-shadowrocket <source> [--format json|yaml]` 从 `.conf` 预览转换结果，输出 Clash YAML 和带源行列的不可转换项。通过现有配置校验及应用入口验证转换结果。
 
 - [ ] **写失败用例。** 新增 shadowrocket_profile_import，覆盖设计列出的五种节点、三种策略组、规则及 Hosts。断言顺序、非法值、未解决引用、取消和保留当前配置。选用连接到本地服务的样例验证正常转发。
 - [ ] **执行 RED。** `cargo test --locked -p meow-app --test shadowrocket_profile_import`。基线无法预览 `.conf`。
 - [ ] **实现。** 解析分段并保留顺序，复用节点和规则校验，在输出中标明阻止转换的问题。
-- [ ] **验证 GREEN 和回归。** 同一命令和 meow-config 相邻回归通过。用实际 `meow` 校验并运行有效的转换输出，确认失败时现行配置仍可用。
+- [ ] **验证 GREEN 和回归。** 运行导入用例、`cargo test --locked -p meow-app --test listener_reload --test offline_config_test`、`cargo test --locked -p meow-config --lib --test config_test --test yaml_boundary_test`、minimal 构建检查、Clippy 和格式检查。实际 `meow` 通过 `-t` 与 `PUT /configs` 验证转换输出、本地 Shadowsocks 和 Hosts 转发、失败与取消后保留现行配置。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(config): import Shadowrocket profiles` 并记录 `git rev-parse HEAD`。
 
 ### Task 13: 配置模块

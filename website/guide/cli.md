@@ -98,6 +98,37 @@ or not at all; a `.txt` source needs an explicit target. Stored keys that
 aren't valid UTF-8 (a corrupt set, not an IDN — punycode/Unicode entries
 decode fine) are skipped and reported as a warning with the count.
 
+## Import a Shadowrocket profile
+
+Preview a local UTF-8 Shadowrocket profile and save an approved conversion as
+Clash YAML.
+
+```bash
+meow import-shadowrocket source.conf
+meow import-shadowrocket source.conf --format yaml > imported.yaml
+meow -f imported.yaml -t
+```
+
+The default JSON output includes `canApply`, `yaml`, and `diagnostics`.
+Each diagnostic includes a one-based line and column, a message, and a
+`blocking` flag. A blocked conversion exits with a nonzero status, and
+`--format yaml` emits no YAML. Both formats can contain node credentials in
+the converted YAML. Keep previews and converted files private.
+
+The importer supports Shadowsocks, Trojan, VMess, VLESS, and Hysteria2
+nodes available in the build. It converts `select`, `url-test`, and
+`fallback` groups, static IP Hosts entries, and ordered `DOMAIN`,
+`DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `IP-CIDR6`, and
+`GEOIP` rules. Declare an explicit `FINAL` policy for unmatched traffic.
+`REJECT` keeps blocking the destination and may return a different response
+to the client. Remote rule lists, DNS overrides, scripts, rewrites, and
+unrecognized route-affecting settings require manual conversion.
+
+Import reads the source and validates the candidate offline. After reviewing
+the result, add any required listener, controller, and DNS settings. Validate
+the complete configuration with `meow -t` and use the usual config file or
+runtime reload path to apply it.
+
 ## Hot reload
 
 The REST API can reload the configuration in place. Applying a change to the controller
