@@ -37,7 +37,7 @@ pub async fn parse_dns(
     validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
     // become hard errors; transient resolution failures stay lenient.
-    let strict = raw.strict.unwrap_or(false);
+    let strict = raw.strict.unwrap_or(false) || crate::profile_modules::has_dns_overrides(raw);
     if let Some(n) = raw.dns.as_ref().and_then(|d| d.nftset.as_ref()) {
         n.parse().map_err(|e| anyhow::anyhow!("dns.{e}"))?;
     }

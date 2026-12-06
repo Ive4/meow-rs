@@ -8745,6 +8745,241 @@ async fn listener_shutdown_releases_current_acceptor_and_retired_sessions() {
     .expect("shutdown must join active and retired listener work");
 }
 
+#[tokio::test]
+async fn profile_modules_keep_last_good_revision() {
+    use base64::prelude::*;
+    use serde_json::{json, Value};
+
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let base = r#"
+rules: ["DOMAIN,hit.example,REJECT", "MATCH,DIRECT"]
+hosts: {local.example: 192.0.2.1}
+dns:
+  enable: true
+  nameserver: ["rcode://success", "rcode://name_error"]
+  nameserver-policy-exclusive: true
+  nameserver-policy: {policy.example: "rcode://success"}
+"#;
+    std::fs::write(&path, base).unwrap();
+    let raw = meow_config::parse_raw_yaml(base).unwrap();
+    let state = test_state_with_backing(raw, Some(path.to_string_lossy().into_owned()));
+    let app = create_router(Arc::clone(&state));
+
+    let call = |method: &'static str, uri: &'static str, body: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let value = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body)
+                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
+            };
+            (status, value)
+        }
+    };
+    let document = format!(
+        "{base}{}",
+        r#"
+profile-modules:
+  - name: first-rules
+    enabled: true
+    rules: ["DOMAIN,hit.example,REJECT-DROP", "DOMAIN,second.example,DIRECT"]
+  - name: first-dns
+    enabled: true
+    hosts: {local.example: 192.0.2.3}
+    dns:
+      nameserver: ["rcode://refused"]
+      nameserver-policy: {policy.example: "rcode://refused"}
+  - name: second
+    rules: ["DOMAIN,hit.example,DIRECT"]
+    hosts: {local.example: 192.0.2.2, extra.example: 192.0.2.4}
+    dns:
+      nameserver: ["rcode://name_error"]
+      nameserver-policy: {policy.example: "rcode://name_error", extra.example: "rcode://refused"}
+"#
+    );
+    let payload = |document: &str| json!({"payload": BASE64_STANDARD.encode(document)}).to_string();
+    let preview = |document: &str| call("POST", "/configs/modules/preview", payload(document));
+    let apply = |document: &str| call("PUT", "/configs", payload(document));
+    let observe = || async {
+        let ((rule_status, rule), (host_status, hosts), (dns_status, dns)) = tokio::join!(
+            call(
+                "POST",
+                "/rules/preview",
+                r#"{"host":"hit.example","port":443,"network":"tcp"}"#.into()
+            ),
+            call("GET", "/dns/query?name=local.example&type=A", String::new()),
+            call(
+                "GET",
+                "/dns/query?name=policy.example&type=TXT",
+                String::new()
+            )
+        );
+        assert_eq!(rule_status, StatusCode::OK, "{rule}");
+        assert_eq!(host_status, StatusCode::OK, "{hosts}");
+        assert_eq!(dns_status, StatusCode::OK, "{dns}");
+        (
+            rule["policy"].clone(),
+            hosts["Answer"][0]["data"].clone(),
+            dns["Status"].clone(),
+        )
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let (status, composed) = preview(&document).await;
+        assert_eq!(status, StatusCode::OK, "{composed}");
+        assert_eq!(
+            composed["rules"],
+            json!([
+                "DOMAIN,hit.example,REJECT-DROP",
+                "DOMAIN,second.example,DIRECT",
+                "DOMAIN,hit.example,DIRECT",
+                "DOMAIN,hit.example,REJECT",
+                "MATCH,DIRECT"
+            ])
+        );
+        assert_eq!(composed["hosts"]["local.example"], "192.0.2.3");
+        assert_eq!(composed["hosts"]["extra.example"], "192.0.2.4");
+        assert_eq!(composed["dns"]["nameserver"], json!(["rcode://refused"]));
+        assert_eq!(
+            composed["dns"]["nameserver-policy"]["policy.example"],
+            "rcode://refused"
+        );
+        assert_eq!(
+            composed["dns"]["nameserver-policy"]["extra.example"],
+            "rcode://refused"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+
+        let (status, body) = apply(&document).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            observe().await,
+            (json!("REJECT-DROP"), json!("192.0.2.3"), json!(5))
+        );
+        let (status, unlisted) = call(
+            "GET",
+            "/dns/query?name=unlisted.example&type=TXT",
+            String::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{unlisted}");
+        assert_eq!(unlisted["Status"], 5, "{unlisted}");
+
+        let rules_disabled = document.replace(
+            "first-rules\n    enabled: true",
+            "first-rules\n    enabled: false",
+        );
+        let (status, composed) = preview(&rules_disabled).await;
+        assert_eq!(status, StatusCode::OK, "{composed}");
+        assert_eq!(composed["rules"][0], "DOMAIN,hit.example,DIRECT");
+        assert_eq!(observe().await.0, "REJECT-DROP");
+        let (status, body) = apply(&rules_disabled).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            observe().await,
+            (json!("DIRECT"), json!("192.0.2.3"), json!(5))
+        );
+
+        let both_disabled = rules_disabled.replace(
+            "first-dns\n    enabled: true",
+            "first-dns\n    enabled: false",
+        );
+        let (status, body) = apply(&both_disabled).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let working = (json!("DIRECT"), json!("192.0.2.2"), json!(3));
+        assert_eq!(observe().await, working);
+
+        let (status, save) = call("POST", "/api/config/save", String::new()).await;
+        assert_eq!(status, StatusCode::OK, "{save}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let (status, composed) = preview(&saved).await;
+        assert_eq!(status, StatusCode::OK, "{composed}");
+        assert_eq!(
+            composed["rules"],
+            json!([
+                "DOMAIN,hit.example,DIRECT",
+                "DOMAIN,hit.example,REJECT",
+                "MATCH,DIRECT"
+            ])
+        );
+
+        let bad_rule = both_disabled.replace(
+            "DOMAIN,hit.example,DIRECT",
+            "INVALID-RULE,hit.example,DIRECT",
+        );
+        let bad_policy = both_disabled.replace(
+            "DOMAIN,hit.example,DIRECT",
+            "DOMAIN,hit.example,MissingPolicy",
+        );
+        let bad_dns = both_disabled.replace("rcode://name_error", "rcode://invalid_module_rcode");
+        let duplicate = both_disabled.replace("name: second", "name: first-dns");
+        for bad in [bad_rule, bad_policy, bad_dns, duplicate] {
+            for uri in ["/configs", "/configs?force=true"] {
+                let (status, body) = call("PUT", uri, payload(&bad)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(observe().await, working);
+            }
+        }
+        let occupied = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let colliding = format!(
+            "{both_disabled}      listen: '{}'\n",
+            occupied.local_addr().unwrap()
+        );
+        let (status, body) = apply(&colliding).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(observe().await, working);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+
+        for (method, uri, body) in [
+            ("PUT", "/rules", r#"{"index":0,"rule":"MATCH,REJECT"}"#),
+            ("DELETE", "/rules/0", ""),
+            ("POST", "/rules/reorder", r#"{"from":1,"to":0}"#),
+        ] {
+            let (status, response) = call(method, uri, body.into()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        }
+        let (status, response) = call(
+            "PUT",
+            "/rules",
+            r#"{"index":1,"rule":"DOMAIN,base-change.example,DIRECT"}"#.into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{response}");
+        let (status, response) = call("POST", "/api/config/save", String::new()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let (status, composed) = preview(&std::fs::read_to_string(&path).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{composed}");
+        assert_eq!(
+            composed["rules"],
+            json!([
+                "DOMAIN,hit.example,DIRECT",
+                "DOMAIN,base-change.example,DIRECT",
+                "MATCH,DIRECT"
+            ])
+        );
+    })
+    .await
+    .expect("local module previews, reloads and DNS must finish promptly");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn geodata_replacement_keeps_committed_generation() {
     use meow_rules::mrs_parser::{write_geosite_mrs, GeositePayload};

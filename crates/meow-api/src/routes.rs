@@ -573,6 +573,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_configs).put(put_configs).patch(update_configs),
         )
         .route("/configs/geo", post(update_geodata))
+        .route("/configs/modules/preview", post(preview_profile_modules))
         .route("/metrics", get(get_metrics))
         .route(
             "/traffic",
@@ -2124,12 +2125,7 @@ async fn dns_query_get(
     State(state): State<Arc<AppState>>,
     Query(params): Query<DnsQueryRequest>,
 ) -> Response {
-    let enabled = state
-        .raw_config
-        .read()
-        .dns
-        .as_ref()
-        .is_some_and(|dns| dns.enable.unwrap_or(false));
+    let enabled = state.raw_config.read().dns_enabled();
     if !enabled {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2484,11 +2480,7 @@ async fn apply_raw_to_tunnel(
                 proxy_providers,
                 dropped_providers,
                 connection_notes,
-                nftset: raw
-                    .dns
-                    .as_ref()
-                    .and_then(|d| d.nftset.as_ref())
-                    .and_then(|n| n.parse().ok().flatten()),
+                nftset: raw.dns_nftset().and_then(|n| n.parse().ok().flatten()),
                 tcp_idle_timeout,
                 store_selected: meow_config::resolve_profile(&raw).store_selected,
                 strict: raw.strict.unwrap_or(false),
@@ -2496,6 +2488,7 @@ async fn apply_raw_to_tunnel(
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
+            prepared_dns: None,
             #[cfg(feature = "listener-mixed")]
             tcp_listeners: None,
         },
@@ -3073,6 +3066,14 @@ fn dns_uses_proxy_refs(raw: &RawConfig) -> bool {
 /// them at build time. Unmodelled `extra` keys ride the `==`s, so an
 /// unknown-key-only edit reads as a change — a safe over-trigger.
 fn dns_inputs_equal(a: &RawConfig, b: &RawConfig) -> bool {
+    use meow_config::profile_modules::effective_config;
+    match (effective_config(a), effective_config(b)) {
+        (Ok(a), Ok(b)) => resolved_dns_inputs_equal(&a, &b),
+        _ => false,
+    }
+}
+
+fn resolved_dns_inputs_equal(a: &RawConfig, b: &RawConfig) -> bool {
     // A pure key reorder of `nameserver-policy` must read as a change —
     // `a.dns == b.dns` alone is order-insensitive for this section.
     fn policies(raw: &RawConfig) -> [Option<&meow_config::raw::RawNameserverPolicy>; 2] {
@@ -3191,8 +3192,11 @@ pub async fn reconcile_dns_config(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
+    let compose = |err: anyhow::Error| (StatusCode::BAD_REQUEST, err.to_string());
     let unchanged = {
-        let old = raw_config.read();
+        let committed = raw_config.read();
+        let old = meow_config::profile_modules::effective_config(&committed).map_err(compose)?;
+        let next = meow_config::profile_modules::effective_config(candidate).map_err(compose)?;
         // `#name`/`rule-set:` references capture objects whose identity is
         // generation-bound: proxy Arcs die with this commit's registry
         // cell, and a retained resolver's provider matchers would orphan
@@ -3215,11 +3219,11 @@ pub async fn reconcile_dns_config(
             })
         };
         // The MMDB can change at the same path without changing raw DNS inputs.
-        dns_inputs_equal(&old, candidate)
+        resolved_dns_inputs_equal(&old, &next)
             && !dns_uses_runtime_refs(&old)
-            && !dns_uses_runtime_refs(candidate)
+            && !dns_uses_runtime_refs(&next)
             && !captures_geoip(&old)
-            && !captures_geoip(candidate)
+            && !captures_geoip(&next)
     };
     if unchanged {
         return Ok(None);
@@ -4025,6 +4029,31 @@ async fn replace_rules(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// GET /rules exposes the compiled list, so the module prefix is visible
+/// in indices. Its rules are edited through the owning configuration module.
+fn base_rule_index(raw: &RawConfig, index: usize) -> Result<usize, (StatusCode, String)> {
+    let module_rules = raw
+        .profile_modules
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|module| module.enabled)
+        .filter_map(|module| module.rules.as_ref())
+        .flatten();
+    let prefix = module_rules
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .count();
+    index.checked_sub(prefix).ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "edit module-owned rules through profile-modules".into(),
+        )
+    })
+}
+
 #[derive(Deserialize)]
 struct UpdateRuleRequest {
     index: usize,
@@ -4049,11 +4078,12 @@ async fn update_rule_at_index(
                 ));
             }
         }
+        let index = base_rule_index(&raw, body.index)?;
         let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.index >= rules.len() {
+        if index >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
-        rules[body.index] = body.rule;
+        rules[index] = body.rule;
         meow_config::subscription::reconcile_contribution_claims(&mut raw);
         raw
     };
@@ -4138,11 +4168,12 @@ async fn delete_rule(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let base_index = base_rule_index(&raw, index)?;
         let rules = raw.rules.get_or_insert_with(Vec::new);
-        if index >= rules.len() {
+        if base_index >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
-        rules.remove(index);
+        rules.remove(base_index);
         meow_config::subscription::reconcile_contribution_claims(&mut raw);
         raw
     };
@@ -4164,12 +4195,14 @@ async fn reorder_rules(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let from = base_rule_index(&raw, body.from)?;
+        let to = base_rule_index(&raw, body.to)?;
         let rules = raw.rules.get_or_insert_with(Vec::new);
-        if body.from >= rules.len() || body.to >= rules.len() {
+        if from >= rules.len() || to >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
-        let rule = rules.remove(body.from);
-        rules.insert(body.to, rule);
+        let rule = rules.remove(from);
+        rules.insert(to, rule);
         raw
     };
     let change = config_change(format!("Moved rule {} to {}", body.from, body.to))
@@ -4682,6 +4715,8 @@ struct PendingPublish {
     /// The rebuilt DNS runtime — `None` when `dns:`/`hosts:`/`ipv6:`/
     /// `geodata:` inputs did not move.
     dns: Option<meow_config::DnsConfig>,
+    /// Module reloads prepare DNS sockets before allowing the transaction.
+    prepared_dns: Option<DnsListenPlan>,
     #[cfg(feature = "listener-mixed")]
     tcp_listeners: Option<TcpListenerUpdate>,
 }
@@ -4897,9 +4932,10 @@ async fn swap_config_and_reconcile_tun(
     // The standalone `dns.listen` bind — fallible socket I/O — belongs
     // to the candidate-side await phase like every other settle; the
     // handle itself installs inside the commit section.
-    let dns_plan = match &publish.dns {
-        Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
-        None => None,
+    let dns_plan = match (publish.prepared_dns, &publish.dns) {
+        (Some(prepared), _) => Some(prepared),
+        (None, Some(dns)) => Some(plan_dns_listen(&state.dns_server, dns).await),
+        (None, None) => None,
     };
     // The TUN listener snapshots both fake-IP pool prefixes, the v4 gateway
     // and DnsGuard when the stack is built; after a resolver swap those are
@@ -5096,6 +5132,7 @@ async fn swap_config_and_reconcile_tun(
         dns,
         #[cfg(feature = "listener-mixed")]
         tcp_listeners,
+        ..
     } = publish;
     #[cfg(feature = "listener-mixed")]
     let listeners_changed = if let Some(update) = &tcp_listeners {
@@ -5464,6 +5501,47 @@ fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
         .is_some_and(|(old, new)| old == new)
 }
 
+fn decode_config_payload(payload: &str) -> Result<String, &'static str> {
+    use base64::prelude::*;
+
+    let bytes = BASE64_STANDARD
+        .decode(payload)
+        .map_err(|_| "payload is not valid base64")?;
+    String::from_utf8(bytes).map_err(|_| "payload is not valid UTF-8")
+}
+
+#[derive(Deserialize)]
+struct ProfileModulesPreviewBody {
+    payload: String,
+}
+
+async fn preview_profile_modules(Json(body): Json<ProfileModulesPreviewBody>) -> Response {
+    let rejected = |message: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "message": message })),
+        )
+            .into_response()
+    };
+    let yaml = match decode_config_payload(&body.payload) {
+        Ok(yaml) => yaml,
+        Err(err) => return rejected(err),
+    };
+    let raw = match meow_config::parse_raw_yaml(&yaml) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return reload_rejected(
+                StatusCode::BAD_REQUEST,
+                &format!("config parse error: {err}"),
+            )
+        }
+    };
+    match meow_config::profile_modules::preview(&raw) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(err) => rejected(&err.to_string()),
+    }
+}
+
 async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -5471,26 +5549,17 @@ async fn put_configs(
     #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
     Json(body): Json<PutConfigsBody>,
 ) -> Response {
-    let force = params.get("force").is_some_and(|v| v == "true");
+    let force_requested = params.get("force").is_some_and(|v| v == "true");
 
     let yaml = match (body.path, body.payload) {
         (Some(p), _) => match tokio::fs::read_to_string(&p).await {
             Ok(s) => s,
             Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
         },
-        (_, Some(b64)) => {
-            use base64::engine::general_purpose::STANDARD;
-            use base64::Engine as _;
-            let Ok(bytes) = STANDARD.decode(&b64) else {
-                return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid base64");
-            };
-            match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8")
-                }
-            }
-        }
+        (_, Some(b64)) => match decode_config_payload(&b64) {
+            Ok(yaml) => yaml,
+            Err(err) => return reload_rejected(StatusCode::BAD_REQUEST, err),
+        },
         _ => {
             return reload_rejected(
                 StatusCode::BAD_REQUEST,
@@ -5537,6 +5606,15 @@ async fn put_configs(
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = CONFIG_MUTATION.lock().await;
+    // A module edit, including removal of the last module, must commit
+    // both the composed rules and resolver or leave the last version live.
+    let has_modules = |raw: &RawConfig| {
+        raw.profile_modules
+            .as_ref()
+            .is_some_and(|modules| !modules.is_empty())
+    };
+    let profile_transaction = has_modules(&raw_config) || has_modules(&state.raw_config.read());
+    let force = force_requested && !profile_transaction;
     // Compare YAML fields to preserve reloads with a startup secret override.
     let secret_changed = {
         let live = state.raw_config.read();
@@ -6353,6 +6431,7 @@ async fn put_configs(
                 PendingPublish {
                     routing: None,
                     dns: verbatim_dns,
+                    prepared_dns: None,
                     #[cfg(feature = "listener-mixed")]
                     tcp_listeners: None,
                 },
@@ -6567,6 +6646,18 @@ async fn put_configs(
         raw_config.proxy_groups.as_ref().map_or(0, Vec::len),
         raw_config.rules.as_ref().map_or(0, Vec::len),
     );
+    let prepared_dns = match (profile_transaction, &dns) {
+        (true, Some(dns)) => match plan_dns_listen(&state.dns_server, dns).await {
+            DnsListenPlan::BindFailed => {
+                return reload_rejected(
+                    StatusCode::CONFLICT,
+                    "could not bind the composed dns.listen",
+                );
+            }
+            plan => Some(plan),
+        },
+        _ => None,
+    };
     let publish = PendingPublish {
         routing: Some(PendingRouting {
             proxies,
@@ -6578,9 +6669,7 @@ async fn put_configs(
             dropped_providers,
             connection_notes: raw_config.connection_notes.unwrap_or(false),
             nftset: raw_config
-                .dns
-                .as_ref()
-                .and_then(|d| d.nftset.as_ref())
+                .dns_nftset()
                 .and_then(|n| n.parse().ok().flatten()),
             tcp_idle_timeout,
             store_selected: meow_config::resolve_profile(&raw_config).store_selected,
@@ -6589,6 +6678,7 @@ async fn put_configs(
             install: RouteInstall::CancelTrackedTcp { mode },
         }),
         dns,
+        prepared_dns,
         #[cfg(feature = "listener-mixed")]
         tcp_listeners,
     };

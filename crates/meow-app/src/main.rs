@@ -1851,9 +1851,7 @@ async fn run(
         &tunnel,
         config
             .raw
-            .dns
-            .as_ref()
-            .and_then(|d| d.nftset.as_ref())
+            .dns_nftset()
             .and_then(|n| n.parse().ok().flatten()),
     );
     if !api_endpoint_servable(&config.api) {

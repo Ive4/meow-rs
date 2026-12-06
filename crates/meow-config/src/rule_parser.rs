@@ -89,6 +89,46 @@ pub fn parse_rules_full(
     Ok(rules)
 }
 
+/// Parse the composed rules, keeping module validation strict independently
+/// of the base document's leniency setting.
+pub(crate) fn parse_profile_rules(
+    raw: &crate::raw::RawConfig,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    sub_rules: &SubRuleBlocks,
+    has_policy: impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<Box<dyn Rule>>> {
+    use anyhow::Context as _;
+
+    let mut rules = Vec::new();
+    let mut prefix_len = 0;
+    for module in crate::profile_modules::active(raw) {
+        let Some(lines) = &module.rules else { continue };
+        prefix_len += lines.len();
+        let parsed = parse_rules_full(lines, providers, ctx, sub_rules, true)
+            .with_context(|| format!("profile module '{}'", module.name))?;
+        for rule in &parsed {
+            if rule.rule_type() != RuleType::SubRule && !has_policy(rule.adapter()) {
+                anyhow::bail!(
+                    "profile module '{}': missing rule policy '{}'",
+                    module.name,
+                    rule.adapter()
+                );
+            }
+        }
+        rules.extend(parsed);
+    }
+    let lines = raw.rules.as_deref().unwrap_or_default();
+    rules.extend(parse_rules_full(
+        &lines[prefix_len..],
+        providers,
+        ctx,
+        sub_rules,
+        raw.strict.unwrap_or(false),
+    )?);
+    Ok(rules)
+}
+
 /// Classify the domain-payload defect a parsed rule carries, if any —
 /// the observability pass shared by `rules:` (above) and `sub-rules:`
 /// bodies (`sub_rules_parser`). Returns the warn/error descriptor for

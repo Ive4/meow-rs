@@ -420,7 +420,7 @@ impl GeoDataUpdate {
 /// Build a GeoData-only update using the committed proxy map and provider
 /// sources. No producer starts serving the candidate during preparation.
 pub async fn prepare_update(
-    raw: RawConfig,
+    mut raw: RawConfig,
     cache_dir: Option<PathBuf>,
     proxies: Arc<HashMap<SmolStr, Arc<dyn Proxy>>>,
     dialer_registry: meow_proxy::dialer::ProxyRegistry,
@@ -428,6 +428,7 @@ pub async fn prepare_update(
     prior_resolver: Arc<meow_dns::Resolver>,
     egress: GeodataEgress,
 ) -> anyhow::Result<Option<GeoDataUpdate>> {
+    crate::profile_modules::apply(&mut raw)?;
     let geo = parse_geodata(&raw)?;
     let classical: HashMap<_, _> = raw
         .rule_providers
@@ -507,8 +508,8 @@ pub async fn prepare_update(
                 Some(blocks) => crate::sub_rules_parser::parse_sub_rules(blocks, &sets, &ctx, strict)?,
                 None => HashMap::new(),
             };
-            let rules = crate::rule_parser::parse_rules_full(
-                raw.rules.as_deref().unwrap_or_default(), &sets, &ctx, &sub_rules, strict,
+            let rules = crate::rule_parser::parse_profile_rules(
+                &raw, &sets, &ctx, &sub_rules, |name| proxies.contains_key(name),
             )?;
             Ok((rules, sub_rules, providers, ctx.geosite))
         }

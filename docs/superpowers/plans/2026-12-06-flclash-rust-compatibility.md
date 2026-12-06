@@ -217,14 +217,14 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 13: 配置模块
 
-**Files:** `crates/meow-config/src/raw.rs`、配置合并入口、`crates/meow-api/src/routes.rs` 和 `crates/meow-api/tests/api_test.rs`。
+**Files:** `crates/meow-config/src/{raw,profile_modules,lib,dns_parser,rule_parser,geodata}.rs`、`crates/meow-api/src/routes.rs`、`crates/meow-api/tests/api_test.rs`、`crates/meow-app/src/main.rs`、配置和 API 指南。
 
-**Interfaces:** 通过 Core 配置及 REST 预览接收有序模块和启用标识。预览和 `PUT /configs` 复用合并输出。
+**Interfaces:** `profile-modules` 可分别启停规则与 DNS 覆盖。`POST /configs/modules/preview` 接收 base64 YAML 并返回有序合并的值。`PUT /configs` 校验并提交新代际，`POST /api/config/save` 按现有约定保存模块与基础配置。
 
-- [ ] **写失败用例。** 新增 profile_modules_keep_last_good_revision。验证模块前置规则、列表首项优先、DNS 同键覆盖与整字段替换；断言预览等于生效，失效更新后保留上一代际。
-- [ ] **执行 RED。** `cargo test --locked -p meow-api --test api_test profile_modules_keep_last_good_revision`。基线无法预览独立启停模块及其覆盖。
-- [ ] **实现。** 在 Core 配置校验和事务边界合并模块。使用现有持久化入口处理启停，拒绝无效候选。
-- [ ] **验证 GREEN 和回归。** 同一命令和配置回归通过。验证实际 REST 预览、更新、失败回滚后的 DNS 和转发。
+- [ ] **写失败用例。** 新增 `profile_modules_keep_last_good_revision`，覆盖规则前置、同键 DNS 与 Hosts 优先级、列表替换、独立启停和重新保存。验证预览与生效一致，拒绝损坏规则、未知目标、坏 DNS、重复名称和 DNS 监听冲突时保留前一代际。
+- [ ] **执行 RED。** `cargo test --locked -p meow-api --features listener-mixed --test api_test profile_modules_keep_last_good_revision`。基线的预览返回 404。
+- [ ] **实现。** 预览、启动、运行时重建和 GeoData 刷新复用有序合并。基础配置与模块声明可分别保存。运行时规则索引可定位基础规则，模块规则在其模块中编辑。
+- [ ] **验证 GREEN 和回归。** 运行目标用例、API 与配置回归、`cargo test --locked -p meow-app --test shadowrocket_profile_import --test listener_reload --test offline_config_test`、minimal 构建检查、Clippy 和格式检查。用真实 `meow` 验证 SOCKS、DNS、无效更新、保存及重启。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(config): compose and update profile modules` 并记录 `git rev-parse HEAD`。
 
 ### Task 14: Wi-Fi 场景

@@ -936,6 +936,9 @@ pub struct RawConfig {
     pub proxy_providers: Option<HashMap<String, RawProxyProvider>>,
     pub delay_test_timeout: Option<u64>,
     pub rules: Option<Vec<String>>,
+    /// Ordered rules, Hosts and DNS overlays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_modules: Option<Vec<RawProfileModule>>,
     pub rule_providers: Option<HashMap<String, RawRuleProvider>>,
     /// Named sub-rule blocks. Each key is a block name; each value is a
     /// list of rule strings parsed identically to the top-level `rules:`
@@ -1222,7 +1225,15 @@ impl RawConfig {
     /// `dns.fake-ip-range`, which also sets the TUN device's default
     /// address ([`crate::parse_tun_config`]).
     pub fn fake_ip_range(&self) -> Option<&str> {
-        self.dns.as_ref()?.fake_ip_range.as_deref()
+        crate::profile_modules::dns_field(self, |dns| dns.fake_ip_range.as_deref())
+    }
+
+    pub fn dns_enabled(&self) -> bool {
+        crate::profile_modules::dns_field(self, |dns| dns.enable).unwrap_or(false)
+    }
+
+    pub fn dns_nftset(&self) -> Option<&RawNftset> {
+        crate::profile_modules::dns_field(self, |dns| dns.nftset.as_ref())
     }
 }
 
@@ -1584,7 +1595,25 @@ impl RawNftset {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RawProfileModule {
+    pub name: String,
+    #[serde(default = "profile_module_enabled")]
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<RawHosts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<RawDns>,
+}
+
+fn profile_module_enabled() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawDns {
     pub enable: Option<bool>,

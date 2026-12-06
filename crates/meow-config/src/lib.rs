@@ -19,6 +19,7 @@ pub mod external_ui;
 pub mod geodata;
 pub mod internal_http;
 mod private_file;
+pub mod profile_modules;
 mod provider_file;
 mod provider_payload;
 pub mod proxy_parser;
@@ -2072,6 +2073,7 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
     // Alias-conflict warnings are scoped to the document admission — this
     // parse — not to the rebuild passes it later fans out to (issue #974).
+    profile_modules::validate(&raw)?;
     validation::warn_store_fake_ip_alias(&raw);
     Ok(raw)
 }
@@ -2400,8 +2402,9 @@ pub struct RebuildResult {
 /// [`rebuild_from_raw_runtime`], which takes the live
 /// `Config::provider_dialer_registry` (issue #489).
 pub fn rebuild_from_raw(raw: &raw::RawConfig) -> Result<RebuildResult, anyhow::Error> {
+    let effective = profile_modules::effective_config(raw)?;
     rebuild_from_raw_impl(
-        raw,
+        &effective,
         None,
         None,
         &HashMap::new(),
@@ -2481,8 +2484,9 @@ pub fn rebuild_from_raw_with_resolver(
     // #974; the geodata lane's proxies are never committed anyway).
     let dns_cell = meow_dns::new_dns_outbound_cell();
     *dns_cell.write() = resolver.cloned();
+    let effective = profile_modules::effective_config(raw)?;
     rebuild_from_raw_impl(
-        raw,
+        &effective,
         cache_dir,
         resolver,
         providers,
@@ -2533,8 +2537,9 @@ pub fn rebuild_from_raw_runtime(
     let store_selected = resolve_profile(raw).store_selected;
     selection.prepare_sync(store_selected);
     let writer = selection.attach(store_selected);
+    let effective = profile_modules::effective_config(raw)?;
     rebuild_from_raw_impl(
-        raw,
+        &effective,
         cache_dir,
         resolver,
         providers,
@@ -2563,8 +2568,9 @@ pub fn rebuild_from_raw_with_cache_dir(
 ) -> Result<RebuildResult, anyhow::Error> {
     let dns_cell = meow_dns::new_dns_outbound_cell();
     *dns_cell.write() = resolver.cloned();
+    let effective = profile_modules::effective_config(raw)?;
     rebuild_from_raw_impl(
-        raw,
+        &effective,
         cache_dir,
         resolver,
         &HashMap::new(),
@@ -2624,6 +2630,8 @@ pub async fn parse_dns_from_raw(
     prior_resolver: Option<&meow_dns::Resolver>,
     dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
 ) -> Result<DnsConfig, anyhow::Error> {
+    let effective = profile_modules::effective_config(raw)?;
+    let raw = effective.as_ref();
     dns_parser::validate_node_policy_sources(raw)?;
     let geo = geodata::parse_geodata(raw)?;
     let empty = rule_provider::PrefetchedPayloads::default();
@@ -5005,13 +5013,9 @@ fn rebuild_from_raw_impl(
         _ => HashMap::new(),
     };
 
-    let rules = rule_parser::parse_rules_full(
-        raw.rules.as_deref().unwrap_or(&[]),
-        &ruleset_map,
-        ctx,
-        &sub_rules,
-        strict,
-    )?;
+    let rules = rule_parser::parse_profile_rules(raw, &ruleset_map, ctx, &sub_rules, |name| {
+        proxies.contains_key(name)
+    })?;
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
     // defined block — plain, conditional or fallback form alike (issue
@@ -8651,7 +8655,7 @@ pub fn resolve_profile(raw: &raw::RawConfig) -> ResolvedProfile {
         store_selected: profile.and_then(|p| p.store_selected).unwrap_or(true),
         store_fake_ip: profile
             .and_then(|p| p.store_fake_ip)
-            .or_else(|| raw.dns.as_ref().and_then(|d| d.store_fake_ip))
+            .or_else(|| profile_modules::dns_field(raw, |dns| dns.store_fake_ip))
             .unwrap_or(false),
     }
 }
@@ -10050,9 +10054,10 @@ fn build_named_listeners(
 /// [`resource_cache_dir_for_config_path`] of the config file, or `None`
 /// for a document with no backing file (`--config-string`).
 pub async fn build_config(
-    raw: raw::RawConfig,
+    mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<Config, anyhow::Error> {
+    let base_profile = profile_modules::apply(&mut raw)?;
     dns_parser::validate_node_policy_sources(&raw)?;
     // `global-ua` (issue #974): validate, then install the process-global
     // *before* any provider/subscription/geodata/ECH fetch below emits a
@@ -10069,9 +10074,14 @@ pub async fn build_config(
     // live (issue #974 review).
     let previous_ua = meow_common::global_ua();
     meow_common::set_global_ua(validate_global_ua(raw.global_ua.as_deref())?);
-    let built = build_config_inner(raw, cache_dir).await;
-    if built.is_err() {
-        meow_common::set_global_ua(previous_ua.as_deref());
+    let mut built = build_config_inner(raw, cache_dir).await;
+    match &mut built {
+        Ok(config) => {
+            if let Some(profile) = base_profile {
+                profile.swap_into(&mut config.raw);
+            }
+        }
+        Err(_) => meow_common::set_global_ua(previous_ua.as_deref()),
     }
     built
 }

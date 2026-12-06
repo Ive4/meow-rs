@@ -163,6 +163,7 @@ flows when `connection-notes: true` enabled recording for the flow.
 | `GET` | `/configs` | Current `mode`, `log-level`, ports, controller, `tun`, `sniffing` (resolved — the deprecated `tproxy-sni` alias counts as enabled), `skip-auth-prefixes` |
 | `PATCH` | `/configs` | Update `mode`, `log-level` and/or `tun` → 204 (below) |
 | `PUT` | `/configs` | Hot-reload the whole config (below) |
+| `POST` | `/configs/modules/preview` | Preview ordered rules, Hosts, and DNS overlays from a base64 YAML `payload` → 200 |
 | `POST` | `/api/config/save` | Persist the current config to disk (400 when the daemon was started via `--config-string` — there is no backing file) |
 
 `PATCH /configs` with `{ "tun": { "enable": true } }` turns TUN on without a restart,

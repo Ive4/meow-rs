@@ -109,6 +109,49 @@ all-dots/prefix-only body (`"."`, `"+."`) — are logged as warnings and become
 errors under `strict: true`. Trailing-dot spellings (`x.com.`) are legal and
 land on the same entry as `x.com`.
 
+## Profile modules
+
+`profile-modules` layers reusable rules, Hosts entries, and DNS settings
+over the base YAML. Each module has a unique `name` and an `enabled` flag
+that defaults to `true`. Use distinct modules to switch routing rules and
+DNS settings independently.
+
+```yaml
+profile-modules:
+  - name: office-rules
+    rules:
+      - DOMAIN,portal.example,DIRECT
+  - name: office-dns
+    enabled: true
+    hosts:
+      portal.example: 192.0.2.10
+    dns:
+      nameserver-policy:
+        '+.office.example': udp://192.0.2.53:53
+```
+
+The core prepends active module rules in list order and keeps each module's
+rule order. The earliest active module wins when several layers supply the
+same Hosts or `nameserver-policy` key. Other DNS fields, including lists,
+are replaced as a whole by the earliest module that supplies them.
+Unspecified fields inherit lower layers. Edit the base `rules` block and
+module rules independently.
+
+Send `POST /configs/modules/preview` with a JSON `payload` containing the
+base64-encoded candidate YAML to inspect the module declarations and the
+composed `rules`, `hosts`, and `dns` values. The preview reads the candidate
+without publishing it. Submit the same payload to `PUT /configs` to
+validate and apply it. A rejected update keeps the previous running
+configuration, including when `force=true` is present. Call
+`POST /api/config/save` to persist the admitted base document and modules
+when the daemon has a writable backing file.
+
+`GET /rules` includes the active module prefix. Updating, deleting, or
+reordering a module-owned index through the rule CRUD endpoints returns
+409. Edit those rules in the owning module through `PUT /configs`.
+Replacing or appending rules through the rule CRUD API edits the base
+`rules` block.
+
 ## Subscriptions
 
 `subscriptions` declares named remote Clash-format configs to pull on a
