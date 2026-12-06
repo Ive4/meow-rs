@@ -22,7 +22,7 @@ path = "src/main.rs"
 flclash-profile-codec = { path = "profile-codec" }
 meow-common = { path = "../../crates/meow-common" }
 meow-rules = { path = "../../crates/meow-rules" }
-meow-config = { path = "../../crates/meow-config", features = ["anytls", "trusttunnel"] }
+meow-config = { path = "../../crates/meow-config", features = ["anytls", "trusttunnel", "wireguard"] }
 meow-api = { path = "../../crates/meow-api" }
 meow-tunnel = { path = "../../crates/meow-tunnel" }
 meow-dns = { path = "../../crates/meow-dns", features = ["encrypted"] }
@@ -90,6 +90,9 @@ age = { version = "0.11", features = ["armor"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 meow-anytls = { path = "../../crates/meow-anytls" }
+meow-listener = { path = "../../crates/meow-listener", features = ["listener-wireguard"] }
+meow-trie = { path = "../../crates/meow-trie" }
+meow-wireguard = { path = "../../crates/meow-wireguard" }
 rcgen = "0.13"
 hickory-proto = "0.26"
 tokio-boring = "=5.2.0"
