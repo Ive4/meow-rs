@@ -39,6 +39,10 @@ impl ListenerTasks {
         self.cancellation.cancel();
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
     pub async fn shutdown(&self) {
         self.cancel();
         self.tracker.close();

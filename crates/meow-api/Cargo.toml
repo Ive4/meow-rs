@@ -17,6 +17,7 @@ default = ["api-tls"]
 # startup path warns that it is not compiled into this build.
 api-tls = ["dep:boring", "dep:tokio-boring", "dep:socket2", "axum/http2"]
 listener-tun = ["meow-listener/listener-tun"]
+listener-mixed = ["meow-listener/listener-mixed"]
 
 [dependencies]
 meow-common = { workspace = true }

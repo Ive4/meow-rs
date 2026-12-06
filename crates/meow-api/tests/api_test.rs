@@ -8658,6 +8658,93 @@ async fn cold_reload_terminates_live_stream_without_drain_delay() {
     );
 }
 
+#[cfg(feature = "listener-mixed")]
+#[tokio::test]
+async fn listener_shutdown_releases_current_acceptor_and_retired_sessions() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let _globals_lane = process_globals_lane().await;
+    let before = "listeners: [{name: old, type: mixed, port: 0}]\nrules: ['MATCH,DIRECT']\n";
+    let after = "listeners: [{name: new, type: mixed, port: 0}]\nrules: ['MATCH,DIRECT']\n";
+    let raw = meow_config::parse_raw_yaml(before).unwrap();
+    let state = test_state_ephemeral(raw.clone());
+    let listeners = Arc::new(meow_api::TcpListeners::new(
+        state.tunnel.clone(),
+        Arc::new(meow_listener::SnifferRuntime::new(Default::default())),
+        Arc::new(Default::default()),
+        Arc::new(meow_config::resolve_lan_acl(&raw).unwrap()),
+        Default::default(),
+    ));
+    listeners
+        .start_initial(&meow_config::resolve_named_listeners(&raw).unwrap()[0])
+        .await
+        .unwrap();
+    let app = create_router(state).layer(axum::Extension(Arc::clone(&listeners)));
+    let open = |name: &'static str| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get("/listeners")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let entries: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(entries[0]["name"], name);
+            let port = u16::try_from(entries[0]["port"].as_u64().unwrap()).unwrap();
+            let mut conn = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            conn.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0; 2];
+            conn.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+            (port, conn)
+        }
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let (old_port, mut old) = open("old").await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put("/configs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "payload": base64::engine::general_purpose::STANDARD.encode(after)
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (new_port, mut new) = open("new").await;
+        assert_ne!(old_port, new_port);
+        // Both handlers are still waiting for a SOCKS request.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(40), old.read_u8())
+                .await
+                .is_err()
+        );
+        listeners.shutdown().await;
+        assert_socket_closed(&mut old).await;
+        assert_socket_closed(&mut new).await;
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, new_port))
+            .await
+            .is_err());
+    })
+    .await
+    .expect("shutdown must join active and retired listener work");
+}
+
 /// Force the real routing/DNS await to straddle two completed PUT requests.
 /// Before #510, this flow registers only after close_all and dials DIRECT
 /// using the old IP-CIDR rule, even though the active policy is now REJECT.

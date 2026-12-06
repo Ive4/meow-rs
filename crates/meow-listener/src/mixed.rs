@@ -140,6 +140,14 @@ impl MixedListener {
         &self,
         listener: TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.accept_on(&listener).await
+    }
+
+    /// The owner can retain the bound socket when replacing its accept loop.
+    pub async fn accept_on(
+        &self,
+        listener: &TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let bound_addr = listener.local_addr().unwrap_or(self.listen_addr);
         if self.max_connections == 0 {
             info!(

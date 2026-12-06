@@ -26,11 +26,11 @@ use dashmap::DashMap;
 #[cfg(feature = "listener-tun")]
 use meow_api::new_tun_listener;
 use meow_api::ApiServer;
+#[cfg(feature = "listener-mixed")]
+use meow_api::TcpListeners;
 use meow_config::proxy_provider::ProxyProvider;
 use meow_config::raw::RawConfig;
 use meow_dns::DnsServer;
-#[cfg(feature = "listener-mixed")]
-use meow_listener::MixedListener;
 #[cfg(feature = "listener-shadowsocks")]
 use meow_listener::ShadowsocksListener;
 use meow_listener::SnifferRuntime;
@@ -1894,6 +1894,16 @@ async fn run(
     // start at all over a third-party feed being down.
     meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
+    // The prospective route sweep checks the committed declarations of
+    // replaceable inbounds. Only startup-owned inbounds can retain route
+    // overrides outside that document.
+    let startup_listeners = config.listeners.named.clone();
+    #[cfg(feature = "listener-mixed")]
+    let startup_listeners: Vec<_> = startup_listeners
+        .into_iter()
+        .filter(|l| !TcpListeners::manages(&l.spec))
+        .collect();
+
     // Start subscription background refresh task
     {
         let raw_config = Arc::clone(&raw_config);
@@ -1905,9 +1915,7 @@ async fn run(
         let rule_provider_refresh = Arc::clone(&rule_provider_refresh);
         let proxy_provider_refresh = Arc::clone(&proxy_provider_refresh);
         let provider_dialer_registry = config.provider_dialer_registry.clone();
-        // Refresh never rebinds listeners, so the startup snapshot is the
-        // right dependency set for the prospective-route sweep.
-        let running_listeners = config.listeners.named.clone();
+        let running_listeners = startup_listeners.clone();
         tokio::spawn(async move {
             meow_app::subscription_refresh::run_loop(
                 raw_config,
@@ -1945,9 +1953,7 @@ async fn run(
         let proxy_providers = Arc::clone(&proxy_providers);
         let dns_server = Arc::clone(&dns_server_handle);
         let cache_dir = geodata_cache_dir.clone();
-        // Refreshes never rebind listeners — the startup snapshot is the
-        // republish sweep's dependency set, as subscription_refresh's.
-        let running_listeners = config.listeners.named.clone();
+        let running_listeners = startup_listeners.clone();
         tokio::spawn(async move {
             meow_app::geodata_fetch::missing_geosite_retry_loop(
                 geodata,
@@ -1975,7 +1981,7 @@ async fn run(
         let proxy_providers = Arc::clone(&proxy_providers);
         let dns_server = Arc::clone(&dns_server_handle);
         let cache_dir = geodata_cache_dir;
-        let running_listeners = config.listeners.named.clone();
+        let running_listeners = startup_listeners;
         tokio::spawn(async move {
             meow_app::geodata_fetch::auto_update_loop(
                 geodata,
@@ -1995,6 +2001,14 @@ async fn run(
     // Build shared SnifferRuntime from config (once per startup).
     let sniffer_runtime = Arc::new(SnifferRuntime::new(config.sniffer));
     let auth = config.auth;
+    #[cfg(feature = "listener-mixed")]
+    let tcp_listeners = Arc::new(TcpListeners::new(
+        tunnel.clone(),
+        Arc::clone(&sniffer_runtime),
+        Arc::clone(&auth),
+        Arc::clone(&config.listeners.lan_acl),
+        config.listeners.tcp_keepalive,
+    ));
     // Suppress unused-variable warnings: sniffer_runtime and auth are
     // consumed only inside feature-gated listener blocks below.
     let _ = (&sniffer_runtime, &auth);
@@ -2054,37 +2068,8 @@ async fn run(
         match &nl.spec {
             ListenerSpec::Mixed | ListenerSpec::Http | ListenerSpec::Socks5 => {
                 #[cfg(feature = "listener-mixed")]
-                {
-                    let socket = match tokio::net::TcpListener::bind(addr).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            listener_failed(&nl.name, &format!("bind {addr} failed: {e}"));
-                            continue;
-                        }
-                    };
-                    // `listeners[].routing-mark` — ingress SO_MARK on the
-                    // listen socket; accepted sockets inherit it.
-                    if !apply_listener_mark(&nl.name, &socket, nl.routing_mark) {
-                        continue;
-                    }
-                    let bound = socket.local_addr().unwrap_or(addr);
-                    nl.port = bound.port();
-                    let listener = MixedListener::new(tunnel.clone(), bound, nl.name.clone())
-                        .with_sniffer(Arc::clone(&sniffer_runtime))
-                        .with_auth(Arc::clone(&auth))
-                        .with_lan_acl(Arc::clone(&config.listeners.lan_acl))
-                        .with_max_connections(nl.max_connections)
-                        .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                        .with_route_override(nl.route_override.clone())
-                        // The SOCKS5 UDP-associate relay socket binds per
-                        // association inside the listener — its mark cannot
-                        // come from the listen socket's inheritance.
-                        .with_routing_mark(nl.routing_mark);
-                    tokio::spawn(async move {
-                        if let Err(e) = listener.run_on(socket).await {
-                            error!("Listener error: {}", e);
-                        }
-                    });
+                if let Err(e) = tcp_listeners.start_initial(nl).await {
+                    listener_failed(&nl.name, &e.to_string());
                 }
                 #[cfg(not(feature = "listener-mixed"))]
                 tracing::warn!(
@@ -2527,7 +2512,9 @@ async fn run(
                 }
             }
         }
-        let api_server = std::sync::Arc::new(ApiServer::new(
+        #[cfg(feature = "listener-mixed")]
+        named_listeners.retain(|l| !TcpListeners::manages(&l.spec));
+        let api_server = ApiServer::new(
             tunnel.clone(),
             config.api.external_controller,
             config.api.secret.clone(),
@@ -2547,7 +2534,10 @@ async fn run(
                 let supervisor = Arc::clone(&ntp_supervisor);
                 Arc::new(move |cfg| supervisor.reconcile(cfg)) as meow_api::routes::NtpReconcile
             }),
-        ));
+        );
+        #[cfg(feature = "listener-mixed")]
+        let api_server = api_server.with_tcp_listeners(Arc::clone(&tcp_listeners));
+        let api_server = Arc::new(api_server);
         // Every configured endpoint attempts its own bind: the plain TCP
         // controller stays startup-fatal (issue #641), while the TLS/unix/
         // pipe listeners are best-effort — a bad one is logged and skipped
@@ -2767,6 +2757,8 @@ async fn run(
     // Wait for shutdown signal
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
+    #[cfg(feature = "listener-mixed")]
+    tcp_listeners.shutdown().await;
     ntp_supervisor.shutdown().await;
     meow_common::logbook::engine_stopped(meow_common::logbook::Stop::Requested(by));
     meow_common::traffic_ledger::uninstall();

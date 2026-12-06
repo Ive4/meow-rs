@@ -181,14 +181,14 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 10: 监听配置热更新
 
-**Files:** crates/meow-api/src/routes.rs、crates/meow-listener/src/task_scope.rs、crates/meow-app/src/main.rs、crates/meow-api/tests/api_test.rs。
+**Files:** `crates/meow-api/src/{lib,routes,tcp_listeners}.rs`、`crates/meow-api/tests/api_test.rs`、`crates/meow-app/src/main.rs`、`crates/meow-app/tests/listener_reload.rs`、`crates/meow-listener/src/{mixed,task_scope}.rs`、`crates/meow-config/src/lib.rs`、API 与 CLI 的 Cargo 特性声明及 API 兼容文档。
 
-**Interfaces:** 通过 `PUT /configs` 验证监听配置候选及全量切换语义。
+**Interfaces:** 独立 `meow` 的 `PUT /configs` 更新 mixed、HTTP、SOCKS5 入站，包括端口简写、绑定地址和命名监听选项。`GET /listeners` 报告实际活动端点。`PATCH /configs` 维持既有接口约定。
 
-- [ ] **写失败用例。** 新增 hot_reload_listener_preserves_existing_stream，验证只改监听时旧连接继续、新连接进新代际、端口冲突保留旧入口、退出完成清理；分类验证不可迁移设置需重启。
-- [ ] **执行 RED。** `cargo test --locked -p meow-api --test api_test hot_reload_listener_preserves_existing_stream`。基线监听设置没有按本项语义切换。
-- [ ] **实现。** 在同一代际提交可绑定候选，随后关闭旧接收端；错误保留旧代际，已接受流按已批准生命周期结束。把同类断言放在独立 PUT /configs 测试。
-- [ ] **验证 GREEN 和回归。** 同一命令和既有配置 reload 回归通过。对实际 `meow` 的监听注入端口冲突并复测已有连接。
+- [ ] **写失败用例。** 用实际 `meow` 验证只改监听时旧连接继续、新端口接收流量、临时端口复用和同端口处理策略切换。占用候选端口，检查部分绑定回收和旧配置保留。全量切换仍关闭已有连接。
+- [ ] **执行 RED。** `cargo test --locked -p meow-app --test listener_reload hot_reload_listener_preserves_existing_stream`。基线在成功响应后中断原有回显流。
+- [ ] **实现。** 在同一配置提交中发布预先绑定的候选，在关闭旧接收端后保留它已经接入的会话。发生绑定冲突时返回 409，保留已提交文档与活动监听。需要先关闭旧套接字的重叠绑定、共享入站认证与 ACL、嗅探、入站 TCP keepalive、TProxy、服务器协议和命名 TUN 的变更在重启时应用。
+- [ ] **验证 GREEN 和回归。** 运行 `cargo test --locked -p meow-app --test listener_reload` 和 `cargo test --locked -p meow-api --features listener-mixed --test api_test`。确认独立进程的热更新、全量切换、启动绑定失败隔离，以及 API 运行时的退出清理用例通过。运行受影响的 TCP、SOCKS5 UDP、HTTP 和编译特性回归。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(core): replace listeners transactionally` 并记录 `git rev-parse HEAD`。
 
 ### Task 11: GeoData 热替换

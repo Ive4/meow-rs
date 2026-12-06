@@ -315,7 +315,14 @@ pub struct ApiServer {
     /// `external-controller-unix`, `external-controller-pipe` — serves a
     /// clone of the router over this one `AppState` (issue #974).
     state: Arc<routes::AppState>,
+    #[cfg(feature = "listener-mixed")]
+    tcp_listeners: Option<Arc<TcpListeners>>,
 }
+
+#[cfg(feature = "listener-mixed")]
+mod tcp_listeners;
+#[cfg(feature = "listener-mixed")]
+pub use tcp_listeners::TcpListeners;
 
 impl ApiServer {
     #[allow(
@@ -346,6 +353,8 @@ impl ApiServer {
     ) -> Self {
         Self {
             listen_addr,
+            #[cfg(feature = "listener-mixed")]
+            tcp_listeners: None,
             state: Arc::new(routes::AppState {
                 tunnel,
                 secret,
@@ -369,11 +378,22 @@ impl ApiServer {
         }
     }
 
+    #[cfg(feature = "listener-mixed")]
+    pub fn with_tcp_listeners(mut self, listeners: Arc<TcpListeners>) -> Self {
+        self.tcp_listeners = Some(listeners);
+        self
+    }
+
     /// A fresh router over the shared state — one per configured endpoint
     /// transport (issue #974). Routes, auth and the CORS middleware are
     /// identical on all of them.
     pub fn router(&self) -> axum::Router {
-        routes::create_router(Arc::clone(&self.state))
+        let router = routes::create_router(Arc::clone(&self.state));
+        #[cfg(feature = "listener-mixed")]
+        if let Some(listeners) = &self.tcp_listeners {
+            return router.layer(axum::Extension(Arc::clone(listeners)));
+        }
+        router
     }
 
     /// Bind and serve the plain `external-controller` TCP listener in one

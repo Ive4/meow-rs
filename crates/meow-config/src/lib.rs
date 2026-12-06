@@ -875,7 +875,7 @@ impl std::fmt::Display for ListenerSpec {
 }
 
 /// A single resolved named-listener entry (either from `listeners:` or auto-named shorthand).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedListener {
     pub name: String,
     /// Protocol kind + per-type parameters (e.g. `TProxy { sni }`).

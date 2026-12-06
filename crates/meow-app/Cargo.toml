@@ -111,7 +111,7 @@ dns-quic = ["meow-config/dns-quic", "meow-dns/quic-dns"]
 listener-http = ["meow-listener/listener-http"]
 listener-socks5 = ["meow-listener/listener-socks5"]
 listener-tproxy = ["meow-listener/listener-tproxy"]
-listener-mixed = ["meow-listener/listener-mixed"]
+listener-mixed = ["meow-listener/listener-mixed", "meow-api/listener-mixed"]
 # TUN inbound (issue #326) — transparent proxy without a tproxy/REDIRECT
 # firewall; the only transparent-proxy mode available on Windows.
 listener-tun = ["meow-listener/listener-tun", "meow-api/listener-tun"]

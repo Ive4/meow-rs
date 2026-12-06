@@ -34,6 +34,8 @@ use crate::ui;
 use crate::{
     preinstall_global_route_binding, OutboundBinding, PreinstallScope, PreinstalledBinding,
 };
+#[cfg(feature = "listener-mixed")]
+use crate::{tcp_listeners::TcpListenerUpdate, TcpListeners};
 
 struct MaybeWebSocket(Option<WebSocketUpgrade>);
 
@@ -126,7 +128,8 @@ pub struct AppState {
     /// their task (issue #625).
     pub proxy_provider_refresh:
         Arc<meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor>,
-    /// Snapshot of active named listeners (read-only, startup-time only in M1).
+    /// Startup-owned inbounds. The standalone daemon adds its replaceable
+    /// TCP inbounds through the router's listener runtime extension.
     pub listeners: Vec<NamedListener>,
     /// Validated directory for a third-party web UI. When `Some`, it is served
     /// at `/ui`; when `None`, the built-in panel is served (issue #223).
@@ -2492,6 +2495,8 @@ async fn apply_raw_to_tunnel(
                 install: RouteInstall::KeepTrackedTcp,
             }),
             dns,
+            #[cfg(feature = "listener-mixed")]
+            tcp_listeners: None,
         },
         prior_resolver,
     ))
@@ -2749,6 +2754,18 @@ pub fn listener_route_deps_guard(
     sub_rules: &meow_config::sub_rules_parser::SubRuleBlocks,
     proxy_providers: &std::collections::HashMap<String, Arc<ProxyProvider>>,
 ) -> Result<(), (StatusCode, String)> {
+    listener_route_deps_guard_with(running, raw, proxies, proxy_providers, |name| {
+        sub_rules.contains_key(name)
+    })
+}
+
+fn listener_route_deps_guard_with(
+    running: &[NamedListener],
+    raw: &RawConfig,
+    proxies: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+    proxy_providers: &HashMap<String, Arc<ProxyProvider>>,
+    has_block: impl Fn(&str) -> bool,
+) -> Result<(), (StatusCode, String)> {
     for l in raw.listeners.as_deref().unwrap_or(&[]) {
         if let Some(name) = l.proxy.as_deref().filter(|s| !s.is_empty()) {
             if let Some(why) =
@@ -2761,7 +2778,7 @@ pub fn listener_route_deps_guard(
             }
         }
         if let Some(name) = l.rule.as_deref().filter(|s| !s.is_empty()) {
-            if !sub_rules.contains_key(name) {
+            if !has_block(name) {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!(
@@ -2790,7 +2807,7 @@ pub fn listener_route_deps_guard(
             }
         }
         if let Some(block) = &ov.rule {
-            if !sub_rules.contains_key(block.as_str()) {
+            if !has_block(block) {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!(
@@ -4657,6 +4674,8 @@ struct PendingPublish {
     /// The rebuilt DNS runtime — `None` when `dns:`/`hosts:`/`ipv6:`/
     /// `geodata:` inputs did not move.
     dns: Option<meow_config::DnsConfig>,
+    #[cfg(feature = "listener-mixed")]
+    tcp_listeners: Option<TcpListenerUpdate>,
 }
 
 /// The route-table halves a rebuild produced plus everything that must
@@ -4817,18 +4836,9 @@ async fn swap_config_and_reconcile_tun(
             || guard.external_controller_pipe != candidate.external_controller_pipe
             || guard.external_controller_cors != candidate.external_controller_cors
             || guard.tls != candidate.tls;
-        // `listeners:` is likewise a startup snapshot — but the EFFECTIVE
-        // set is what `resolve_named_listeners` produces, and a raw
-        // `listeners:` array that did not change can still resolve
-        // differently when shared inputs move: the `allow-lan`/bind
-        // default, global `max-connections`, `sniffer:` (which deadens
-        // `tproxy-sni` synthesis), proxy names behind `listeners[].proxy`,
-        // `rule:` overrides, `routing-mark` — none live under the
-        // `listeners:` key (F18). Compare the resolved lists both ways:
-        // a raw diff that resolves identically is a respelling (no warn),
-        // an inherited change still warns. A failed old-side resolve
-        // counts as "changed" — conservative, since the committed doc
-        // already built once.
+        // Embedders with startup-owned inbounds warn when their resolved
+        // listeners change. Comparing the resolved lists catches inherited
+        // settings, such as a changed bind address or connection limit.
         let listeners_changed = {
             let effective_keepalive = |raw: &meow_config::raw::RawConfig| {
                 raw.tcp_keepalive.unwrap_or(true).then(|| {
@@ -4860,7 +4870,7 @@ async fn swap_config_and_reconcile_tun(
                         )
                     });
                 let keepalive = has_tcp_listener.then(|| effective_keepalive(raw));
-                serde_json::to_value((list, keepalive)).ok()
+                Some((list, keepalive))
             };
             projection(&guard) != projection(&candidate)
         };
@@ -5073,7 +5083,19 @@ async fn swap_config_and_reconcile_tun(
     // so a request cancelled anywhere above leaves zero live change and
     // no reader can observe a new document against stale globals or old
     // routes (issue #974 review).
-    let PendingPublish { routing, dns } = publish;
+    let PendingPublish {
+        routing,
+        dns,
+        #[cfg(feature = "listener-mixed")]
+        tcp_listeners,
+    } = publish;
+    #[cfg(feature = "listener-mixed")]
+    let listeners_changed = if let Some(update) = &tcp_listeners {
+        update.stop_replaced().await;
+        false
+    } else {
+        listeners_changed
+    };
     let dns = dns.zip(dns_plan);
     let mut dropped = 0;
     {
@@ -5228,6 +5250,10 @@ async fn swap_config_and_reconcile_tun(
         // fallback, a knobs-only PATCH) never carry a flag diff, so
         // nothing remains to retire.
         *guard = final_doc;
+        #[cfg(feature = "listener-mixed")]
+        if let Some(update) = tcp_listeners {
+            update.publish();
+        }
         // Reconcile health-check tasks with the committed proxy-group
         // section — groups added get a check, removed abort, changed
         // specs respawn (issue #514). Sync; spawns under the lane lock
@@ -5367,10 +5393,74 @@ struct PutConfigsBody {
     payload: Option<String>,
 }
 
+#[cfg(feature = "listener-mixed")]
+fn startup_listener_change(
+    old: &RawConfig,
+    new: &RawConfig,
+    before: &[NamedListener],
+    listeners: &[NamedListener],
+) -> Option<&'static str> {
+    let startup_owned_changed = before
+        .iter()
+        .filter(|l| !TcpListeners::manages(&l.spec))
+        .ne(listeners.iter().filter(|l| !TcpListeners::manages(&l.spec)));
+    if startup_owned_changed {
+        return Some("TProxy, protocol server and named TUN listener changes");
+    }
+    if old.authentication.as_deref().unwrap_or_default()
+        != new.authentication.as_deref().unwrap_or_default()
+        || old.skip_auth_prefixes.as_deref().unwrap_or_default()
+            != new.skip_auth_prefixes.as_deref().unwrap_or_default()
+    {
+        return Some("authentication or skip-auth-prefixes changes");
+    }
+    if old.lan_allowed_ips != new.lan_allowed_ips
+        || old.lan_disallowed_ips != new.lan_disallowed_ips
+    {
+        return Some("LAN ACL changes");
+    }
+    if old.sniffer != new.sniffer || old.tproxy_sni != new.tproxy_sni {
+        return Some("inbound sniffer changes");
+    }
+    let keepalive = |cfg: &RawConfig| meow_config::resolve_tcp_keepalive(cfg).ok();
+    if keepalive(old) != keepalive(new) {
+        return Some("inbound tcp-keepalive changes");
+    }
+    None
+}
+
+#[cfg(feature = "listener-mixed")]
+fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
+    // Raw DNS/Hosts maps retain an order that JSON object equality ignores.
+    if !dns_inputs_equal(old, candidate) {
+        return false;
+    }
+    let beyond_listeners = |raw: &RawConfig| {
+        let serde_json::Value::Object(mut fields) = serde_json::to_value(raw).ok()? else {
+            return None;
+        };
+        for key in [
+            "port",
+            "socks-port",
+            "mixed-port",
+            "allow-lan",
+            "bind-address",
+            "listeners",
+        ] {
+            fields.remove(key);
+        }
+        Some(fields)
+    };
+    beyond_listeners(old)
+        .zip(beyond_listeners(candidate))
+        .is_some_and(|(old, new)| old == new)
+}
+
 async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
     embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
+    #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
     Json(body): Json<PutConfigsBody>,
 ) -> Response {
     let force = params.get("force").is_some_and(|v| v == "true");
@@ -5536,6 +5626,72 @@ async fn put_configs(
     // merely failed to build — that failure is environment, not shape).
     if let Some(msg) = meow_config::listener_proxy_target_shape_err(&raw_config) {
         return reload_rejected(StatusCode::BAD_REQUEST, &msg);
+    }
+    #[cfg(feature = "listener-mixed")]
+    let mut tcp_listeners = if let Some(axum::Extension(listeners)) = tcp {
+        let before = {
+            let current = state.raw_config.read();
+            let before = match meow_config::resolve_named_listeners(&current) {
+                Ok(before) => before,
+                Err(err) => {
+                    return reload_rejected(
+                        StatusCode::CONFLICT,
+                        &format!("resolving the running listener configuration failed: {err}"),
+                    )
+                }
+            };
+            if let Some(setting) =
+                startup_listener_change(&current, &raw_config, &before, &named_listeners)
+            {
+                return reload_rejected(
+                    StatusCode::CONFLICT,
+                    &format!("{setting} require a restart"),
+                );
+            }
+            before
+        };
+        match listeners.prepare(&before, &named_listeners).await {
+            Ok(update) => update,
+            Err(err) => {
+                let status = match err.kind() {
+                    std::io::ErrorKind::AddrInUse => StatusCode::CONFLICT,
+                    std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return reload_rejected(status, &err.to_string());
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(feature = "listener-mixed")]
+    if let Some(update) =
+        tcp_listeners.take_if(|_| listener_only_change(&state.raw_config.read(), &raw_config))
+    {
+        let route = state.tunnel.route_snapshot();
+        let providers = state
+            .proxy_providers
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        if let Err((status, msg)) = listener_route_deps_guard_with(
+            &state.listeners,
+            &raw_config,
+            &route.proxies,
+            &providers,
+            |name| route.sub_rules.contains_key(name),
+        ) {
+            return reload_rejected(status, &msg);
+        }
+        let (_lane, ()) = run_owned_mutation(&state, mutation, |state| async move {
+            update.stop_replaced().await;
+            let mut committed = state.raw_config.write();
+            *committed = raw_config;
+            update.publish();
+        })
+        .await;
+        config_change("Replaced TCP listeners".into()).record();
+        return StatusCode::NO_CONTENT.into_response();
     }
     // Errors `force` pushed past, for the logbook.
     let mut forced: Vec<String> = Vec::new();
@@ -5847,6 +6003,13 @@ async fn put_configs(
         }
     };
     let Some(result) = result else {
+        #[cfg(feature = "listener-mixed")]
+        if tcp_listeners.is_some() {
+            return reload_rejected(
+                StatusCode::BAD_REQUEST,
+                "listeners cannot be replaced with an unbuildable routing configuration",
+            );
+        }
         // The force contract accepts the config even when nothing in it
         // builds — persist the raw config but keep the previous routing,
         // resolver, and provider registries untouched. One limit (issue
@@ -6182,6 +6345,8 @@ async fn put_configs(
                 PendingPublish {
                     routing: None,
                     dns: verbatim_dns,
+                    #[cfg(feature = "listener-mixed")]
+                    tcp_listeners: None,
                 },
                 prior_resolver,
                 preinstalled,
@@ -6241,8 +6406,9 @@ async fn put_configs(
     // remains is the feature gate — whether THIS build serves a declared
     // type (e.g. `type: shadowsocks` without `listener-shadowsocks`), an
     // environment property `force` degrades like the other rebuild
-    // failures. Listeners are still a startup snapshot (no hot-reload),
-    // this only gates persistence.
+    // failures. The standalone listener runtime prepares replacements
+    // separately. The gate also keeps constructor requirements visible
+    // to embedders with startup-owned inbounds.
     if let Err(e) = crate::ensure_listeners_supported(&named_listeners, state.listener_gate()) {
         if force {
             tracing::error!("config reload forced despite listeners config error: {e}");
@@ -6415,6 +6581,8 @@ async fn put_configs(
             install: RouteInstall::CancelTrackedTcp { mode },
         }),
         dns,
+        #[cfg(feature = "listener-mixed")]
+        tcp_listeners,
     };
     // `reload_routing` inside the commit section cancels every tracked
     // TCP flow; any admitted since dialled under the binding. A TUN
@@ -7212,10 +7380,23 @@ async fn refresh_rule_provider(
 
 // ── Listeners ─────────────────────────────────────────────────────────
 
-async fn get_listeners(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let items: Vec<serde_json::Value> = state
-        .listeners
-        .iter()
+async fn get_listeners(
+    State(state): State<Arc<AppState>>,
+    #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
+) -> Json<serde_json::Value> {
+    #[cfg(feature = "listener-mixed")]
+    if let Some(axum::Extension(tcp)) = tcp {
+        let _generation = state.raw_config.read();
+        let active = tcp.snapshot();
+        return listener_response(state.listeners.iter().chain(&active));
+    }
+    listener_response(state.listeners.iter())
+}
+
+fn listener_response<'a>(
+    listeners: impl Iterator<Item = &'a NamedListener>,
+) -> Json<serde_json::Value> {
+    let items: Vec<serde_json::Value> = listeners
         .map(|l| {
             // A `type: tun` entry owns no socket — report name and type
             // only; `port`/`listen` would claim an endpoint that does not
@@ -9019,7 +9200,7 @@ mod anytls_listeners_api_tests {
     #[tokio::test]
     async fn listeners_reports_every_anytls_address_and_no_secrets() {
         let state = test_state(vec![anytls_listener(&[("127.0.0.1", 8443), ("::1", 8443)])]);
-        let Json(body) = get_listeners(State(state)).await;
+        let Json(body) = listener_response(state.listeners.iter());
         let item = &body[0];
         assert_eq!(item["name"], "at");
         assert_eq!(item["type"], "anytls");
@@ -9056,7 +9237,7 @@ mod anytls_listeners_api_tests {
     #[tokio::test]
     async fn listeners_single_address_anytls_omits_addresses_key() {
         let state = test_state(vec![anytls_listener(&[("0.0.0.0", 9443)])]);
-        let Json(body) = get_listeners(State(state)).await;
+        let Json(body) = listener_response(state.listeners.iter());
         let item = &body[0];
         assert_eq!(item["type"], "anytls");
         assert_eq!(item["listen"], "0.0.0.0");
