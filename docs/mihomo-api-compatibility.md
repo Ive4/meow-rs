@@ -134,6 +134,14 @@ The following routes are retained and do not collide with the mihomo surface:
 - rule CRUD extensions on `/rules`, including `POST /rules/append`
   (`{"rule": "<line>"}`: one line after the config's rules; a line that
   fails to parse answers 400 naming it rather than a silent 204)
+- `POST /rules/preview` evaluates a destination against the running rule
+  table. Send `host` as a hostname or address, `port` as a number, and
+  `network` as `tcp` or `udp`. Supply `destinationIP`, `sourceIP`,
+  `sourcePort`, `process`, `processPath` or `uid` when available. A
+  result includes `rule`, `policy`, and the currently proposed group
+  member in `outbound`. If the scan needs the destination IP or owning
+  process, `missingMetadata` identifies what to supply. The preview
+  preserves rule hit counts and group selection state.
 - `GET /dns/results` and `POST /dns/query`
 - `GET /listeners`: active listeners (`name`, `type`, `port`, `listen`);
   tproxy entries also report `firewall`/`udp`/`udp-timeout`, and a

@@ -302,19 +302,7 @@ pub enum LazyMatchOutcome<'a> {
 /// itself (lazy TCP); `process` under every mode but `off`, and only
 /// while the flow's one lookup has not run — callers fold the flow memo
 /// in when they build the gate, so a miss cannot re-block the next pass.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DemandGate {
-    pub ip: bool,
-    pub process: bool,
-}
-
-impl DemandGate {
-    /// Every demand actionable — the pre-`find-process-mode` lazy gate.
-    pub const ALL: Self = Self {
-        ip: true,
-        process: true,
-    };
-}
+pub type DemandGate = MatchDemand;
 
 /// The scan cannot evaluate this slot yet: its predicate demands a field
 /// that is missing from the metadata, still materializable, and enabled
@@ -324,33 +312,9 @@ impl DemandGate {
 /// demands and self-report through their evaluation instead.
 fn slot_blocked(slot: &CompiledRuleSlot, input: &MatchInput<'_>) -> Option<(bool, bool)> {
     let gate = input.gate;
-    let needs_ip = gate.ip && slot.demands_ip && ip_missing(input);
-    let needs_process = gate.process && slot.demands_process && process_missing(input.metadata);
+    let needs_ip = slot.demands_ip && gate.needs_ip(input.metadata);
+    let needs_process = slot.demands_process && gate.needs_process(input.metadata);
     (needs_ip || needs_process).then_some((needs_ip, needs_process))
-}
-
-/// `dst_ip` is absent but resolvable: there is a hostname the enricher can
-/// resolve. Enrichment resolves `metadata.host` only
-/// (`TunnelInner::resolve_ip_real`), so the gate must consult `host`, not
-/// `rule_host()` — a `sniff_host`-only connection carries no resolvable
-/// name and IP predicates simply never match there (the strict engine
-/// behaves identically), so the scan must not stop (#625).
-fn ip_missing(input: &MatchInput<'_>) -> bool {
-    input.metadata.dst_ip.is_none() && !input.metadata.host.is_empty()
-}
-
-/// Process info is absent but discoverable: a source socket exists to look
-/// up. Mirrors the guards in `match_engine::maybe_enrich_with_process`.
-///
-/// The demand is process-granular, not field-granular: a UID-only rule
-/// sets the same `demands_process` bit as a PROCESS-NAME one, so a flow
-/// carrying `uid` but no `process` still pays one scan for the name it
-/// may not need. Splitting the bit per field would mean threading a
-/// `should_find_process` field-set through every `Rule` impl, the
-/// composites and the provider sets — not worth it for a cost bounded at
-/// one scan per flow (issue #974).
-fn process_missing(metadata: &Metadata) -> bool {
-    metadata.process.is_empty() && metadata.src_ip.is_some() && metadata.src_port != 0
 }
 
 /// Log a skipped match: the rule matched but its target is absent from
@@ -1089,10 +1053,7 @@ impl CompiledRuleSet {
                             {
                                 Some(sub) => {
                                     let demand = if STOP_ON_DEMAND {
-                                        MatchDemand {
-                                            ip: input.gate.ip,
-                                            process: input.gate.process,
-                                        }
+                                        input.gate
                                     } else {
                                         MatchDemand::NONE
                                     };

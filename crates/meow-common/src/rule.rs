@@ -313,6 +313,8 @@ pub struct MatchDemand {
     pub ip: bool,
     /// The caller can run the flow's one OS process lookup.
     pub process: bool,
+    /// A preview can ask the caller for process metadata without a source socket.
+    pub process_without_source: bool,
 }
 
 impl MatchDemand {
@@ -320,6 +322,14 @@ impl MatchDemand {
     pub const NONE: Self = Self {
         ip: false,
         process: false,
+        process_without_source: false,
+    };
+
+    /// Both demands are actionable for a live scan.
+    pub const ALL: Self = Self {
+        ip: true,
+        process: true,
+        process_without_source: false,
     };
 
     /// `dst_ip` is absent but resolvable: `host` is the name enrichment
@@ -334,8 +344,8 @@ impl MatchDemand {
     pub fn needs_process(&self, metadata: &Metadata) -> bool {
         self.process
             && metadata.process.is_empty()
-            && metadata.src_ip.is_some()
-            && metadata.src_port != 0
+            && (self.process_without_source
+                || (metadata.src_ip.is_some() && metadata.src_port != 0))
     }
 }
 

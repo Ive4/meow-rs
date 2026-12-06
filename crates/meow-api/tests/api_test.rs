@@ -7429,6 +7429,224 @@ async fn connection_diagnostic_trace_group_dial_and_rejection() {
 }
 
 #[tokio::test]
+async fn rule_preview_matches_live_routing() {
+    use meow_common::{ConnType, Metadata, Network};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = test_state_ephemeral(RawConfig {
+        mode: Some("rule".into()),
+        proxy_groups: Some(vec![RawProxyGroup {
+            name: "pool".into(),
+            group_type: "load-balance".into(),
+            strategy: Some("round-robin".into()),
+            proxies: Some(vec!["DIRECT".into(), "REJECT".into()]),
+            ..Default::default()
+        }]),
+        rules: Some(vec![
+            "DOMAIN,preview.test,pool".into(),
+            "PROCESS-NAME,preview.exe,REJECT".into(),
+            "IP-CIDR,127.0.0.0/8,DIRECT".into(),
+            "MATCH,DIRECT".into(),
+        ]),
+        ..RawConfig::default()
+    });
+    state.tunnel.set_connection_notes(true);
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = target.local_addr().unwrap();
+    let app = create_router(Arc::clone(&state));
+    let send = |method: &'static str, path: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let rules = body_json(send("GET", "/rules", Value::Null).await).await;
+    let group = body_json(send("GET", "/proxies/pool", Value::Null).await).await;
+    let preview = |body| send("POST", "/rules/preview", body);
+    let input = json!({
+        "host": "preview.test",
+        "destinationIP": addr.ip(),
+        "port": addr.port(),
+        "network": "tcp",
+    });
+    let response = preview(input.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let prediction = body_json(response).await;
+    assert_eq!(
+        prediction["rule"],
+        json!({"type":"Domain","payload":"preview.test"})
+    );
+    assert_eq!(prediction["policy"], "pool");
+    assert_eq!(prediction["outbound"], "DIRECT");
+    assert_eq!(prediction["missingMetadata"], json!([]));
+    assert_eq!(body_json(preview(input.clone()).await).await, prediction);
+
+    let incomplete = body_json(
+        preview(json!({
+            "host":"other.test", "port":443, "network":"tcp",
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(incomplete["missingMetadata"], json!(["process"]));
+    assert!(incomplete["rule"].is_null());
+    let by_process = body_json(
+        preview(json!({
+            "host":"other.test", "port":443, "network":"tcp", "process":"preview.exe",
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(
+        by_process["rule"],
+        json!({"type":"ProcessName","payload":"preview.exe"})
+    );
+    assert_eq!(by_process["policy"], "REJECT");
+    let needs_ip = body_json(
+        preview(json!({
+            "host":"other.test", "port":443, "network":"tcp", "process":"other.exe",
+        }))
+        .await,
+    )
+    .await;
+    assert_eq!(needs_ip["missingMetadata"], json!(["destinationIP"]));
+    assert_eq!(
+        body_json(send("GET", "/rules", Value::Null).await).await,
+        rules
+    );
+    assert_eq!(
+        body_json(send("GET", "/proxies/pool", Value::Null).await).await,
+        group
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err()
+    );
+
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = target.accept().await.unwrap();
+        let mut bytes = [0; 4];
+        socket.read_exact(&mut bytes).await.unwrap();
+        socket.write_all(&bytes).await.unwrap();
+    });
+    let (mut client, mut inbound) = tokio::io::duplex(1024);
+    let inner = Arc::clone(state.tunnel.inner());
+    let flow = tokio::spawn(async move {
+        let metadata = Metadata {
+            host: "preview.test".into(),
+            dst_ip: Some(addr.ip()),
+            dst_port: addr.port(),
+            network: Network::Tcp,
+            conn_type: ConnType::Http,
+            ..Default::default()
+        };
+        meow_tunnel::route_inbound_tcp(&inner, &mut inbound, metadata, &[]).await;
+    });
+    client.write_all(b"ping").await.unwrap();
+    let mut answer = [0; 4];
+    tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer, b"ping");
+    drop(client);
+    flow.await.unwrap();
+    peer.await.unwrap();
+    let history = state.tunnel.statistics().recently_closed();
+    assert_eq!(
+        history[0].info.rule.as_str(),
+        prediction["rule"]["type"].as_str().unwrap()
+    );
+    assert_eq!(
+        history[0].info.rule_payload.as_str(),
+        prediction["rule"]["payload"].as_str().unwrap()
+    );
+    let observed = serde_json::to_value(&history[0].diagnostic).unwrap();
+    assert_eq!(observed["policy"], prediction["policy"]);
+    assert_eq!(observed["outbound"], prediction["outbound"]);
+    assert_eq!(body_json(preview(input).await).await["outbound"], "REJECT");
+    assert_eq!(
+        body_json(send("GET", "/rules", Value::Null).await).await["rules"][0]["extra"]["hitCount"],
+        1
+    );
+
+    assert_eq!(
+        send("PATCH", "/rules/disable", json!({"1":true}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT,
+    );
+    let after_disable =
+        body_json(preview(json!({"host":"other.test","port":443,"network":"tcp"})).await).await;
+    assert_eq!(after_disable["missingMetadata"], json!(["destinationIP"]));
+}
+
+#[tokio::test]
+async fn rule_preview_preserves_fake_ip_routing() {
+    use meow_dns::fakeip::{MemoryStore, Pool};
+    use serde_json::json;
+
+    let state = test_state_ephemeral(RawConfig {
+        mode: Some("rule".into()),
+        rules: Some(vec![
+            "DOMAIN,fake-preview.test,REJECT".into(),
+            "MATCH,DIRECT".into(),
+        ]),
+        ..RawConfig::default()
+    });
+    let mut resolver = Resolver::new(
+        vec![],
+        vec![],
+        DnsMode::FakeIp,
+        DomainTrie::new(),
+        true,
+        false,
+    );
+    resolver.set_fakeip_v4(Arc::new(
+        Pool::new(
+            "198.18.0.0/16".parse().unwrap(),
+            Arc::new(MemoryStore::new(16)),
+        )
+        .unwrap(),
+    ));
+    let mapped = resolver.lookup_ipv4("fake-preview.test").await.unwrap();
+    state.tunnel.set_resolver(Arc::new(resolver), true);
+    let app = create_router(state);
+    let preview = |ip| {
+        app.clone().oneshot(
+            Request::post("/rules/preview")
+                .body(axum::body::Body::from(
+                    json!({"host":ip, "port":443, "network":"tcp"}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let result = body_json(preview(mapped).await.unwrap()).await;
+    assert_eq!(
+        result["rule"],
+        json!({"type":"Domain","payload":"fake-preview.test"})
+    );
+    assert_eq!(result["policy"], "REJECT");
+    let unmapped = "198.18.200.100".parse::<IpAddr>().unwrap();
+    assert_eq!(
+        preview(unmapped).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn delete_connection_by_id_returns_204_and_removes_entry() {
     use meow_common::{ConnType, Metadata, Network};
     let state = test_state_default();

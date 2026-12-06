@@ -10,19 +10,19 @@ use axum::{
 };
 use dashmap::DashMap;
 use meow_common::logbook::{self, Level};
-use meow_common::{TunnelMode, EPOCH_RFC3339};
+use meow_common::{Metadata, Network, TunnelMode, EPOCH_RFC3339};
 use meow_config::{
     proxy_provider::ProxyProvider,
     raw::{RawAutoRoute, RawConfig, RawProxyGroup, RawSubscription, RawTun},
     rule_provider::RuleProvider,
     NamedListener,
 };
-use meow_tunnel::{TrackedTcp, Tunnel};
+use meow_tunnel::{tunnel::RoutePreviewError, TrackedTcp, Tunnel};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, Mutex};
@@ -546,6 +546,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_rules).post(replace_rules).put(update_rule_at_index),
         )
         .route("/rules/append", post(append_rule))
+        .route("/rules/preview", post(preview_rule_route))
         .route("/rules/{index}", delete(delete_rule))
         .route("/rules/disable", patch(disable_rules))
         .route("/rules/reorder", post(reorder_rules))
@@ -991,6 +992,90 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
         })
         .collect();
     Json(RulesResponse { rules: result }).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RulePreviewInput {
+    host: String,
+    port: u16,
+    network: Network,
+    #[serde(rename = "destinationIP")]
+    destination_ip: Option<IpAddr>,
+    #[serde(rename = "sourceIP")]
+    source_ip: Option<IpAddr>,
+    source_port: Option<u16>,
+    process: Option<String>,
+    process_path: Option<String>,
+    uid: Option<u32>,
+}
+
+async fn preview_rule_route(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    use serde_json::json;
+
+    let Ok(input) = serde_json::from_slice::<RulePreviewInput>(&body) else {
+        return msg_err(StatusCode::BAD_REQUEST, "Body invalid");
+    };
+    let name = input.host.trim();
+    let literal = meow_common::metadata_ip_literal(name);
+    if input.port == 0
+        || (literal.is_none() && !meow_common::is_valid_host(name))
+        || matches!((literal, input.destination_ip), (Some(host), Some(ip)) if host.to_canonical() != ip.to_canonical())
+    {
+        return msg_err(StatusCode::BAD_REQUEST, "Invalid preview destination");
+    }
+    let process_path = input.process_path.as_deref().unwrap_or_default().trim();
+    let process = input
+        .process
+        .as_deref()
+        .unwrap_or_else(|| process_path.rsplit(['/', '\\']).next().unwrap_or_default());
+    let metadata = Metadata {
+        host: if literal.is_some() {
+            Default::default()
+        } else {
+            Metadata::lower_host(name)
+        },
+        dst_ip: literal.or(input.destination_ip),
+        dst_port: input.port,
+        network: input.network,
+        src_ip: input.source_ip,
+        src_port: input.source_port.unwrap_or_default(),
+        process: process.trim().into(),
+        process_path: process_path.into(),
+        uid: input.uid,
+        ..Default::default()
+    };
+    let reply = match state.tunnel.inner().preview_route(metadata).await {
+        Ok(result) => json!({
+            "rule": {"type": result.rule_name, "payload": result.rule_payload},
+            "policy": result.policy,
+            "outbound": result.outbound,
+            "missingMetadata": [],
+        }),
+        Err(RoutePreviewError::MissingMetadata {
+            destination_ip,
+            process,
+        }) => {
+            let missing: Vec<_> = [
+                destination_ip.then_some("destinationIP"),
+                process.then_some("process"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            json!({"rule": null, "policy": null, "outbound": null, "missingMetadata": missing})
+        }
+        Err(RoutePreviewError::UnusableDestination) => {
+            return msg_err(
+                StatusCode::BAD_REQUEST,
+                "Preview destination has no usable hostname",
+            );
+        }
+    };
+    Json(reply).into_response()
 }
 
 /// `PATCH /rules/disable` — mihomo's `disableRules`: a JSON object of rule

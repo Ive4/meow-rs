@@ -911,10 +911,7 @@ mod tests {
         };
         // Under an actionable gate the process-demanding member blocks
         // before any target resolves.
-        let demand = MatchDemand {
-            ip: true,
-            process: true,
-        };
+        let demand = MatchDemand::ALL;
         assert_eq!(
             sub.match_staged(&m, &helper(), &|_: &str| true, &demand),
             StagedVerdict::Need {
@@ -960,10 +957,7 @@ mod tests {
             src_port: 1,
             ..Default::default()
         };
-        let demand = MatchDemand {
-            ip: true,
-            process: true,
-        };
+        let demand = MatchDemand::ALL;
         assert_eq!(
             sub.match_staged(&m, &helper(), &|_: &str| true, &demand),
             StagedVerdict::Need {
@@ -1047,10 +1041,7 @@ mod tests {
         );
         assert!(!outer.match_metadata(&unresolved, &helper()));
         // Actionable gate: the section reports the IP it waits for.
-        let demand = MatchDemand {
-            ip: true,
-            process: true,
-        };
+        let demand = MatchDemand::ALL;
         assert_eq!(
             outer.match_staged(&unresolved, &helper(), &|_: &str| true, &demand),
             StagedVerdict::Need {
@@ -1096,10 +1087,7 @@ mod tests {
             sub.match_staged(&unresolved, &helper(), &|_: &str| true, &MatchDemand::NONE),
             StagedVerdict::Miss
         );
-        let demand = MatchDemand {
-            ip: true,
-            process: true,
-        };
+        let demand = MatchDemand::ALL;
         assert_eq!(
             sub.match_staged(&unresolved, &helper(), &|_: &str| true, &demand),
             StagedVerdict::Miss,
@@ -1157,10 +1145,7 @@ mod tests {
         );
         // Under an actionable gate the deterministic member still wins
         // first — no DNS is spent on the trailing IP member.
-        let demand = MatchDemand {
-            ip: true,
-            process: true,
-        };
+        let demand = MatchDemand::ALL;
         assert_eq!(
             sub.match_staged(&unresolved, &helper(), &|_: &str| true, &demand),
             StagedVerdict::Matched("DOMAIN-TARGET")
@@ -1223,10 +1208,7 @@ mod tests {
             StagedVerdict::Matched("INNER")
         );
         // An actionable gate must not spend DNS on a decided leaf either.
-        let demand = MatchDemand {
-            ip: true,
-            process: true,
-        };
+        let demand = MatchDemand::ALL;
         assert_eq!(
             sub.match_staged(&unresolved, &helper(), &|_: &str| true, &demand),
             StagedVerdict::Matched("INNER")

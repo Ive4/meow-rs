@@ -677,8 +677,17 @@ impl TunnelInner {
         let mut probe_metadata = metadata.clone();
         let mut hits = DecisionHits::default();
         let target = self
-            .resolve_proxy_inner_on(&route, &mut probe_metadata, false, Some(&mut hits))
-            .await?;
+            .resolve_proxy_inner_on(
+                &route,
+                &mut probe_metadata,
+                RouteEvaluation::Live {
+                    allow_ip: false,
+                    record_hit: false,
+                },
+                Some(&mut hits),
+            )
+            .await
+            .ok()?;
         if routes_direct(target.adapter.as_ref(), &probe_metadata) {
             metadata.dst_ip = direct.resolve_ip_real(&metadata.host).await;
             if let Some(ip) = metadata.dst_ip {
@@ -759,7 +768,7 @@ impl TunnelInner {
         &self,
         route: &Arc<RouteTable>,
         metadata: &Metadata,
-        record_hit: bool,
+        evaluation: RouteEvaluation,
         hits: &mut DecisionHits,
     ) -> ResolvedTarget {
         let name = metadata.special_proxy();
@@ -788,14 +797,14 @@ impl TunnelInner {
                 (Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>, "REJECT")
             }
         };
-        if let Some(plan) = adapter.prepare_connection(metadata) {
+        if let Some(plan) = evaluation.prepare_adapter(adapter.as_ref(), metadata) {
             if let Some(exit) = plan.unwrap_proxy(metadata, false) {
                 action = proxy_action(exit.adapter_type());
             }
             adapter = plan;
         }
         hits.outcome = Some(("ListenerProxy", action));
-        if record_hit {
+        if evaluation.records_hits() {
             hits.record(route, &self.stats);
         }
         ResolvedTarget {
@@ -871,8 +880,41 @@ impl TunnelInner {
         record_hit: bool,
     ) -> Option<ResolvedTarget> {
         let route = self.route();
-        self.resolve_proxy_inner_on(&route, metadata, record_hit, None)
-            .await
+        self.resolve_proxy_inner_on(
+            &route,
+            metadata,
+            RouteEvaluation::Live {
+                allow_ip: false,
+                record_hit,
+            },
+            None,
+        )
+        .await
+        .ok()
+    }
+
+    /// Evaluate the running rule table with supplied metadata and peek at the current group member.
+    pub async fn preview_route(
+        &self,
+        mut metadata: Metadata,
+    ) -> std::result::Result<RoutePreview, RoutePreviewError> {
+        if matches!(
+            self.pre_handle_metadata(&mut metadata),
+            PreHandleVerdict::Drop
+        ) {
+            return Err(RoutePreviewError::UnusableDestination);
+        }
+        let target = self
+            .resolve_proxy_inner_on(&self.route(), &mut metadata, RouteEvaluation::Preview, None)
+            .await?;
+        let outbound = crate::tcp::leaf_proxy(target.adapter.as_ref(), &metadata)
+            .map(|leaf| SmolStr::from(leaf.name()));
+        Ok(RoutePreview {
+            rule_name: target.rule_name,
+            rule_payload: target.rule_payload,
+            policy: SmolStr::from(target.adapter.name()),
+            outbound,
+        })
     }
 
     /// [`Self::resolve_proxy_inner`] against a caller-pinned route
@@ -885,9 +927,9 @@ impl TunnelInner {
         &self,
         route: &Arc<RouteTable>,
         metadata: &mut Metadata,
-        record_hit: bool,
+        evaluation: RouteEvaluation,
         deferred: Option<&mut DecisionHits>,
-    ) -> Option<ResolvedTarget> {
+    ) -> std::result::Result<ResolvedTarget, RoutePreviewError> {
         let mut scratch = DecisionHits::default();
         let hits = deferred.unwrap_or(&mut scratch);
         // Sample the live `find-process-mode` once for the whole
@@ -903,19 +945,19 @@ impl TunnelInner {
             // skip, not "untried": record it like `maybe_lookup_flow_process`
             // does so the ledger's app lane does not queue an OS scan for
             // a flow routing already decided (issue #974 shape).
-            if process_mode == ProcessLookupMode::Always {
+            if !evaluation.is_preview() && process_mode == ProcessLookupMode::Always {
                 metadata.flow_lookup.record_process(None);
             }
-            return Some(self.resolve_listener_proxy(route, metadata, record_hit, hits));
+            return Ok(self.resolve_listener_proxy(route, metadata, evaluation, hits));
         }
-        if record_hit {
+        if evaluation.records_hits() {
             self.maybe_lookup_flow_process(metadata, process_mode).await;
         }
         let mode = *self.mode.read();
         match mode {
             TunnelMode::Direct => {
                 conn_note!(Rule, "Direct mode → DIRECT");
-                Some(ResolvedTarget {
+                Ok(ResolvedTarget {
                     adapter: Arc::clone(&self.direct) as Arc<dyn ProxyAdapter>,
                     rule_name: SmolStr::new_static("Direct"),
                     rule_payload: SmolStr::default(),
@@ -934,9 +976,11 @@ impl TunnelInner {
                         SmolStr::new_static("Direct"),
                     )
                 };
-                let adapter = adapter.prepare_connection(metadata).unwrap_or(adapter);
+                let adapter = evaluation
+                    .prepare_adapter(adapter.as_ref(), metadata)
+                    .unwrap_or(adapter);
                 conn_note!(Rule, "Global mode → {}", adapter.name());
-                Some(ResolvedTarget {
+                Ok(ResolvedTarget {
                     adapter,
                     rule_name,
                     rule_payload: SmolStr::default(),
@@ -949,10 +993,8 @@ impl TunnelInner {
                 // Eager callers own destination resolution (the UDP NAT key
                 // is built from `resolve_udp_dst` output), so IP demand may
                 // not stop the scan — only process demand may.
-                Some(
-                    self.rule_route(route, metadata, false, process_mode, record_hit, hits)
-                        .await,
-                )
+                self.rule_route(route, metadata, process_mode, evaluation, hits)
+                    .await
             }
         }
     }
@@ -980,10 +1022,18 @@ impl TunnelInner {
         self.maybe_lookup_flow_process(metadata, process_mode).await;
         let route = self.route();
         let mut hits = DecisionHits::default();
-        Some(
-            self.rule_route(&route, metadata, true, process_mode, true, &mut hits)
-                .await,
+        self.rule_route(
+            &route,
+            metadata,
+            process_mode,
+            RouteEvaluation::Live {
+                allow_ip: true,
+                record_hit: true,
+            },
+            &mut hits,
         )
+        .await
+        .ok()
     }
 
     /// The iterative rematch transition loop (issue #974): each pass scans
@@ -1007,11 +1057,10 @@ impl TunnelInner {
         &self,
         route: &Arc<RouteTable>,
         metadata: &mut Metadata,
-        allow_ip: bool,
         process_mode: ProcessLookupMode,
-        record_hit: bool,
+        evaluation: RouteEvaluation,
         hits: &mut DecisionHits,
-    ) -> ResolvedTarget {
+    ) -> std::result::Result<ResolvedTarget, RoutePreviewError> {
         const MAX_REMATCH_TRANSITIONS: usize = 32;
         let mut active = SmolStr::from(metadata.special_rules());
         let mut listener_seeded = !active.is_empty();
@@ -1021,7 +1070,12 @@ impl TunnelInner {
             let scan = match Self::rule_scan(route, &active, listener_seeded) {
                 Ok(scan) => scan,
                 Err(()) if listener_seeded => {
-                    return self.missing_block_reject(route, metadata, record_hit, hits);
+                    return Ok(self.missing_block_reject(
+                        route,
+                        metadata,
+                        evaluation.records_hits(),
+                        hits,
+                    ));
                 }
                 Err(()) => {
                     // The build warned once already; a rematch-selected
@@ -1037,14 +1091,15 @@ impl TunnelInner {
                     route,
                     scan,
                     metadata,
-                    allow_ip,
+                    evaluation,
                     process_mode,
                     &mut ip_attempted,
                 )
-                .await;
+                .await?;
             let Some(candidate) = candidate else {
-                return self
-                    .materialize_rule_match(route, result, record_hit, scan.stats, metadata, hits);
+                return Ok(self.materialize_rule_match(
+                    route, result, evaluation, scan.stats, metadata, hits,
+                ));
             };
             let m = result.expect("a rematch verdict only rides a terminal match");
             // The chosen slot commits this pass — count it exactly like a
@@ -1067,15 +1122,15 @@ impl TunnelInner {
                     candidate.name
                 );
                 hits.outcome = Some((m.rule_type.as_str(), "REJECT"));
-                if record_hit {
+                if evaluation.records_hits() {
                     hits.record(route, &self.stats);
                 }
-                return ResolvedTarget {
+                return Ok(ResolvedTarget {
                     adapter: Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>,
                     rule_name: SmolStr::new_static(m.rule_type.mihomo_name()),
                     rule_payload: SmolStr::from(m.rule_payload),
                     route: Arc::clone(route),
-                };
+                });
             }
             // Only the fields the leaf supplies move — an omitted
             // `target-sub-rule` keeps scanning the active block, and an
@@ -1119,21 +1174,25 @@ impl TunnelInner {
         route: &'a Arc<RouteTable>,
         scan: RuleScan<'a>,
         metadata: &mut Metadata,
-        allow_ip: bool,
+        evaluation: RouteEvaluation,
         process_mode: ProcessLookupMode,
         ip_attempted: &mut bool,
-    ) -> (Option<CompiledMatchResult<'a>>, Option<RematchCandidate>) {
+    ) -> std::result::Result<
+        (Option<CompiledMatchResult<'a>>, Option<RematchCandidate>),
+        RoutePreviewError,
+    > {
         // A prior pass or the UDP route probe can have resolved the owner.
-        if process_mode != ProcessLookupMode::Off {
+        if !evaluation.is_preview() && process_mode != ProcessLookupMode::Off {
             apply_stored_process(metadata);
         }
         let rematch = std::cell::Cell::new(None);
         loop {
             let input = &*metadata;
             let gate = DemandGate {
-                ip: allow_ip && !*ip_attempted,
+                ip: evaluation.needs_ip() && !*ip_attempted,
                 process: process_mode != ProcessLookupMode::Off
-                    && !input.flow_lookup.process_attempted(),
+                    && (evaluation.is_preview() || !input.flow_lookup.process_attempted()),
+                process_without_source: evaluation.is_preview(),
             };
             // Bind the outcome first: the probe's `&Cell` would otherwise
             // live as a match scrutinee temporary across the enrichment
@@ -1145,13 +1204,19 @@ impl TunnelInner {
                 gate,
             );
             match outcome {
-                LazyMatchOutcome::Matched(m) => return (Some(m), rematch.take()),
-                LazyMatchOutcome::NoMatch => return (None, rematch.take()),
+                LazyMatchOutcome::Matched(m) => return Ok((Some(m), rematch.take())),
+                LazyMatchOutcome::NoMatch => return Ok((None, rematch.take())),
                 LazyMatchOutcome::NeedsEnrichment {
                     needs_ip,
                     needs_process,
                     blocked_rule,
                 } => {
+                    if evaluation.is_preview() {
+                        return Err(RoutePreviewError::MissingMetadata {
+                            destination_ip: needs_ip,
+                            process: needs_process,
+                        });
+                    }
                     if let Some(rule) = scan.rules.get(blocked_rule) {
                         let needs = match (needs_ip, needs_process) {
                             (true, true) => "the destination IP and the owning process",
@@ -1315,7 +1380,7 @@ impl TunnelInner {
         &self,
         route: &Arc<RouteTable>,
         result: Option<CompiledMatchResult<'_>>,
-        record_hit: bool,
+        evaluation: RouteEvaluation,
         hit_stats: Option<&crate::rule_stats::RuleStats>,
         metadata: &Metadata,
         hits: &mut DecisionHits,
@@ -1376,7 +1441,8 @@ impl TunnelInner {
                         Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>
                     }
                 };
-                let proxy = if let Some(plan) = proxy.prepare_connection(metadata) {
+                let proxy = if let Some(plan) = evaluation.prepare_adapter(proxy.as_ref(), metadata)
+                {
                     if let Some(exit) = plan.unwrap_proxy(metadata, false) {
                         action = proxy_action(exit.adapter_type());
                     }
@@ -1392,7 +1458,7 @@ impl TunnelInner {
                     hits.slots.push(m.rule_index);
                 }
                 hits.outcome = Some((m.rule_type.as_str(), action));
-                if record_hit {
+                if evaluation.records_hits() {
                     hits.record(route, &self.stats);
                 }
                 conn_note!(
@@ -1419,7 +1485,7 @@ impl TunnelInner {
                 // under the tail's "Final" name. There is no rule
                 // slot to charge: no `record_hit` index applies.
                 hits.outcome = Some(("Final", "DIRECT"));
-                if record_hit {
+                if evaluation.records_hits() {
                     hits.record(route, &self.stats);
                 }
                 ResolvedTarget {
@@ -1578,6 +1644,60 @@ pub struct ResolvedTarget {
     /// the dial (`route: _route`) — dropping it early re-opens the reload
     /// race this type exists to close.
     pub route: Arc<RouteTable>,
+}
+
+/// The rule, policy and currently selected group member, before any dial.
+pub struct RoutePreview {
+    pub rule_name: SmolStr,
+    pub rule_payload: SmolStr,
+    pub policy: SmolStr,
+    pub outbound: Option<SmolStr>,
+}
+
+/// Why a preview could not select a rule and policy.
+#[derive(Debug, Clone, Copy)]
+pub enum RoutePreviewError {
+    UnusableDestination,
+    MissingMetadata { destination_ip: bool, process: bool },
+}
+
+#[derive(Clone, Copy)]
+enum RouteEvaluation {
+    Live { allow_ip: bool, record_hit: bool },
+    Preview,
+}
+
+impl RouteEvaluation {
+    fn is_preview(self) -> bool {
+        matches!(self, Self::Preview)
+    }
+
+    fn records_hits(self) -> bool {
+        matches!(
+            self,
+            Self::Live {
+                record_hit: true,
+                ..
+            }
+        )
+    }
+
+    fn needs_ip(self) -> bool {
+        matches!(self, Self::Preview | Self::Live { allow_ip: true, .. })
+    }
+
+    fn prepare_adapter(
+        self,
+        adapter: &dyn ProxyAdapter,
+        metadata: &Metadata,
+    ) -> Option<Arc<dyn ProxyAdapter>> {
+        // Binding an application route records the group's choice. Preview
+        // keeps the adapter unbound and uses its read-only member lookup.
+        match self {
+            Self::Live { .. } => adapter.prepare_connection(metadata),
+            Self::Preview => None,
+        }
+    }
 }
 
 /// Verdict from [`TunnelInner::pre_handle_metadata`].
