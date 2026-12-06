@@ -275,3 +275,71 @@ async fn valid_obs_text_is_preserved_and_body_line_feeds_are_not_header_errors()
     assert!(response.starts_with(b"HTTP/1.1 204 No Content\r\n"));
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn explicit_http_rewrite_redirect() {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let origin = tokio::spawn(async move {
+            for expected in ["/untouched", "/old"] {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(format!("GET {expected} HTTP/1.1\r\n").as_bytes()));
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin")
+                    .await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let pattern = format!(r"^http://127\.0\.0\.1:{}/old$", addr.port());
+        let raw = meow_config::parse_raw_yaml(&format!(
+            r#"
+http-actions:
+  - {{action: redirect, match: '{pattern}', status: 308, location: 'https://rewrite.example/first'}}
+  - {{action: redirect, match: '{pattern}', status: 302, location: 'http://rewrite.example/second'}}
+"#
+        ))
+        .unwrap();
+        let tunnel = direct_tunnel();
+        tunnel.set_http_actions(meow_config::resolve_http_actions(&raw).unwrap());
+
+        for (request, expected) in [
+            (
+                format!("GET http://{addr}/old HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+                "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://rewrite.example/first\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                format!("GET http://{addr}/untouched HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+                "HTTP/1.1 200 OK\r\n",
+            ),
+            (
+                format!("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\nGET /old HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+                "HTTP/1.1 200",
+            ),
+        ] {
+            let (server, mut client) = loopback_pair().await;
+            let tunnel = tunnel.clone();
+            let handler = tokio::spawn(async move {
+                meow_listener::http_proxy::handle_http(
+                    &tunnel, server, "127.0.0.1:1".parse().unwrap(), None, None, "test", 0, None,
+                ).await;
+            });
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with(expected), "{response:?}");
+            if expected.starts_with("HTTP/1.1 200") {
+                assert!(response.ends_with("\r\n\r\norigin"), "{response:?}");
+            }
+            handler.await.unwrap();
+        }
+
+        origin.await.unwrap();
+    })
+    .await
+    .expect("explicit HTTP actions and origin forwarding must finish promptly");
+}

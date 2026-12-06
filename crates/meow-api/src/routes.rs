@@ -2489,6 +2489,7 @@ async fn apply_raw_to_tunnel(
             }),
             dns,
             prepared_dns: None,
+            http_actions: None,
             #[cfg(feature = "listener-mixed")]
             tcp_listeners: None,
         },
@@ -4717,6 +4718,7 @@ struct PendingPublish {
     dns: Option<meow_config::DnsConfig>,
     /// Module reloads prepare DNS sockets before allowing the transaction.
     prepared_dns: Option<DnsListenPlan>,
+    http_actions: Option<Arc<[meow_common::http_action::HttpActionRule]>>,
     #[cfg(feature = "listener-mixed")]
     tcp_listeners: Option<TcpListenerUpdate>,
 }
@@ -5130,6 +5132,7 @@ async fn swap_config_and_reconcile_tun(
     let PendingPublish {
         routing,
         dns,
+        http_actions,
         #[cfg(feature = "listener-mixed")]
         tcp_listeners,
         ..
@@ -5145,6 +5148,9 @@ async fn swap_config_and_reconcile_tun(
     let mut dropped = 0;
     {
         let mut guard = state.raw_config.write();
+        if let Some(actions) = http_actions {
+            state.tunnel.set_http_actions(actions);
+        }
         // (mihomo re-applies `routing-mark` on every load); a change
         // under pinned managed rules was refused before this.
         meow_proxy::health::set_unified_delay(final_doc.unified_delay.unwrap_or(false));
@@ -5575,6 +5581,16 @@ async fn put_configs(
         Ok(c) => c,
         Err(e) => {
             return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"))
+        }
+    };
+
+    let http_actions = match meow_config::resolve_http_actions(&raw_config) {
+        Ok(actions) => actions,
+        Err(err) => {
+            return reload_rejected(
+                StatusCode::BAD_REQUEST,
+                &format!("HTTP actions config error: {err:#}"),
+            )
         }
     };
 
@@ -6432,6 +6448,7 @@ async fn put_configs(
                     routing: None,
                     dns: verbatim_dns,
                     prepared_dns: None,
+                    http_actions: Some(http_actions),
                     #[cfg(feature = "listener-mixed")]
                     tcp_listeners: None,
                 },
@@ -6679,6 +6696,7 @@ async fn put_configs(
         }),
         dns,
         prepared_dns,
+        http_actions: Some(http_actions),
         #[cfg(feature = "listener-mixed")]
         tcp_listeners,
     };

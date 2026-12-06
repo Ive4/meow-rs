@@ -211,6 +211,7 @@ impl Engine {
         let managed_providers = raw.flclash_require_provider_payloads == Some(true);
         let config = meow_config::build_config(raw, Some(home)).await?;
         let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
+        tunnel.set_http_actions(Arc::clone(&config.http_actions));
         tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
         tunnel.set_mode(config.general.mode);
         tunnel.set_connection_notes(config.general.connection_notes);

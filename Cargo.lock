@@ -3130,6 +3130,7 @@ dependencies = [
  "libproc",
  "parking_lot",
  "psl",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

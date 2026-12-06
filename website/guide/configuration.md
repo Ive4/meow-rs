@@ -91,6 +91,31 @@ HTTP vs SOCKS5 from the first byte.
 
 For multiple or finer-grained listeners, use the [`listeners`](./listeners) array.
 
+## HTTP URL redirection
+
+Define `http-actions` to redirect matching cleartext requests on the explicit
+HTTP and mixed proxy listeners.
+
+```yaml
+http-actions:
+  - match: '^http://example\.test/old(?:\?.*)?$'
+    action: redirect
+    status: 307
+    location: 'https://example.test/new'
+```
+
+`match` is a Rust regular expression evaluated against the complete URL.
+For an origin-form request the proxy builds the URL from `http://`, the
+`Host` header, and the request path and query. The first matching entry wins.
+The proxy sends the fixed `location` as an HTTP or HTTPS redirect and closes
+the connection. Supported statuses are 301, 302, 303, 307, and 308. An
+omitted `status` uses 302.
+
+The proxy validates the request and checks proxy authentication before
+matching actions. Unmatched requests go through the regular forwarding
+path. CONNECT uses the tunnel path. Validate a new table with `meow -t`
+or apply it with `PUT /configs`.
+
 ## Static hosts
 
 `hosts` maps names to one or more IPs, consulted before upstream DNS (when

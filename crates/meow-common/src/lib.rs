@@ -35,6 +35,7 @@ pub mod dns_mode;
 pub mod error;
 pub mod fs_util;
 pub mod home_dir;
+pub mod http_action;
 pub mod inbound;
 pub mod logbook;
 pub mod metadata;

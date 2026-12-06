@@ -233,14 +233,13 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 15: URL 重写
 
-**Files:** `crates/meow-config/src/raw.rs`、`crates/meow-listener/src/http_proxy.rs`、`crates/meow-listener/tests/http_proxy_strict.rs` 和 `crates/meow-app/src/main.rs`。
+**Files:** `crates/meow-common/src/http_action.rs`、`crates/meow-config/src/{raw,lib,http_actions,proxy_parser}.rs`、`crates/meow-tunnel/src/tunnel.rs`、`crates/meow-listener/src/http_proxy.rs` 和 `tests/http_proxy_strict.rs`、meow 与仓库内 Core 启动入口、API 配置事务、两个锁文件及配置指南。
 
-**Interfaces:** 显式 HTTP 和 mixed 明文入口接受声明式有序 HTTP 动作，用首条规则返回重定向。
+**Interfaces:** `http-actions` 以正则匹配显式 HTTP 和 mixed 入口的完整明文 URL。第一条命中的 `redirect` 返回配置的状态和固定 `Location`。使用 `meow -t` 和 `PUT /configs` 校验新规则表。
 
-- [ ] **写失败用例。** 新增 explicit_http_rewrite_redirect，断言 Location、状态、首个命中优先、未命中透传、CONNECT 仍建隧道。
-- [ ] **执行 RED。** `cargo test -p meow-listener --locked --test http_proxy_strict explicit_http_rewrite_redirect`。基线命中用例被正常转发而没有重定向。
-- [ ] **实现。** 在解析明文请求后接入有序匹配和校验的重定向响应，将配置交给 meow 的 HTTP 与 mixed 入口。
-- [ ] **验证 GREEN 和回归。** 同一命令和 http_proxy_strict 全套通过。用实际 `meow` 复测显式 HTTP 请求和 CONNECT。
+- [ ] **写失败用例并执行 RED。** 用已有实际 `meow` 在回环 HTTP 源站验证。命中请求在基线上返回源站的 200 与正文，预期为 307 重定向。
+- [ ] **实现。** 在 HTTP 头校验和代理认证之后匹配，提交前预编译规则与响应头。HTTP 和 mixed 共用同一张表。
+- [ ] **验证 GREEN 和回归。** `cargo test --locked -p meow-listener --features listener-http,listener-mixed --test http_proxy_strict --test http_connect --test http_single_request --test mixed_dispatch`。目标用例检查状态、Location、匹配顺序、未命中转发和 CONNECT。用实际 `meow` 复测两种入口、配置热更新及无效配置回滚，再运行配置、API 和构建回归。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(listener): redirect explicit HTTP requests` 并记录 `git rev-parse HEAD`。
 
 ### Task 16: Map Local

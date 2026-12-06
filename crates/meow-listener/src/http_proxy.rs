@@ -7,6 +7,7 @@ use meow_tunnel::{
     copy_bidirectional_buf_tracked_idle, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
     UsingProxy, RELAY_BUF_SIZE,
 };
+use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -278,6 +279,26 @@ async fn handle_http_inner(
             write_bad_request(stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
         }
+
+        let actions = tunnel.http_actions();
+        if !actions.is_empty() {
+            let absolute_url = if url.starts_with("http://") {
+                Some(Cow::Borrowed(url))
+            } else if url.starts_with('/') {
+                host_header(&request)
+                    .map(|authority| Cow::Owned(format!("http://{authority}{url}")))
+            } else {
+                None
+            };
+            if let Some(url) = absolute_url {
+                if let Some(action) = actions.iter().find(|action| action.matcher.is_match(&url)) {
+                    stream.write_all(&action.response_head).await?;
+                    stream.shutdown().await?;
+                    return Ok(());
+                }
+            }
+        }
+        drop(actions);
 
         let mut metadata = Metadata {
             network: Network::Tcp,

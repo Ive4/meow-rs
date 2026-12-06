@@ -939,6 +939,8 @@ pub struct RawConfig {
     /// Ordered rules, Hosts and DNS overlays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_modules: Option<Vec<RawProfileModule>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_actions: Option<Vec<RawHttpAction>>,
     pub rule_providers: Option<HashMap<String, RawRuleProvider>>,
     /// Named sub-rule blocks. Each key is a block name; each value is a
     /// list of rule strings parsed identically to the top-level `rules:`
@@ -1593,6 +1595,17 @@ impl RawNftset {
             self.timeout,
         )
     }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum RawHttpAction {
+    Redirect {
+        #[serde(rename = "match")]
+        pattern: String,
+        status: Option<u16>,
+        location: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

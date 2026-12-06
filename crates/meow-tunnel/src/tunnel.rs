@@ -4,6 +4,7 @@ use crate::statistics::Statistics;
 use crate::udp::{self, NatTable};
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
+use meow_common::http_action::HttpActionRule;
 use meow_common::{
     is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
     ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe, TunnelMode,
@@ -200,6 +201,7 @@ pub struct TunnelInner {
     /// wholesale on config reload. Readers clone the `Arc` and drop the
     /// guard immediately; never hold the guard across an `.await`.
     pub route: RwLock<Arc<RouteTable>>,
+    http_actions: RwLock<Arc<[HttpActionRule]>>,
     /// Hot-swappable resolver slot (issue #514): `PUT /configs` rebuilds
     /// the DNS resolver and publishes it via `Tunnel::set_resolver`. The
     /// slot is shared with `direct` and handed to runtime route rebuilds,
@@ -2077,6 +2079,7 @@ impl Tunnel {
             inner: Arc::new(TunnelInner {
                 mode: RwLock::new(TunnelMode::Rule),
                 route: RwLock::new(Arc::new(RouteTable::empty())),
+                http_actions: RwLock::new(Arc::default()),
                 resolver,
                 direct,
                 reject: Arc::new(meow_proxy::RejectAdapter::new(false)),
@@ -2098,6 +2101,14 @@ impl Tunnel {
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub fn http_actions(&self) -> Arc<[HttpActionRule]> {
+        Arc::clone(&self.inner.http_actions.read())
+    }
+
+    pub fn set_http_actions(&self, actions: Arc<[HttpActionRule]>) {
+        *self.inner.http_actions.write() = actions;
     }
 
     /// Record per-connection notes from now on: a timestamped account of

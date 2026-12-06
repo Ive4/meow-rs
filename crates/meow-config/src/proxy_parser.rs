@@ -1824,17 +1824,10 @@ fn reject_unthreaded_dialer(
 /// of the running binary. The generic "unsupported proxy type" message made
 /// users think the protocol was missing entirely, when the actual fix is to
 /// use a full-featured build (issue #390).
-#[cfg(not(all(
-    feature = "ss",
-    feature = "trojan",
-    feature = "vless",
-    feature = "anytls",
-    feature = "hysteria2",
-    feature = "vmess",
-    feature = "snell",
-    feature = "trusttunnel",
-    feature = "wireguard"
-)))]
+#[allow(
+    dead_code,
+    reason = "called by proxy parser branches for protocols omitted from the build"
+)]
 fn feature_gated_proxy_type(proxy_type: &str) -> String {
     if proxy_type == "trusttunnel" {
         return "proxy type 'trusttunnel' is not compiled into this build; rebuild with `--features trusttunnel` (the protocol is opt-in and excluded from full)".into();

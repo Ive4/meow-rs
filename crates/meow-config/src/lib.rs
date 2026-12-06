@@ -17,9 +17,11 @@ pub mod ech_dns;
 ))]
 pub mod external_ui;
 pub mod geodata;
+mod http_actions;
 pub mod internal_http;
 mod private_file;
 pub mod profile_modules;
+pub use http_actions::resolve_http_actions;
 mod provider_file;
 mod provider_payload;
 pub mod proxy_parser;
@@ -100,6 +102,7 @@ pub(crate) fn parse_optional_socket_addr(
 pub struct Config {
     pub general: GeneralConfig,
     pub dns: DnsConfig,
+    pub http_actions: Arc<[meow_common::http_action::HttpActionRule]>,
     pub proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     pub proxy_providers: HashMap<String, Arc<ProxyProvider>>,
     /// Registry that provider-sourced nodes' `dialer-proxy` targets resolve
@@ -10099,6 +10102,7 @@ async fn build_config_inner(
     // must reject the document without the ECH pre-resolution or provider
     // fetches below ever opening a socket. The resolvers are pure over
     // `raw` — nothing they read is mutated by the passes that follow.
+    let http_actions = resolve_http_actions(&raw)?;
     let ntp_resolved_for_config = resolve_ntp(&raw)?;
     // `tcp-idle-timeout` — resolution and validation live in
     // [`resolve_tcp_idle_timeout`], which `PUT /configs` also gates
@@ -10535,6 +10539,7 @@ async fn build_config_inner(
     Ok(Config {
         general,
         dns: dns_config,
+        http_actions,
         proxies,
         proxy_providers,
         provider_dialer_registry,
