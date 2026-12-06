@@ -1464,6 +1464,12 @@ impl Resolver {
     /// `is_local_resource_error` intact instead of decaying into a
     /// "host unresolvable" member-health failure (#682).
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        let result = self.resolve_ips_for_client(host).await;
+        meow_common::conn_notes::with_current(|notes| notes.record_destination_dns(host, &result));
+        result
+    }
+
+    async fn resolve_ips_for_client(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         // A DNS-via-proxy exchange dialing through a resolver-injected
         // adapter (e.g. `#DIRECT` whose `DirectAdapter` resolves its dial
         // target through this very resolver) re-enters here *inside* the

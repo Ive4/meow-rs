@@ -1,9 +1,8 @@
 use crate::sniffer::SnifferRuntime;
 use base64::Engine;
-use meow_common::conn_notes::ConnNotes;
-use meow_common::{
-    with_dial_timeout, AuthConfig, ConnType, InboundRouteOverride, Metadata, Network,
-};
+use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
+use meow_common::{AuthConfig, ConnType, InboundRouteOverride, Metadata, Network};
+use meow_tunnel::tcp::{dial_routed_tcp, prepare_tcp_route, remember_tcp_route_failure};
 use meow_tunnel::{
     copy_bidirectional_buf_tracked_idle, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
     UsingProxy, RELAY_BUF_SIZE,
@@ -312,15 +311,13 @@ async fn handle_http_inner(
         debug!("HTTP {} to {}:{}", method, host, port);
 
         let inner = tunnel.inner();
-        if matches!(
-            inner.pre_handle_metadata(&mut metadata),
-            meow_tunnel::PreHandleVerdict::Drop
-        ) {
+        if !prepare_tcp_route(inner, &mut metadata) {
             write_bad_gateway(stream).await?;
             return Err("unmapped fake-ip destination".into());
         }
         let admission = inner.tcp_admission();
         let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
+            remember_tcp_route_failure(inner, &metadata);
             write_bad_gateway(stream).await?;
             return Err("no matching rule".into());
         };
@@ -354,9 +351,9 @@ async fn handle_http_inner(
             return Ok(());
         };
 
-        _guard
+        let result = _guard
             .run_until_closed(async {
-                let dial = with_dial_timeout(proxy.name(), proxy.dial_tcp(&metadata)).await;
+                let (dial, _) = dial_routed_tcp(proxy.as_ref(), &metadata).await;
                 drop(route.take());
                 match dial {
                     Ok(mut remote) => {
@@ -369,7 +366,11 @@ async fn handle_http_inner(
                         // Force a one-request upstream exchange. The bounded client
                         // wrapper forwards exactly this request body, holds any
                         // pipelined request back, and marks the final response close.
-                        remote.write_all(&rewritten).await?;
+                        remote.write_all(&rewritten).await.inspect_err(|_| {
+                            conn_notes::with_current(|notes| {
+                                notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                            });
+                        })?;
                         let up = Arc::clone(_guard.counters());
                         // The request head is upload too: written here, not
                         // by the relay below (mihomo counts it as well).
@@ -426,6 +427,9 @@ async fn handle_http_inner(
                             }
                             Err(e) => {
                                 debug!("HTTP single-request relay error: {}", e);
+                                conn_notes::with_current(|notes| {
+                                    notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                                });
                                 // A response head the proxy rejects (oversized,
                                 // malformed, invalid status line) aborts the relay
                                 // before anything reached the client. Turn that into
@@ -447,8 +451,13 @@ async fn handle_http_inner(
                 }
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
             })
-            .await
-            .unwrap_or(Ok(()))?;
+            .await;
+        if result.is_none() {
+            conn_notes::with_current(|notes| {
+                notes.record_tcp_outcome(ConnectionOutcome::Cancelled, None);
+            });
+        }
+        result.unwrap_or(Ok(()))?;
         // _guard drops here, removing the entry from Statistics.
         Ok(())
     };

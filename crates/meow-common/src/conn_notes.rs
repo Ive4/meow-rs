@@ -18,6 +18,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -32,6 +33,39 @@ pub const MAX_NOTES: usize = 48;
 
 /// Longest note text in bytes. Longer text is cut at a char boundary.
 pub const MAX_NOTE_LEN: usize = 512;
+const MAX_DIAGNOSTIC_ANSWERS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionOutcome {
+    Routing,
+    Dialing,
+    Connected,
+    Rejected,
+    RouteFailed,
+    DialFailed,
+    RelayFailed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum ConnectionDns {
+    Resolved { answers: Vec<IpAddr> },
+    NoAnswer,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ConnectionDiagnostic {
+    pub outcome: ConnectionOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<ConnectionDns>,
+}
 
 /// What part of the connection's handling a note describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +105,7 @@ struct Note {
 struct NoteLog {
     notes: Vec<Note>,
     omitted: u32,
+    diagnostic: Option<(Box<str>, ConnectionDiagnostic)>,
 }
 
 /// Shared, bounded note log of one connection. Clones share the log: the
@@ -115,6 +150,73 @@ impl ConnNotes {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn start_tcp_diagnostic(&self, host: &str) {
+        self.0.lock().diagnostic = Some((
+            host.into(),
+            ConnectionDiagnostic {
+                outcome: ConnectionOutcome::Routing,
+                policy: None,
+                outbound: None,
+                dns: None,
+            },
+        ));
+    }
+
+    pub fn diagnostic(&self) -> Option<ConnectionDiagnostic> {
+        self.0
+            .lock()
+            .diagnostic
+            .as_ref()
+            .map(|(_, data)| data.clone())
+    }
+
+    pub fn record_tcp_policy(&self, policy: &str) {
+        if let Some((_, diagnostic)) = &mut self.0.lock().diagnostic {
+            diagnostic.policy = Some(policy.into());
+            diagnostic.outcome = ConnectionOutcome::Dialing;
+        }
+    }
+
+    pub fn record_tcp_outcome(&self, outcome: ConnectionOutcome, outbound: Option<&str>) {
+        if let Some((_, diagnostic)) = &mut self.0.lock().diagnostic {
+            // Relay errors on a rejection's EOF stream do not change the decision.
+            if matches!(diagnostic.outcome, ConnectionOutcome::Rejected) {
+                return;
+            }
+            diagnostic.outcome = outcome;
+            if let Some(outbound) = outbound {
+                diagnostic.outbound = Some(outbound.into());
+            }
+        }
+    }
+
+    /// Keep the answer returned to this flow, including after a joined lookup.
+    /// Resolver bootstrap traffic and unrelated hostnames are not its destination.
+    pub fn record_destination_dns(
+        &self,
+        host: &str,
+        result: &std::io::Result<Option<Vec<IpAddr>>>,
+    ) {
+        let mut log = self.0.lock();
+        let Some((destination, diagnostic)) = &mut log.diagnostic else {
+            return;
+        };
+        if destination.is_empty()
+            || !destination
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
+        {
+            return;
+        }
+        diagnostic.dns = Some(match result {
+            Ok(Some(ips)) if !ips.is_empty() => ConnectionDns::Resolved {
+                answers: ips.iter().take(MAX_DIAGNOSTIC_ANSWERS).copied().collect(),
+            },
+            Ok(_) => ConnectionDns::NoAnswer,
+            Err(_) => ConnectionDns::Failed,
+        });
     }
 
     /// The note texts in order, for tests and plain-text dumps.
@@ -323,5 +425,32 @@ mod tests {
         let text = &notes.texts()[0];
         assert!(text.len() <= MAX_NOTE_LEN + '…'.len_utf8());
         assert!(text.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn destination_dns_belongs_to_the_attempt_even_for_the_same_host() {
+        let first = ConnNotes::new();
+        let second = ConnNotes::new();
+        let record = |notes: ConnNotes, ip: IpAddr| {
+            ConnNotes::scope(Some(notes), async move {
+                with_current(|notes| notes.start_tcp_diagnostic("example.test"));
+                tokio::task::yield_now().await;
+                with_current(|notes| {
+                    notes.record_destination_dns("Example.Test.", &Ok(Some(vec![ip; 20])));
+                    notes.record_destination_dns("peer.test", &Ok(None));
+                });
+            })
+        };
+        tokio::join!(
+            record(first.clone(), "127.0.0.1".parse().unwrap()),
+            record(second.clone(), "::1".parse().unwrap()),
+        );
+        for (notes, ip) in [(first, "127.0.0.1"), (second, "::1")] {
+            let data = serde_json::to_value(notes.diagnostic().unwrap()).unwrap();
+            assert_eq!(
+                data["dns"],
+                serde_json::json!({"status": "resolved", "answers": vec![ip; 16]})
+            );
+        }
     }
 }

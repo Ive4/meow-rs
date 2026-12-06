@@ -5,9 +5,11 @@ use crate::relay::{
 use crate::statistics::Statistics;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
 use meow_common::conn_note;
-use meow_common::conn_notes::{self, ConnNotes};
+use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
 use meow_common::traffic_ledger::Route;
-use meow_common::{with_dial_timeout, Metadata, Proxy, ProxyAdapter, ProxyConn, WriteBytes};
+use meow_common::{
+    with_dial_timeout, AdapterType, Metadata, Proxy, ProxyAdapter, ProxyConn, WriteBytes,
+};
 use smallvec::{smallvec, SmallVec};
 use smol_str::SmolStr;
 use std::sync::Arc;
@@ -317,9 +319,12 @@ impl<'a> TcpAdmission<'a> {
         rule_payload: SmolStr,
         adapter: &dyn ProxyAdapter,
     ) -> Option<ConnectionGuard<'a>> {
+        conn_notes::with_current(|notes| notes.record_tcp_policy(adapter.name()));
         let generation = self.inner.tcp_generation.read();
         if *generation != self.generation {
+            drop(generation);
             debug!("TCP routing setup invalidated by cold reload");
+            remember_tcp_route_failure(self.inner, metadata);
             return None;
         }
         let guard =
@@ -484,10 +489,7 @@ async fn route_inbound_tcp_scoped<C>(
     // snooping-cache hostname fill-in). An unmapped fake-IP destination
     // is dropped — dialing it loops back into a fake-IP-routed inbound
     // (issue #618).
-    if matches!(
-        inner.pre_handle_metadata(&mut metadata),
-        crate::tunnel::PreHandleVerdict::Drop
-    ) {
+    if !prepare_tcp_route(inner, &mut metadata) {
         return;
     }
 
@@ -501,6 +503,7 @@ async fn route_inbound_tcp_scoped<C>(
             metadata.conn_type,
             metadata.remote_address()
         );
+        remember_tcp_route_failure(inner, &metadata);
         return;
     };
 
@@ -554,11 +557,7 @@ async fn route_inbound_tcp_scoped<C>(
                 proxy.adapter_type()
             );
             let started = std::time::Instant::now();
-            let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
-                proxy.name(),
-                proxy.dial_tcp(&metadata),
-            ))
-            .await;
+            let (dial, pick) = dial_routed_tcp(proxy.as_ref(), &metadata).await;
             // All chained front hops resolved during the dial — release the
             // generation pin before entering the relay loop.
             drop(route.take());
@@ -583,6 +582,9 @@ async fn route_inbound_tcp_scoped<C>(
                                 e
                             );
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
+                            conn_notes::with_current(|notes| {
+                                notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                            });
                             return;
                         }
                         inner
@@ -631,6 +633,9 @@ async fn route_inbound_tcp_scoped<C>(
                                 guard.counters().download_bytes(),
                             );
                             conn_note!(Relay, "Ended with an error: {e}");
+                            conn_notes::with_current(|notes| {
+                                notes.record_tcp_outcome(ConnectionOutcome::RelayFailed, None);
+                            });
                         }
                     }
                 }
@@ -653,7 +658,82 @@ async fn route_inbound_tcp_scoped<C>(
         .await;
     if outcome.is_none() {
         conn_note!(Connection, "Closed by the API or a config reload");
+        conn_notes::with_current(|notes| {
+            notes.record_tcp_outcome(ConnectionOutcome::Cancelled, None);
+        });
     }
+}
+
+/// Prepare the metadata and start a diagnostic under the inbound's note scope.
+pub fn prepare_tcp_route(inner: &TunnelInner, metadata: &mut Metadata) -> bool {
+    let verdict = inner.pre_handle_metadata(metadata);
+    conn_notes::with_current(|notes| notes.start_tcp_diagnostic(&metadata.host));
+    if matches!(verdict, crate::tunnel::PreHandleVerdict::Drop) {
+        remember_tcp_route_failure(inner, metadata);
+        return false;
+    }
+    true
+}
+
+/// File a failed attempt that never registered a live connection.
+pub fn remember_tcp_route_failure(inner: &TunnelInner, metadata: &Metadata) {
+    conn_notes::with_current(|notes| {
+        notes.record_tcp_outcome(ConnectionOutcome::RouteFailed, None);
+        let _record = ConnectionGuard::track(
+            &inner.stats,
+            metadata.pure(),
+            SmolStr::default(),
+            SmolStr::default(),
+            SmallVec::new(),
+        );
+    });
+}
+
+/// Dial the chosen policy and capture the leaf the group actually selected.
+pub async fn dial_routed_tcp(
+    proxy: &dyn ProxyAdapter,
+    metadata: &Metadata,
+) -> (
+    meow_common::Result<Box<dyn ProxyConn>>,
+    Option<Arc<dyn Proxy>>,
+) {
+    let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
+        proxy.name(),
+        proxy.dial_tcp(metadata),
+    ))
+    .await;
+    conn_notes::with_current(|notes| {
+        let chosen = pick
+            .as_deref()
+            .map_or(proxy, |member| member as &dyn ProxyAdapter);
+        let kind = chosen.adapter_type();
+        let outbound = (!matches!(
+            kind,
+            AdapterType::Selector
+                | AdapterType::Fallback
+                | AdapterType::UrlTest
+                | AdapterType::LoadBalance
+                | AdapterType::AppRoute
+                | AdapterType::Relay
+        ))
+        .then(|| chosen.name());
+        // A REJECT adapter can successfully return an EOF stream.
+        let outcome = if matches!(
+            kind,
+            AdapterType::Reject
+                | AdapterType::RejectDrop
+                | AdapterType::Pass
+                | AdapterType::PassRule
+        ) {
+            ConnectionOutcome::Rejected
+        } else if dial.is_ok() {
+            ConnectionOutcome::Connected
+        } else {
+            ConnectionOutcome::DialFailed
+        };
+        notes.record_tcp_outcome(outcome, outbound);
+    });
+    (dial, pick)
 }
 
 /// The first note of an inbound flow: what arrived, from where, and the app

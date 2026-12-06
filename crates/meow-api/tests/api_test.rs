@@ -7193,6 +7193,242 @@ async fn get_connection_by_id_returns_notes_live_and_after_close() {
 }
 
 #[tokio::test]
+async fn connection_diagnostic_trace() {
+    use meow_common::{ConnType, Metadata, Network};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = test_state_ephemeral(RawConfig {
+        mode: Some("rule".into()),
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..RawConfig::default()
+    });
+    let rule =
+        meow_rules::parse_rule("MATCH,DIRECT", &meow_rules::ParserContext::default()).unwrap();
+    state.tunnel.update_routing(
+        HashMap::new(),
+        vec![rule],
+        HashMap::new(),
+        Default::default(),
+    );
+    let mut hosts = DomainTrie::<HostEntry>::new();
+    hosts.insert(
+        "diagnostic.test",
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into(),
+    );
+    state.tunnel.set_resolver(
+        Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        )),
+        true,
+    );
+    state.tunnel.set_connection_notes(true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (mut read, mut write) = stream.split();
+        tokio::io::copy(&mut read, &mut write).await.unwrap();
+    });
+    let meta = Metadata {
+        network: Network::Tcp,
+        conn_type: ConnType::Http,
+        host: "diagnostic.test".into(),
+        dst_port: port,
+        ..Default::default()
+    };
+    let (mut client, mut inbound) = tokio::io::duplex(1024);
+    let inner = Arc::clone(state.tunnel.inner());
+    let flow = tokio::spawn(async move {
+        meow_tunnel::route_inbound_tcp(&inner, &mut inbound, meta, &[]).await;
+    });
+    client.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.read_exact(&mut echoed),
+    )
+    .await;
+    if !matches!(reply, Ok(Ok(_))) {
+        drop(client);
+        flow.await.unwrap();
+        let notes: Vec<_> = state
+            .tunnel
+            .statistics()
+            .recently_closed()
+            .into_iter()
+            .filter_map(|connection| {
+                connection
+                    .notes
+                    .get()
+                    .map(meow_common::conn_notes::ConnNotes::texts)
+            })
+            .collect();
+        panic!("TCP echo fixture failed: {reply:?}; Core notes: {notes:?}");
+    }
+    assert_eq!(&echoed, b"ping");
+    drop(client);
+    flow.await.unwrap();
+
+    let id = state.tunnel.statistics().recently_closed()[0].info.id;
+    let response = create_router(state)
+        .oneshot(
+            Request::get(format!("/connections/{id}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = body_json(response).await;
+    assert_eq!(detail["rule"], "Match");
+    assert_eq!(
+        detail["diagnostic"],
+        serde_json::json!({
+            "outcome": "connected",
+            "policy": "DIRECT",
+            "outbound": "DIRECT",
+            "dns": {"status": "resolved", "answers": ["127.0.0.1"]},
+        }),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn connection_diagnostic_trace_group_dial_and_rejection() {
+    use meow_common::{ConnType, Metadata, Network};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        for status in ["200 Connection Established", "502 Bad Gateway"] {
+            let (socket, _) = peer.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "CONNECT target.test:443 HTTP/1.1\r\n");
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            }
+            stream
+                .write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            if status.starts_with("200") {
+                let mut data = [0; 4];
+                stream.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"ping");
+                stream.write_all(b"pong").await.unwrap();
+            }
+        }
+    });
+    let leaf = meow_config::proxy_parser::parse_proxy(
+        &HashMap::from([
+            ("name".into(), serde_json::json!("local-http")),
+            ("type".into(), serde_json::json!("http")),
+            ("server".into(), serde_json::json!("127.0.0.1")),
+            ("port".into(), serde_json::json!(peer_addr.port())),
+        ]),
+        false,
+    )
+    .unwrap();
+    let selection: Arc<dyn Proxy> =
+        Arc::new(meow_proxy::SelectorGroup::new("selected", vec![leaf]));
+    let parse = |rule| meow_rules::parse_rule(rule, &meow_rules::ParserContext::default()).unwrap();
+    let state = test_state_ephemeral(RawConfig {
+        mode: Some("rule".into()),
+        ..RawConfig::default()
+    });
+    let reject: Arc<dyn Proxy> = Arc::new(meow_config::proxy_parser::WrappedProxy::new(Box::new(
+        meow_proxy::RejectAdapter::new(false),
+    )));
+    state.tunnel.update_routing(
+        HashMap::from([("selected".into(), selection), ("REJECT".into(), reject)]),
+        vec![parse("DOMAIN,blocked.test,REJECT"), parse("MATCH,selected")],
+        HashMap::new(),
+        Default::default(),
+    );
+    state.tunnel.set_connection_notes(true);
+    let app = create_router(Arc::clone(&state));
+    for (host, outcome, policy, outbound, rule) in [
+        (
+            "target.test",
+            "connected",
+            "selected",
+            "local-http",
+            "Match",
+        ),
+        (
+            "target.test",
+            "dialFailed",
+            "selected",
+            "local-http",
+            "Match",
+        ),
+        ("blocked.test", "rejected", "REJECT", "REJECT", "Domain"),
+    ] {
+        let metadata = Metadata {
+            network: Network::Tcp,
+            conn_type: ConnType::Http,
+            host: host.into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let (mut client, mut inbound) = tokio::io::duplex(1024);
+        let inner = Arc::clone(state.tunnel.inner());
+        let flow = tokio::spawn(async move {
+            meow_tunnel::route_inbound_tcp(&inner, &mut inbound, metadata, &[]).await;
+        });
+        if outcome == "connected" {
+            client.write_all(b"ping").await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_to_end(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(client);
+        flow.await.unwrap();
+        assert_eq!(
+            reply,
+            if outcome == "connected" {
+                &b"pong"[..]
+            } else {
+                &[]
+            }
+        );
+        let id = state.tunnel.statistics().recently_closed()[0].info.id;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/connections/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = body_json(response).await;
+        assert_eq!(detail["rule"], rule, "{detail}");
+        assert_eq!(
+            detail["diagnostic"],
+            serde_json::json!({"outcome":outcome, "policy":policy, "outbound":outbound}),
+        );
+    }
+    proxy_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn delete_connection_by_id_returns_204_and_removes_entry() {
     use meow_common::{ConnType, Metadata, Network};
     let state = test_state_default();

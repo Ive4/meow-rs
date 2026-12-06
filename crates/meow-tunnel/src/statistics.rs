@@ -19,7 +19,7 @@
 use crate::app_lookup;
 use dashmap::DashMap;
 use meow_common::atomic::{AtomicI, Int};
-use meow_common::conn_notes::ConnNotes;
+use meow_common::conn_notes::{ConnNotes, ConnectionDiagnostic};
 pub use meow_common::traffic::ProxyTraffic;
 use meow_common::traffic::ProxyTrafficSource;
 use meow_common::traffic_ledger::{self, Route};
@@ -538,6 +538,22 @@ pub struct ConnectionDetail {
     pub end: Option<SmolStr>,
     /// Empty when the connection records no notes.
     pub notes: NotesField,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<ConnectionDiagnostic>,
+}
+
+impl ConnectionDetail {
+    fn new(info: ConnectionInfo, end: Option<SmolStr>) -> Self {
+        let notes = NotesField(info.counters.notes.clone());
+        let diagnostic = notes.get().and_then(ConnNotes::diagnostic);
+        Self {
+            info,
+            closed: end.is_some(),
+            end,
+            notes,
+            diagnostic,
+        }
+    }
 }
 
 /// The `notes` array of a [`ConnectionDetail`], read at serialization time
@@ -894,12 +910,7 @@ impl Statistics {
             .lock()
             .iter()
             .rev()
-            .map(|closed| ConnectionDetail {
-                info: closed.info.clone(),
-                closed: true,
-                end: Some(closed.end.clone()),
-                notes: NotesField(closed.info.counters.notes.clone()),
-            })
+            .map(|closed| ConnectionDetail::new(closed.info.clone(), Some(closed.end.clone())))
             .collect()
     }
 
@@ -910,22 +921,14 @@ impl Statistics {
         if let Some(entry) = self.connections.get(&id) {
             let info = entry.value().clone();
             drop(entry);
-            let notes = NotesField(info.counters.notes.clone());
-            return Some(ConnectionDetail {
-                info,
-                closed: false,
-                end: None,
-                notes,
-            });
+            return Some(ConnectionDetail::new(info, None));
         }
         let ring = self.recently_closed.lock();
         let closed = ring.iter().rev().find(|closed| closed.info.id == id)?;
-        Some(ConnectionDetail {
-            info: closed.info.clone(),
-            closed: true,
-            end: Some(closed.end.clone()),
-            notes: NotesField(closed.info.counters.notes.clone()),
-        })
+        Some(ConnectionDetail::new(
+            closed.info.clone(),
+            Some(closed.end.clone()),
+        ))
     }
 
     /// Live cumulative `(upload, download)` totals, read straight from the

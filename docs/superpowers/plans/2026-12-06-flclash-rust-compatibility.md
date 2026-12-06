@@ -45,14 +45,14 @@
 
 ### Task 2: 连接排查
 
-**Files:** crates/meow-tunnel/src/tunnel.rs、statistics.rs、crates/meow-api/src/routes.rs；FlClashX rewrite/crates/core-adapter/src/records.rs、rewrite/crates/contracts/src/records.rs、rewrite/ui/src/records/RecordsPage.tsx、rewrite/src-tauri/tests/app_flow/dns_records.rs。
+**Files:** `crates/meow-common/src/conn_notes.rs`、`crates/meow-dns/src/resolver.rs`、`crates/meow-tunnel/src/tcp.rs`、`crates/meow-tunnel/src/statistics.rs`、`crates/meow-listener/src/http_proxy.rs`、`crates/meow-api/tests/api_test.rs`、`integrations/flclash/src/core.rs`。FlClashX 的 `rewrite/crates/core-adapter/src/records.rs`、`rewrite/crates/core-adapter/tests/record_actions.rs`、`rewrite/crates/contracts/src/records.rs`、`rewrite/ui/src/records/RecordsPage.tsx`、`rewrite/src-tauri/tests/app_flow/dns_records.rs` 和 `rewrite/ui/src/api/` 下的契约生成文件。
 
-**Interfaces:** 在现有连接详情数据上提供单次尝试的 DNS、命中规则、策略、节点及失败阶段，应用记录页保留未知状态。
+**Interfaces:** `GET /connections/{id}` 和 FlClash IPC 的 `getConnections`、`getRecentConnections` 提供单次尝试的 DNS、命中规则、策略、节点及失败阶段。FlClashX 的记录详情在缺少观测时显示未知。
 
 - [ ] **写失败用例。** 新增 connection_diagnostic_trace 在 api_test 验证直连、代理、拒绝和拨号失败；并行解析同一域名时只显示该次连接的结果。应用测试断言详情可读取同一 Core 的记录且淘汰过期条目。
 - [ ] **执行 RED。** `cargo test -p meow-api --locked --test api_test connection_diagnostic_trace`。基线详情缺关联的解析或失败阶段。
 - [ ] **实现。** 沿现有连接注记关联一次尝试和终态。只采集运行路径产生的字段，维持有界保留及脱敏。按应用现有记录入口扩展视图。
-- [ ] **验证 GREEN 和回归。** 同一命令通过；运行 meow-tunnel 单元回归，并在 FlClashX rewrite 执行 cargo test --locked -p flclash-tauri --test app_flow -- --ignored，使用该项构建的 FLCLASH_TEST_CORE。
+- [ ] **验证 GREEN 和回归。** 同一命令通过。运行 meow-common、meow-dns、meow-listener 和 meow-tunnel 库回归。用本项正常构建的 `FLCLASH_TEST_CORE` 在 FlClashX rewrite 执行 `cargo test --locked -p flclash-tauri --test app_flow -- --ignored --test-threads=1 --skip windows_system_proxy_requires_opt_in_and_restores_wininet`。WinINet 系统代理接管用例只在专用 Windows QA 虚机运行。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `feat(flclash): explain TCP connection routing` 并记录 `git rev-parse HEAD`。跨仓项对各仓分别执行。
 
 ### Task 3: 规则试算

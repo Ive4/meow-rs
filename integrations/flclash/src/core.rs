@@ -1610,13 +1610,23 @@ impl Core {
                 Ok(json!(true))
             }
             "getConnections" => {
-                let mut result = self
-                    .active()?
-                    .api("GET", "/connections", Value::Null)
-                    .await?;
+                let engine = self.active()?;
+                let mut result = engine.api("GET", "/connections", Value::Null).await?;
                 if let Some(connections) = result["connections"].as_array_mut() {
                     for connection in connections {
                         extras::normalize_tracker(connection);
+                        if self.mode == RunMode::Ephemeral {
+                            let diagnostic = connection["id"]
+                                .as_str()
+                                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                                .and_then(|id| {
+                                    engine.state.tunnel.statistics().connection_detail(id)
+                                })
+                                .and_then(|detail| detail.diagnostic);
+                            if let Some(diagnostic) = diagnostic {
+                                connection["diagnostic"] = json!(diagnostic);
+                            }
+                        }
                     }
                 }
                 Ok(result)
@@ -1637,6 +1647,7 @@ impl Core {
                             "chains": info.chains.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
                             "rule": info.rule,
                             "rulePayload": info.rule_payload,
+                            "diagnostic": connection.diagnostic,
                             "metadata": {
                                 "network": info.metadata.network,
                                 "host": info.metadata.host,
