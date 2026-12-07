@@ -416,6 +416,357 @@ pub(crate) fn last_pick_is(name: &str) -> bool {
 }
 
 tokio::task_local! {
+    /// One chained UDP preparation's pinned front selections. The scope
+    /// belongs to a single association setup: a group records the exact
+    /// member instance its first real UDP dispatch chose, and every
+    /// same-scope retry replays that instance instead of advancing the
+    /// group's strategy again.
+    static UDP_FRONT_LEASE: std::cell::RefCell<UdpFrontLeaseState>;
+
+    /// Marks a lease created specifically for one DNS-via-proxy dial. The
+    /// marker lets nested frames inherit that independent lease while the
+    /// first DNS dial inside a payload association is kept out of the
+    /// payload's lease.
+    static DNS_UDP_SELECTION: ();
+}
+
+/// True inside a DNS-via-proxy dial that has not yet entered its own
+/// independent UDP selection lease. Such a dial must neither replay nor
+/// contaminate the payload association's picks.
+fn dns_pick_outside_payload_lease() -> bool {
+    meow_common::socket_protect::in_dns_via_proxy_dial()
+        && DNS_UDP_SELECTION.try_with(|()| ()).is_err()
+}
+
+/// Scope a freshly allocated UDP front lease. A DNS-via-proxy association
+/// that has no lease of its own yet must mark the scope before the first
+/// dispatch: otherwise each dispatch would mistake the fresh lease for the
+/// payload association's and shadow it with another one-shot lease.
+async fn scope_fresh_udp_front_lease<T>(
+    state: RefCell<UdpFrontLeaseState>,
+    future: impl Future<Output = T>,
+) -> (T, RefCell<UdpFrontLeaseState>) {
+    if dns_pick_outside_payload_lease() {
+        let scoped = UDP_FRONT_LEASE.scope(state, DNS_UDP_SELECTION.scope((), future));
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let state = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        (result, state)
+    } else {
+        let scoped = UDP_FRONT_LEASE.scope(state, future);
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let state = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        (result, state)
+    }
+}
+
+#[derive(Default)]
+struct UdpFrontLeaseState {
+    /// Convergence state only: the group object's allocation identity maps
+    /// to the member instance this association must keep replaying. The
+    /// chronological dispatch proof is `events`; this map is not a path.
+    picks: std::collections::HashMap<usize, Arc<dyn Proxy>>,
+    /// App routes bind an entire path, including any source group picks.
+    app_routes: std::collections::HashMap<usize, Arc<app_route::BoundRoute>>,
+    /// Ordered successful-dispatch traversal: dialer roots and group picks,
+    /// including transparent nested delegation. Failed or cancelled frames
+    /// truncate their events again; the fixed picks table may survive them.
+    events: Vec<Arc<dyn Proxy>>,
+    /// Live `ProxyDialer` frames, innermost last. A frame boundary is what
+    /// lets nested protocol associations in one task account separately.
+    frames: Vec<UdpDialFrame>,
+}
+
+/// Keeps the group members picked by one UDP association across dial attempts.
+/// Scope each attempt separately so work between attempts (such as resolving
+/// the destination through a proxied nameserver) can make its own picks.
+#[derive(Default)]
+pub struct UdpSelectionLease(RefCell<UdpFrontLeaseState>);
+
+impl UdpSelectionLease {
+    /// Run a dial with the picks from any earlier attempt on this lease. An
+    /// active outer lease wins — nested protocol preparation belongs to that
+    /// association — unless this is DNS-via-proxy traffic, which receives an
+    /// independent lease rather than replaying the payload's member.
+    pub async fn dial<T>(&mut self, future: impl Future<Output = T>) -> T {
+        if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() && !dns_pick_outside_payload_lease() {
+            return future.await;
+        }
+        let (result, state) =
+            scope_fresh_udp_front_lease(std::mem::take(&mut self.0), future).await;
+        self.0 = state;
+        result
+    }
+}
+
+struct UdpDialFrame {
+    root: Arc<dyn Proxy>,
+    /// Index in `events` at which this frame's root was appended.
+    start: usize,
+    /// Event positions at which nested `ProxyDialer` frames started. The
+    /// first one ends this frame's own dispatch segment; later events belong
+    /// to the protocol's underlying association, not to this boundary.
+    nested_roots: Vec<usize>,
+    /// Set by a transparent shim after it forwarded a child association.
+    transparent_child: bool,
+    child_carrier: Option<Arc<dyn Proxy>>,
+    child_path: Option<Vec<Arc<dyn Proxy>>>,
+}
+
+/// The accounting and path facts one committed `ProxyDialer` frame owns.
+pub(crate) struct UdpFrontDialFacts {
+    pub(crate) carrier: Arc<dyn Proxy>,
+    pub(crate) path: Vec<Arc<dyn Proxy>>,
+    pub(crate) transparent_child: bool,
+}
+
+/// The actual UDP front path committed inside one association setup, in
+/// dispatch order. Group-order state is not a substitute for this —
+/// replayed peeks and nested convergence are exactly what the lease exists
+/// to distinguish.
+#[cfg(feature = "masque")]
+pub(crate) struct UdpFrontLeasePath {
+    events: Vec<Arc<dyn Proxy>>,
+}
+
+#[cfg(feature = "masque")]
+impl UdpFrontLeasePath {
+    pub(crate) fn path(&self) -> Vec<Arc<dyn Proxy>> {
+        self.events.clone()
+    }
+}
+
+/// Enter one concrete `ProxyDialer` UDP dispatch and append its root to
+/// the dispatch proof. The guard is cancellation-safe: unless it is
+/// committed, popping the frame also discards every path event the attempt
+/// added (while leaving the fixed group-pick table intact for convergence).
+pub(crate) fn enter_udp_front_dial(root: &Arc<dyn Proxy>) -> UdpFrontDialGuard {
+    let active = UDP_FRONT_LEASE
+        .try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            let start = lease.events.len();
+            lease.events.push(Arc::clone(root));
+            if let Some(parent) = lease.frames.last_mut() {
+                parent.nested_roots.push(start);
+            }
+            lease.frames.push(UdpDialFrame {
+                root: Arc::clone(root),
+                start,
+                nested_roots: Vec::new(),
+                transparent_child: false,
+                child_carrier: None,
+                child_path: None,
+            });
+        })
+        .is_ok();
+    UdpFrontDialGuard {
+        active,
+        committed: false,
+    }
+}
+
+pub(crate) struct UdpFrontDialGuard {
+    active: bool,
+    committed: bool,
+}
+
+impl UdpFrontDialGuard {
+    /// Commit the successful dispatch and return the facts belonging to
+    /// this frame's own protocol boundary. A transparently forwarded child
+    /// keeps the child's terminal carrier; otherwise the carrier is the
+    /// terminal object of this frame's own dispatch segment.
+    pub(crate) fn commit(mut self) -> Option<UdpFrontDialFacts> {
+        if !self.active {
+            return None;
+        }
+        let facts = UDP_FRONT_LEASE.try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            let frame = lease.frames.pop()?;
+            let len = lease.events.len();
+            let own_end = frame
+                .nested_roots
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(len)
+                .min(len);
+            let own_carrier = if own_end > frame.start {
+                Arc::clone(&lease.events[own_end - 1])
+            } else {
+                Arc::clone(&frame.root)
+            };
+            let path = lease.events.clone();
+            let transparent_child = frame.transparent_child;
+            let carrier = if transparent_child {
+                frame.child_carrier.unwrap_or(own_carrier)
+            } else {
+                own_carrier
+            };
+            let path = if transparent_child {
+                frame.child_path.unwrap_or(path)
+            } else {
+                path
+            };
+            Some(UdpFrontDialFacts {
+                carrier,
+                path,
+                transparent_child,
+            })
+        });
+        self.committed = facts.is_ok();
+        facts.ok().flatten()
+    }
+}
+
+impl Drop for UdpFrontDialGuard {
+    fn drop(&mut self) {
+        if !self.active || self.committed {
+            return;
+        }
+        let _ = UDP_FRONT_LEASE.try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            if let Some(frame) = lease.frames.pop() {
+                lease.events.truncate(frame.start);
+            }
+        });
+    }
+}
+
+/// Mark the frame now completing as a transparent forwarder of the child
+/// association described by `carrier`/`path`. Only shims that return the
+/// child association unchanged may call this; an encapsulating protocol
+/// must create its own counted boundary instead.
+pub(crate) fn mark_udp_transparent_delegation(carrier: Arc<dyn Proxy>, path: Vec<Arc<dyn Proxy>>) {
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        if let Some(frame) = lease.borrow_mut().frames.last_mut() {
+            frame.transparent_child = true;
+            frame.child_carrier = Some(carrier);
+            frame.child_path = Some(path);
+        }
+    });
+}
+
+/// Run a UDP association inside the caller's lease when one exists, or
+/// create the leaf scope every direct `ProxyDialer` UDP dispatch needs.
+/// The scope is what turns group selection into dispatch evidence; without
+/// it callers would have to re-read mutable round-robin state afterwards.
+pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = T>) -> T {
+    if dns_pick_outside_payload_lease() {
+        // DNS-via-proxy is independent housekeeping traffic. Give its own
+        // chained-UDP preparation a fresh lease even when the query happens
+        // inside another association's name→literal retry dial; otherwise a
+        // consistent-hashing group would replay the payload member rather
+        // than hashing the nameserver destination itself.
+        return scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
+            .await
+            .0;
+    }
+    if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
+        f.await
+    } else {
+        scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
+            .await
+            .0
+    }
+}
+
+pub(crate) fn udp_front_lease_order_len() -> usize {
+    UDP_FRONT_LEASE
+        .try_with(|lease| lease.borrow().events.len())
+        .unwrap_or(0)
+}
+
+/// Relay flattening commits speculative member resolutions only so retries
+/// converge. Once the relay independently chooses its UDP exit, that exit
+/// — not the last speculative transparent pick — is the local dispatch fact.
+pub(crate) fn replace_udp_front_lease_order_from(len: usize, exit: &Arc<dyn Proxy>) {
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        let mut lease = lease.borrow_mut();
+        lease.events.truncate(len);
+        lease.events.push(Arc::clone(exit));
+    });
+}
+
+/// Run one chained UDP association setup with a pinned-front lease.
+/// Returns the setup result plus the actual committed front path. A
+/// fresh call is a fresh lease, so provider replacement and round-robin
+/// movement remain available to later rounds.
+#[cfg(feature = "masque")]
+pub(crate) async fn with_udp_front_lease<T>(f: impl Future<Output = T>) -> (T, UdpFrontLeasePath) {
+    let ((output, events), _) = scope_fresh_udp_front_lease(
+        std::cell::RefCell::new(UdpFrontLeaseState::default()),
+        async {
+            let output = f.await;
+            let events = UDP_FRONT_LEASE.with(|lease| lease.borrow().events.clone());
+            (output, events)
+        },
+    )
+    .await;
+    (output, UdpFrontLeasePath { events })
+}
+
+/// Replay `key`'s leased UDP pick when one exists, otherwise commit and
+/// remember `pick`'s result. `key` is the group object's allocation
+/// identity for the lifetime of the lease; the value is the strong member
+/// instance itself, so provider-slot replacement cannot substitute a
+/// same-name member into an in-flight association.
+pub(crate) fn udp_pick_with_lease(
+    key: usize,
+    pick: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+) -> Option<Arc<dyn Proxy>> {
+    if dns_pick_outside_payload_lease() {
+        // The DNS exchange's group selection is keyed by the nameserver and
+        // is not part of the payload association being dialed around it.
+        // Before the independent DNS lease exists, bypass the outer lease
+        // entirely: neither replay its member nor write this pick into it.
+        return pick();
+    }
+    let existing = UDP_FRONT_LEASE
+        .try_with(|lease| lease.borrow().picks.get(&key).cloned())
+        .ok()
+        .flatten();
+    if let Some(existing) = existing {
+        let _ = UDP_FRONT_LEASE.try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            let (start, end) = lease
+                .frames
+                .last()
+                .map_or((0, lease.events.len()), |frame| {
+                    (
+                        frame.start,
+                        frame
+                            .nested_roots
+                            .iter()
+                            .copied()
+                            .min()
+                            .unwrap_or(lease.events.len())
+                            .min(lease.events.len()),
+                    )
+                });
+            if !lease.events[start..end]
+                .iter()
+                .any(|event| Arc::ptr_eq(event, &existing))
+            {
+                lease.events.push(Arc::clone(&existing));
+            }
+        });
+        return Some(existing);
+    }
+    let picked = pick()?;
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        let mut lease = lease.borrow_mut();
+        lease.picks.insert(key, Arc::clone(&picked));
+        lease.events.push(Arc::clone(&picked));
+    });
+    Some(picked)
+}
+
+tokio::task_local! {
     /// Set by [`watch_dial_pick`] for one connection's dial.
     static DIAL_PICK: DialPick;
 }

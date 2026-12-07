@@ -5,8 +5,9 @@ use dashmap::DashMap;
 use meow_common::atomic::{AtomicU, Int};
 use meow_common::conn_notes::{ConnNotes, ConnectionOutcome, NoteKind};
 use meow_common::{
-    conn_note, with_dial_timeout, AdapterType, Metadata, ProxyAdapter, ProxyPacketConn,
+    conn_note, with_dial_timeout, AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn,
 };
+use meow_dns::Resolver;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -111,7 +112,7 @@ struct UdpConnection {
 impl UdpConnection {
     fn record_packet_result<T>(&self, direction: &str, result: &meow_common::Result<T>) {
         if let Err(error) = result {
-            if self.info.counters.is_closed() {
+            if self.info.counters.is_closed() || error.is_per_packet_payload_budget() {
                 return;
             }
             if let Some(notes) = self.info.counters.notes() {
@@ -203,6 +204,10 @@ impl ProxyPacketConn for CountedPacketConn {
         self.counters.is_closed()
     }
 
+    async fn writes_quiesced(&self) {
+        self.conn.writes_quiesced().await;
+    }
+
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
         self.conn.local_udp_destination(requested)
     }
@@ -219,6 +224,77 @@ impl Drop for CountedPacketConn {
 }
 
 impl TunnelInner {
+    /// Dial a committed UDP route and retry a name capability refusal once
+    /// with a resolved address. Both dials use the same group member picks.
+    pub async fn dial_udp_with_literal_retry(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &mut Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_with_retry(proxy, metadata, &self.resolver(), None)
+            .await
+    }
+
+    /// Keep API tracking and the route's resolver across a name-to-IP retry.
+    pub async fn dial_routed_udp_with_literal_retry(
+        &self,
+        target: &ResolvedTarget,
+        metadata: &mut Metadata,
+        resolver: &Resolver,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        let tracking = (!self.stats.is_headless()).then_some(target);
+        self.dial_udp_with_retry(target.adapter.as_ref(), metadata, resolver, tracking)
+            .await
+    }
+
+    async fn dial_udp_with_retry(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &mut Metadata,
+        resolver: &Resolver,
+        tracking: Option<&ResolvedTarget>,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        if metadata.domain_udp_target().is_none() {
+            return self
+                .dial_udp_counted(proxy, metadata, tracking, false)
+                .await;
+        }
+        let mut lease = meow_proxy::group::UdpSelectionLease::default();
+        match lease
+            .dial(self.dial_udp_counted(proxy, metadata, tracking, true))
+            .await
+        {
+            Err(err) if err.is_capability_error() => {
+                metadata.dst_ip = resolver.resolve_ip_real(&metadata.host).await;
+                if metadata.dst_ip.is_none() {
+                    let error = MeowError::Dns(format!("failed to resolve {}", metadata.host));
+                    if let Some((target, notes)) = tracking
+                        .and_then(|target| self.connection_notes().map(|notes| (target, notes)))
+                    {
+                        notes.start_diagnostic(&metadata.host);
+                        notes.record_policy(proxy.name());
+                        notes.record_destination_dns(&metadata.host, &Ok(None));
+                        notes.push(NoteKind::Dns, format_args!("{error}"));
+                        notes.record_dial_outcome(proxy, false);
+                        self.stats.remember_closed(ConnectionInfo::new(
+                            metadata.pure(),
+                            target.rule_name.clone(),
+                            target.rule_payload.clone(),
+                            connection_chain(proxy, metadata),
+                            ConnCounters::with_notes(Some(notes)),
+                            chrono_now(),
+                        ));
+                    }
+                    return Err(error);
+                }
+                lease
+                    .dial(self.dial_udp_counted(proxy, metadata, tracking, false))
+                    .await
+            }
+            result => result,
+        }
+    }
+
     /// Dial a UDP flow through `proxy`, bounded like mihomo's
     /// `C.DefaultUDPTimeout`, and count what it carries toward the totals,
     /// the proxy it ends at (a group's current member, the `chains[0]` a
@@ -230,7 +306,7 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        self.dial_udp_counted(proxy, metadata, None).await
+        self.dial_udp_counted(proxy, metadata, None, false).await
     }
 
     /// Dial a routed inbound UDP flow with API tracking when enabled.
@@ -240,7 +316,7 @@ impl TunnelInner {
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let tracking = (!self.stats.is_headless()).then_some(target);
-        self.dial_udp_counted(target.adapter.as_ref(), metadata, tracking)
+        self.dial_udp_counted(target.adapter.as_ref(), metadata, tracking, false)
             .await
     }
 
@@ -249,6 +325,7 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
         tracking: Option<&ResolvedTarget>,
+        retry_capability_error: bool,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let bound = proxy.prepare_connection(metadata);
         let proxy = bound.as_deref().unwrap_or(proxy);
@@ -303,6 +380,15 @@ impl TunnelInner {
             result
         })
         .await;
+        // A name form declined by the outbound can still be retried through
+        // the same route. Only publish the final failure for that flow.
+        if retry_capability_error
+            && dial
+                .as_ref()
+                .is_err_and(|error| error.is_capability_error())
+        {
+            return dial;
+        }
         let picked_leaf =
             pick.map(|member| crate::tcp::leaf_proxy(member.as_ref(), metadata).unwrap_or(member));
         if let Some(notes) = &notes {
@@ -659,11 +745,21 @@ pub async fn handle_udp(
                 return;
             }
             if let Err(e) = winner.conn.write_packet(data, &dst_addr).await {
-                warn!("UDP initial write error for {} -> {}: {}", src, dst_addr, e);
-                tunnel
-                    .nat_table
-                    .remove_if(&key, |_, s| Arc::ptr_eq(s, &winner));
-                let _ = winner.conn.close();
+                // Same per-packet rule as the fast path: the typed
+                // payload-budget refusal is the datagram's problem, not
+                // the fresh association's.
+                if e.is_per_packet_payload_budget() {
+                    debug!(
+                        "UDP initial write per-packet rejection for {} -> {}: {}",
+                        src, dst_addr, e
+                    );
+                } else {
+                    warn!("UDP initial write error for {} -> {}: {}", src, dst_addr, e);
+                    tunnel
+                        .nat_table
+                        .remove_if(&key, |_, s| Arc::ptr_eq(s, &winner));
+                    let _ = winner.conn.close();
+                }
             }
         }
         Err(e) => {
@@ -706,18 +802,34 @@ async fn forward_nat_hit(tunnel: &TunnelInner, key: (SocketAddr, SocketAddr), da
         return false;
     }
     if let Err(e) = session.conn.write_packet(data, &dst_addr).await {
-        debug!("UDP write error for {} -> {}: {}", src, dst_addr, e);
-        // Compare-and-remove: evict only the session that actually failed.
-        // While this write was parked a concurrent slow path may have
-        // replaced the entry with a fresh healthy session; an
-        // unconditional `remove()` would tear that replacement down and
-        // force the next packet to redial (issue #432).
-        tunnel
-            .nat_table
-            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
-        let cancelled = session.conn.is_closed();
-        let _ = session.conn.close();
-        return !cancelled;
+        // The typed per-packet budget refusal — the MASQUE frozen-MTU
+        // payload cap's oversize marker — condemns only the datagram that
+        // produced it: the association is healthy, later legal packets
+        // must keep using it. Every other write error is upstream death
+        // and still evicts (compare-and-remove as before).
+        if e.is_per_packet_payload_budget() {
+            debug!(
+                "UDP per-packet rejection for {} -> {}: {}",
+                src, dst_addr, e
+            );
+            session.touch();
+        } else {
+            debug!("UDP write error for {} -> {}: {}", src, dst_addr, e);
+            // Compare-and-remove: evict only the session that actually
+            // failed. While this write was parked a concurrent slow
+            // path may have replaced the entry with a fresh healthy
+            // session; an unconditional `remove()` would tear that
+            // replacement down and force the next packet to redial
+            // (issue #432).
+            tunnel
+                .nat_table
+                .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
+            let cancelled = session.conn.is_closed();
+            let _ = session.conn.close();
+            return !cancelled;
+        }
+    } else {
+        session.touch();
     }
     session.touch();
     true
@@ -860,9 +972,18 @@ mod tests {
         assert_eq!(stats.proxy_traffic(), by_proxy);
     }
 
+    /// Conn behavior handed out by the UDP stub.
+    #[derive(Clone, Copy)]
+    enum StubConnKind {
+        Noop,
+        PayloadBudget,
+        GenericInvalidInput,
+    }
+
     /// An instant-dial UDP leaf for traffic-attribution tests.
     struct UdpStubProxy {
         name: &'static str,
+        conn: StubConnKind,
         health: ProxyHealth,
     }
 
@@ -884,7 +1005,13 @@ mod tests {
             Err(MeowError::NotSupported("stub".into()))
         }
         async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
-            Ok(Box::new(NoopPacketConn))
+            match self.conn {
+                StubConnKind::Noop => Ok(Box::new(NoopPacketConn)),
+                StubConnKind::PayloadBudget => Ok(Box::new(OversizeOncePacketConn {
+                    writes: AtomicUsize::new(0),
+                })),
+                StubConnKind::GenericInvalidInput => Ok(Box::new(GenericInvalidInputPacketConn)),
+            }
         }
         fn health(&self) -> &ProxyHealth {
             &self.health
@@ -1008,6 +1135,7 @@ mod tests {
         let rematch = rematch_member("inspect");
         let transport: Arc<dyn Proxy> = Arc::new(UdpStubProxy {
             name: "transport",
+            conn: StubConnKind::Noop,
             health: ProxyHealth::default(),
         });
         let front = RacedDial {
@@ -1048,6 +1176,7 @@ mod tests {
                 rematch_member("inspect"),
                 Arc::new(UdpStubProxy {
                     name: "transport",
+                    conn: StubConnKind::Noop,
                     health: ProxyHealth::default(),
                 }),
             ],
@@ -1134,6 +1263,7 @@ mod tests {
             sel: std::sync::OnceLock::new(),
             inner: UdpStubProxy {
                 name: "flip",
+                conn: StubConnKind::Noop,
                 health: ProxyHealth::default(),
             },
             health: ProxyHealth::default(),
@@ -1144,6 +1274,7 @@ mod tests {
                 Arc::clone(&flip) as Arc<dyn Proxy>,
                 Arc::new(UdpStubProxy {
                     name: "other",
+                    conn: StubConnKind::Noop,
                     health: ProxyHealth::default(),
                 }),
             ],
@@ -1199,6 +1330,58 @@ mod tests {
         }
         async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
             Err(meow_common::MeowError::Other("upstream dead".into()))
+        }
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            Ok("0.0.0.0:0".parse().unwrap())
+        }
+        fn close(&self) -> MeowResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Fails oversize writes with the per-packet `InvalidInput` the
+    /// MASQUE frozen-MTU payload cap produces; everything else passes.
+    struct OversizeOncePacketConn {
+        writes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProxyPacketConn for OversizeOncePacketConn {
+        async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            Ok((0, "0.0.0.0:0".parse().unwrap()))
+        }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if buf.len() > 100 {
+                return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                    "test",
+                )));
+            }
+            Ok(buf.len())
+        }
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            Ok("0.0.0.0:0".parse().unwrap())
+        }
+        fn close(&self) -> MeowResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Same `InvalidInput` kind but without the typed per-packet budget
+    /// marker — the exemption must not cover the whole error class.
+    struct GenericInvalidInputPacketConn;
+
+    #[async_trait]
+    impl ProxyPacketConn for GenericInvalidInputPacketConn {
+        async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            Ok((0, "0.0.0.0:0".parse().unwrap()))
+        }
+        async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            Err(MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "generic invalid input",
+            )))
         }
         fn local_addr(&self) -> MeowResult<SocketAddr> {
             Ok("0.0.0.0:0".parse().unwrap())
@@ -1767,6 +1950,114 @@ mod tests {
         assert!(
             tunnel.inner().nat_table.is_empty(),
             "a dial that never completed must not leave a session behind"
+        );
+    }
+
+    /// Spec §6 relay acceptance: a per-packet `InvalidInput` — the
+    /// MASQUE payload cap's oversize refusal — must not evict the NAT
+    /// entry: later legal datagrams keep the healthy association. Any
+    /// other write error still evicts as before.
+    #[tokio::test]
+    async fn payload_budget_write_does_not_evict_nat_entry() {
+        let tunnel = mk_tunnel();
+        let inner = tunnel.inner();
+        let key = mk_key(7);
+        inner.nat_table.insert(
+            key,
+            Arc::new(UdpSession::new(
+                Box::new(OversizeOncePacketConn {
+                    writes: AtomicUsize::new(0),
+                }),
+                Arc::from("test"),
+            )),
+        );
+        // Oversize datagram: per-packet InvalidInput.
+        assert!(forward_nat_hit(inner, key, &[0u8; 101]).await);
+        assert!(
+            inner.nat_table.contains_key(&key),
+            "typed payload-budget refusal must not evict the NAT entry"
+        );
+        // Legal datagram behind it still uses the same session.
+        assert!(forward_nat_hit(inner, key, &[0u8; 50]).await);
+        assert!(inner.nat_table.contains_key(&key));
+        // A dead upstream (any other error) still evicts.
+        let key2 = mk_key(8);
+        inner.nat_table.insert(
+            key2,
+            Arc::new(UdpSession::new(
+                Box::new(FailingPacketConn),
+                Arc::from("test"),
+            )),
+        );
+        assert!(forward_nat_hit(inner, key2, &[0u8; 50]).await);
+        assert!(
+            !inner.nat_table.contains_key(&key2),
+            "upstream-death errors must still evict"
+        );
+    }
+
+    /// Narrowing negative: an errno-less generic `InvalidInput` is not
+    /// proof of a per-packet size refusal and still means upstream death.
+    #[tokio::test]
+    async fn generic_invalid_input_write_still_evicts_nat_entry() {
+        let tunnel = mk_tunnel();
+        let inner = tunnel.inner();
+        let key = mk_key(9);
+        inner.nat_table.insert(
+            key,
+            Arc::new(UdpSession::new(
+                Box::new(GenericInvalidInputPacketConn),
+                Arc::from("test"),
+            )),
+        );
+        assert!(forward_nat_hit(inner, key, &[0u8; 101]).await);
+        assert!(
+            !inner.nat_table.contains_key(&key),
+            "generic InvalidInput must keep the upstream-death eviction semantics"
+        );
+    }
+
+    fn install_udp_stub(tunnel: &Tunnel, conn: StubConnKind) {
+        tunnel.set_mode(TunnelMode::Global);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            SmolStr::new_static("GLOBAL"),
+            Arc::new(UdpStubProxy {
+                name: "stub",
+                conn,
+                health: ProxyHealth::new(),
+            }) as Arc<dyn Proxy>,
+        );
+        tunnel.update_proxies(proxies, Default::default());
+    }
+
+    /// Slow-path positive: the first datagram's typed budget refusal is
+    /// still per-packet even though the association has just been inserted.
+    #[tokio::test]
+    async fn initial_payload_budget_write_does_not_evict_new_session() {
+        let tunnel = mk_tunnel();
+        install_udp_stub(&tunnel, StubConnKind::PayloadBudget);
+        let src = SocketAddr::from(([127, 0, 0, 1], 41010));
+        let dst = SocketAddr::from(([198, 51, 100, 10], 443));
+        handle_udp(tunnel.inner(), &[0u8; 101], src, mk_metadata(src, dst)).await;
+        assert!(
+            tunnel.inner().nat_table.contains_key(&(src, dst)),
+            "typed first-write budget refusal must keep the fresh association"
+        );
+    }
+
+    /// Slow-path narrowing negative: generic `InvalidInput` on the first
+    /// datagram is upstream failure, not a size refusal.
+    #[tokio::test]
+    async fn initial_generic_invalid_input_write_evicts_new_session() {
+        let tunnel = mk_tunnel();
+        install_udp_stub(&tunnel, StubConnKind::GenericInvalidInput);
+        let src = SocketAddr::from(([127, 0, 0, 1], 41011));
+        let dst = SocketAddr::from(([198, 51, 100, 11], 443));
+        handle_udp(tunnel.inner(), &[0u8; 101], src, mk_metadata(src, dst)).await;
+        assert!(
+            !tunnel.inner().nat_table.contains_key(&(src, dst)),
+            "generic first-write InvalidInput must evict the fresh association"
         );
     }
 

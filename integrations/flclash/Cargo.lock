@@ -2575,6 +2575,7 @@ dependencies = [
  "hickory-proto",
  "http",
  "ipnet",
+ "libc",
  "lru 0.18.5",
  "maxminddb",
  "meow-common",
@@ -2788,9 +2789,12 @@ dependencies = [
 name = "meow-wgstack"
 version = "0.30.0"
 dependencies = [
+ "async-trait",
  "bytes",
+ "ipnet",
  "libc",
  "meow-common",
+ "rand 0.9.5",
  "smoltcp",
  "socket2 0.5.10",
  "tokio",

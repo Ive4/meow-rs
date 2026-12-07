@@ -409,6 +409,26 @@ impl AppRouteGroup {
         }
     }
 
+    fn bind_udp(&self, metadata: &Metadata) -> Arc<BoundRoute> {
+        if super::dns_pick_outside_payload_lease() {
+            return Arc::new(self.bind(metadata));
+        }
+        let key = std::ptr::from_ref(self) as usize;
+        if let Ok(Some(bound)) =
+            super::UDP_FRONT_LEASE.try_with(|lease| lease.borrow().app_routes.get(&key).cloned())
+        {
+            return bound;
+        }
+        let bound = Arc::new(self.bind(metadata));
+        let _ = super::UDP_FRONT_LEASE.try_with(|lease| {
+            lease
+                .borrow_mut()
+                .app_routes
+                .insert(key, Arc::clone(&bound));
+        });
+        bound
+    }
+
     fn probe_targets(
         &self,
         override_policy: Option<&ProbePolicy>,
@@ -555,7 +575,7 @@ impl AppRouteGroup {
     }
 }
 
-struct BoundRoute {
+pub(super) struct BoundRoute {
     name: SmolStr,
     path: Path,
     chain: Vec<Arc<str>>,
@@ -625,7 +645,7 @@ impl ProxyAdapter for AppRouteGroup {
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         let mut metadata = metadata.clone();
         metadata.network = Network::Udp;
-        self.bind(&metadata).dial_udp(&metadata).await
+        self.bind_udp(&metadata).dial_udp(&metadata).await
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
@@ -639,7 +659,10 @@ impl ProxyAdapter for AppRouteGroup {
     }
 
     fn prepare_connection(&self, metadata: &Metadata) -> Option<Arc<dyn ProxyAdapter>> {
-        Some(Arc::new(self.bind(metadata)))
+        Some(match metadata.network {
+            Network::Udp => self.bind_udp(metadata),
+            Network::Tcp => Arc::new(self.bind(metadata)),
+        })
     }
 }
 

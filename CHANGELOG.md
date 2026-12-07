@@ -13,6 +13,9 @@ the canonical, in-repo source a release is cut from.
 - With `connection-notes` enabled, the recent connection history keeps
   completed UDP flows and UDP dial failures, including byte counts and
   available relay or dial notes.
+- Accept `system` and `system://` DNS upstreams, including the legacy
+  `dhcp://system` spelling. Hosts can supply the OS network’s recursive server
+  list. System queries use normal DNS over UDP with TCP retry on truncation.
 
 - `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
   without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
@@ -58,8 +61,38 @@ the canonical, in-repo source a release is cut from.
   once and falls back to Mozilla + native. Hostname and chain verification
   stay on; outbound proxy TLS is unchanged. (#1031)
 
+### Changed
+
+- **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
+
 ### Fixed
 
+- Resolve cold proxy server hostnames through applicable unproxied DNS
+  upstreams before falling back to system DNS during a DNS-via-proxy dial.
+- SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when
+  a rule matches by name and the outbound can carry it. Reached IP rules
+  still resolve, and DIRECT resolves at dial time. Literal retries keep the
+  selected group member and also handle refusals from `dialer-proxy`.
+  SOCKS5 UDP honors static `hosts:` address overrides, restores the admitted
+  FakeIP in replies, and uses the request hostname when a name-bound reply
+  supplies only a wildcard source.
+
+- Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
+
+- Use the requested destination port when the vendored `meow-anytls`
+  server reuses a cached DNS address: entries key on the bare hostname
+  but carry the populating lookup's port, so a same-host request at a
+  different destination port used to dial that first lookup's port.
+  This is the vendored-server path only (embedded test fixtures and
+  downstream `meow-anytls` crate consumers) — meow's production AnyTLS
+  inbound terminates in the listener and resolves through the tunnel,
+  so its behavior is unchanged. (#1058)
+
+- TUN UDP flows admitted before an outbound reset are cancelled even if their tasks have not started.
+- SOCKS5 UDP replies from the address a fake-IP destination resolved to
+  carry that fake IP as their source again, as in mihomo, so clients with a
+  connected UDP socket accept them.
+- SOCKS5 UDP outbound resets cancel pending DNS, route selection and dials for already admitted destinations.
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to
@@ -67,6 +100,9 @@ the canonical, in-repo source a release is cut from.
   checkout closes that session; off-runtime Drop and aborted idle
   cleanup still close the transport; `close().await` returns only
   after the session is idle again. (#1015)
+
+- Internal HTTP downloads share their connect deadline with the outbound
+  dial, so an unresponsive address leaves time to try later candidates.
 
 - `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
   of the same name now compile with `fancy-regex`, which supports the

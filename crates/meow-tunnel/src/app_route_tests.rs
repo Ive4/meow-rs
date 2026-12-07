@@ -4,7 +4,10 @@ use meow_common::{
     AdapterType, DelayHistory, Metadata, Network, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
-use meow_proxy::{AppRouteCandidate, AppRouteGroup, RouteReason, SelectorGroup, StreamConn};
+use meow_proxy::{
+    AppRouteCandidate, AppRouteGroup, LbStrategy, LoadBalanceGroup, RouteReason, SelectorGroup,
+    StreamConn,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -28,6 +31,7 @@ struct Peer {
     probes: AtomicUsize,
     probe_status: AtomicUsize,
     refuse_traffic: AtomicBool,
+    udp_requires_ip: bool,
 }
 
 impl Peer {
@@ -38,6 +42,7 @@ impl Peer {
             probes: AtomicUsize::new(0),
             probe_status: AtomicUsize::new(204),
             refuse_traffic: AtomicBool::new(false),
+            udp_requires_ip: false,
         })
     }
 }
@@ -121,7 +126,12 @@ impl ProxyAdapter for Peer {
         Ok(Box::new(StreamConn(Box::new(client))))
     }
 
-    async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        if self.udp_requires_ip && metadata.domain_udp_target().is_some() {
+            return Err(meow_common::MeowError::NotSupported(
+                "literal-only UDP peer".into(),
+            ));
+        }
         if self.refuse_traffic.load(Ordering::SeqCst) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
@@ -177,6 +187,63 @@ fn meta(network: Network) -> Metadata {
         dst_ip: Some("127.0.0.1".parse().unwrap()),
         dst_port: 1024,
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn app_route_udp_literal_retry_keeps_the_first_round_robin_member() {
+    let make_peer = |name| {
+        Arc::new(Peer {
+            udp_requires_ip: true,
+            ..Arc::try_unwrap(Peer::new(name)).ok().unwrap()
+        }) as Arc<dyn Proxy>
+    };
+    let source = Arc::new(LoadBalanceGroup::new(
+        "source",
+        vec![make_peer("A-node"), make_peer("B-node")],
+        LbStrategy::RoundRobin,
+    ));
+    let app_route = route("app-route", source, "http://fixture.test/204");
+    let selector = Arc::new(SelectorGroup::new("policy", vec![app_route]));
+    let mut hosts = meow_trie::DomainTrie::new();
+    hosts.insert(
+        "retry.fixture.test",
+        meow_dns::HostEntry::Addresses(vec!["127.0.0.1".parse().unwrap()]),
+    );
+    let tunnel = Tunnel::new(Arc::new(meow_dns::Resolver::new(
+        vec![],
+        vec![],
+        meow_common::DnsMode::Normal,
+        hosts,
+        true,
+        false,
+    )));
+    tunnel.update_routing(
+        [("policy".into(), selector as Arc<dyn Proxy>)].into(),
+        vec![Box::new(meow_rules::final_rule::FinalRule::new("policy"))],
+        Default::default(),
+        Default::default(),
+    );
+    let inner = tunnel.inner();
+    let view = inner.routing_view();
+    for expected in [b'A', b'B'] {
+        let mut metadata = Metadata {
+            network: Network::Udp,
+            host: "retry.fixture.test".into(),
+            dst_port: 4000,
+            ..Default::default()
+        };
+        let target = inner
+            .resolve_proxy_lazy_on(&view, &mut metadata)
+            .await
+            .unwrap();
+        let conn = inner
+            .dial_routed_udp_with_literal_retry(&target, &mut metadata, &view.resolver)
+            .await
+            .unwrap();
+        let mut reply = [0];
+        assert_eq!(conn.read_packet(&mut reply).await.unwrap().0, 1);
+        assert_eq!(reply, [expected]);
     }
 }
 

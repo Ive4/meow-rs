@@ -483,9 +483,10 @@ pub async fn prepare_update(
                 }
             }
             let strict = raw.strict.unwrap_or(false);
+            let rule_strict = crate::effective_rule_strict(raw.strict);
             let default_proxy = internal_http::first_named_proxy(raw.proxies.as_deref(), &proxies);
             let mut providers = rule_providers;
-            let rebuilt = rule_provider::load_providers_prefetched(
+            let rebuilt = rule_provider::load_providers_prefetched_split(
                 &classical,
                 cache_dir.as_deref(),
                 &ctx,
@@ -494,6 +495,7 @@ pub async fn prepare_update(
                 &payloads,
                 Some(&registry),
                 strict,
+                rule_strict,
                 &mut crate::DroppedProviders::default(),
             )?;
             for name in classical.keys() {
@@ -505,11 +507,13 @@ pub async fn prepare_update(
 
             let sets = rule_provider::live_ruleset_map(&providers);
             let sub_rules = match &raw.sub_rules {
-                Some(blocks) => crate::sub_rules_parser::parse_sub_rules(blocks, &sets, &ctx, strict)?,
+                Some(blocks) => crate::sub_rules_parser::parse_sub_rules(blocks, &sets, &ctx, rule_strict)?,
                 None => HashMap::new(),
             };
+            let lenient_items = crate::subscription_lenient_rule_indices(&raw, raw.strict.is_some());
             let rules = crate::rule_parser::parse_profile_rules(
-                &raw, &sets, &ctx, &sub_rules, |name| proxies.contains_key(name),
+                &raw, &sets, &ctx, &sub_rules, rule_strict, &lenient_items,
+                |name| proxies.contains_key(name),
             )?;
             Ok((rules, sub_rules, providers, ctx.geosite))
         }

@@ -39,12 +39,16 @@ pub fn set_system_dns(value: &str) {
 }
 
 pub fn patch_system_dns(document: &mut Value) {
+    fn is_system(value: &str) -> bool {
+        matches!(value.trim(), "system" | "system://" | "dhcp://system")
+    }
+
     fn replace(value: &mut Value, servers: &[String]) {
         match value {
             Value::Array(entries) => {
                 let mut result = Vec::new();
                 for mut entry in std::mem::take(entries) {
-                    if matches!(entry.as_str(), Some("system" | "system://")) {
+                    if entry.as_str().is_some_and(is_system) {
                         if servers.is_empty() {
                             result.push(json!("rcode://refused"));
                         } else {
@@ -62,7 +66,7 @@ pub fn patch_system_dns(document: &mut Value) {
                     replace(entry, servers);
                 }
             }
-            Value::String(value) if matches!(value.as_str(), "system" | "system://") => {
+            Value::String(value) if is_system(value) => {
                 *value = servers
                     .first()
                     .cloned()
@@ -71,8 +75,7 @@ pub fn patch_system_dns(document: &mut Value) {
             _ => {}
         }
     }
-    if let Some(dns) = document.get_mut("dns") {
-        let servers = SYSTEM_DNS.read();
+    fn patch_dns(dns: &mut Value, servers: &[String]) {
         for field in [
             "nameserver",
             "fallback",
@@ -82,8 +85,24 @@ pub fn patch_system_dns(document: &mut Value) {
             "nameserver-policy",
         ] {
             if let Some(value) = dns.get_mut(field) {
-                replace(value, &servers);
+                replace(value, servers);
             }
+        }
+    }
+
+    let servers = SYSTEM_DNS.read();
+    if let Some(dns) = document.get_mut("dns") {
+        patch_dns(dns, &servers);
+    }
+    if let Some(modules) = document
+        .get_mut("profile-modules")
+        .and_then(Value::as_array_mut)
+    {
+        for dns in modules
+            .iter_mut()
+            .filter_map(|module| module.get_mut("dns"))
+        {
+            patch_dns(dns, &servers);
         }
     }
 }

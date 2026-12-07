@@ -63,8 +63,8 @@ pub mod yaml;
 
 pub use acl::LanAcl;
 pub use adapter::{
-    reset_sessions_reachable, DelayHistory, GroupDisplay, NodeDialerOpts, ProviderSlot, Proxy,
-    ProxyAdapter, ProxyHealth, ProxySelection, ProxyState, RematchAction,
+    reset_sessions_reachable, terminal_is_local, DelayHistory, GroupDisplay, NodeDialerOpts,
+    ProviderSlot, Proxy, ProxyAdapter, ProxyHealth, ProxySelection, ProxyState, RematchAction,
 };
 pub use adapter_type::{AdapterType, ConnType};
 pub use auth::{AuthConfig, Credentials};
@@ -73,10 +73,16 @@ pub use chain_health::{
     failure_reason, Blame, CarrierChange, ChainHealth, ChainTarget, ChainVerdict,
     CLOSED_BEFORE_REPLY,
 };
-pub use conn::{PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes};
+pub use conn::{
+    PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes, WritePermit,
+    WritePermitBatch, WriteTracker,
+};
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
 pub use dns_mode::DnsMode;
-pub use error::{MeowError, Result};
+pub use error::{
+    local_resource_limit, per_packet_payload_budget_error, rebuild_io_error_preserving_type,
+    MeowError, Result,
+};
 pub use fs_util::{sweep_scratch_siblings, sweep_scratch_siblings_excluding, SCRATCH_STALE_AGE};
 pub use home_dir::{meow_home_dir, resolved_home_dir, set_home_dir, xdg_home_dir};
 pub use inbound::InboundRouteOverride;
@@ -105,9 +111,9 @@ pub use socket_protect::{
     canonical_socket_addr, connect_tcp, connect_tcp_candidates, connect_tcp_host, dialer_opts,
     dialer_opts_scope, effective_user_agent, enlarge_udp_recv_buffer, global_dialer_opts,
     global_interface_name, global_ua, is_valid_http_header_value, pin_routing_mark, resolve_host,
-    resolve_host_all, resolve_host_all_via, routing_mark, routing_mark_pinned,
-    set_global_interface_name, set_global_ua, set_routing_mark, BrutalCarrier, DialerOpts,
-    GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
+    resolve_host_all, resolve_host_all_system, resolve_host_all_via, routing_mark,
+    routing_mark_pinned, set_global_interface_name, set_global_ua, set_routing_mark, BrutalCarrier,
+    DialerOpts, GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
 };
 pub use tcp_opts::{
     outbound_tcp_keepalive, set_outbound_tcp_keepalive, OutboundTcpKeepalive, TcpKeepaliveConfig,

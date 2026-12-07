@@ -7,8 +7,7 @@
 //! and each flow task dials the outbound once, pumps both directions, and
 //! evicts itself after `udp-timeout` of silence.
 //!
-//! Routing mirrors `meow_tunnel::udp::handle_udp`: fake-IP rewrite →
-//! pre-resolve → port-53 handling → rule match → `dial_udp`. Port 53 is
+//! Each flow rewrites fake IPs, routes lazily, and calls `dial_udp`. Port 53 is
 //! special two ways: with `dns-hijack` enabled each query is answered
 //! in-process by `DnsServer::handle_query` — statelessly, no flow entry
 //! (required for fake-IP mode — point the OS resolver at any address
@@ -27,7 +26,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::{ConnType, Metadata, Network};
 use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer, LocalResponse};
-use meow_tunnel::{MatchedRule, Tunnel, UsingProxy};
+use meow_tunnel::{udp::UdpFlushWatch, MatchedRule, Tunnel, UsingProxy};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
@@ -459,12 +458,20 @@ pub(super) async fn run_udp(
         }
 
         let (tx, rx) = mpsc::channel(FLOW_QUEUE);
+        // Capture the flush watch BEFORE the datagram enters the queue:
+        // the capture is the admission's linearization point. A reset
+        // completing on another worker between the enqueue and the
+        // capture would subscribe past it, and neither flush check in
+        // `relay_flow` would see it — admitted pre-reset traffic would
+        // dial anyway.
+        let flush = tunnel.inner().udp_flush_watch();
         tx.try_send(data).expect("fresh flow queue has capacity");
         let last_activity = Arc::new(AtomicU64::new(activity_ms()));
         let identity = Arc::clone(&last_activity);
         let task = tasks.spawn(flow_task(
             tunnel.clone(),
             FlowSpec {
+                flush,
                 rx,
                 reply_tx: reply_tx.clone(),
                 key,
@@ -496,6 +503,7 @@ pub(super) async fn run_udp(
 
 /// Per-flow state handed to the spawned flow task.
 struct FlowSpec {
+    flush: UdpFlushWatch,
     rx: mpsc::Receiver<Vec<u8>>,
     reply_tx: mpsc::Sender<ReplyMsg>,
     /// `(client source, packet destination)` — same layout as `FlowKey`.
@@ -584,6 +592,7 @@ fn reply_reader_exit(done: Option<Result<Result<(), String>, tokio::task::JoinEr
 /// not stamp).
 async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let FlowSpec {
+        mut flush,
         mut rx,
         reply_tx,
         key: (src, dst),
@@ -593,9 +602,11 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         sniffer,
         route_override,
     } = spec;
-    // Capture the generation before any await, including sniffing and DNS.
-    // A refresh must cancel establishment, not just a connected relay.
-    let mut flush = tunnel.inner().udp_flush_watch();
+    // The watch belongs to the admission generation even if the flow was
+    // scheduled after a flush. Do not sniff, resolve or dial old traffic.
+    if flush.is_flushed() {
+        return Ok(());
+    }
     let mut metadata = Metadata {
         network: Network::Udp,
         conn_type: ConnType::Tun,
@@ -668,38 +679,31 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         drop_held(&held);
         return Err("unmapped fake-ip destination".into());
     }
-    // UDP keeps eager destination resolution: the outbound
-    // packet API below needs a resolved dst_ip regardless of what the rules
-    // demand — including after a fake-IP was rewritten back to a hostname.
-    let probe_target = tokio::select! {
+    // Resolve static hosts against the same generation as rule matching.
+    let hosts_override = tokio::select! {
         biased;
         () = flush.flushed() => {
             drop_held(&held);
-            // A flush between pre_resolve and resolve_udp_dst can leave
-            // metadata half-resolved; it is never read after this return.
             return Ok(());
         }
-        target = inner.prepare_udp_route(&routing, &mut metadata) => target,
+        result = crate::udp_route::resolve_hosts_override(&routing.resolver, &mut metadata) => result,
     };
-    // Non-hijacked client traffic follows the same policy on every port.
-    // A `resolve_udp_dst` probe already produced the committed decision —
-    // use it so the direct-nameserver verdict and the route agree
-    // (issue #974).
-    let resolve = async {
-        match probe_target {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
+    let hosts_override = match hosts_override {
+        Ok(overridden) => overridden,
+        Err(e) => {
+            drop_held(&held);
+            return Err(e.to_string());
         }
     };
+    // Like TCP, resolve the name only if the rule scan needs an IP.
     let target = tokio::select! {
         biased;
         () = flush.flushed() => {
             drop_held(&held);
             return Ok(());
         }
-        target = resolve => target,
+        target = inner.resolve_proxy_lazy_on(&routing, &mut metadata) => target,
     };
-    drop(routing);
     let Some(target) = target else {
         drop_held(&held);
         return Err(format!(
@@ -708,24 +712,6 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         ));
     };
     let proxy = &target.adapter;
-    // A `type: dns` leaf never contacts the destination — its conn only
-    // echoes this addr back as the reply source, so mandatory
-    // pre-resolution must not gate it (a fake-IP dst rewritten to an
-    // unresolvable host would die before routing) and the flow's ORIGINAL
-    // dst is what gets stamped (issue #974 review). Transports keep
-    // requiring `dst_ip` — they actually dial it.
-    let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
-        metadata.dns_udp_dst(Some(dst))
-    } else {
-        let Some(dst_ip) = metadata.dst_ip else {
-            drop_held(&held);
-            return Err(format!(
-                "dst_ip not resolved for {}",
-                metadata.remote_address()
-            ));
-        };
-        SocketAddr::new(dst_ip, metadata.dst_port)
-    };
     info!(
         "UDP {} --> {} match {} using {}",
         src,
@@ -743,10 +729,13 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = inner.dial_routed_udp(&target, &metadata) => result,
+        result = crate::udp_route::dial(inner, &routing.resolver, &target, &mut metadata, Some(dst), hosts_override) => result,
     };
-    let conn: std::sync::Arc<dyn meow_common::ProxyPacketConn> = match dialed {
-        Ok(conn) => std::sync::Arc::from(conn),
+    let (conn, dst_addr) = match dialed {
+        Ok((conn, dst_addr)) => (
+            Arc::<dyn meow_common::ProxyPacketConn>::from(conn),
+            dst_addr,
+        ),
         Err(e) => {
             drop_held(&held);
             return Err(format!("dial_udp via {}: {e}", proxy.name()));
@@ -756,6 +745,12 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     // only — a long-lived flow must not keep its dial-time generation
     // alive across config reloads.
     drop(target);
+    drop(routing);
+    if flush.is_flushed() {
+        drop_held(&held);
+        let _ = conn.close();
+        return Ok(());
+    }
 
     // Upstream replies are pumped by a dedicated reader task holding one
     // persistent buffer: reads are never cancelled, so a stream-framed
@@ -814,6 +809,9 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                         data.len()
                     ));
                 }
+                Err(e) if e.is_per_packet_payload_budget() => {
+                    debug!("tun UDP flow to {dst_addr}: dropping oversized datagram: {e}");
+                }
                 Err(e) => {
                     break 'flow Err(format!("upstream write {dst_addr}: {e}"));
                 }
@@ -846,6 +844,9 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                                     "upstream write {dst_addr}: short write {n}/{}",
                                     data.len()
                                 ));
+                            }
+                            Err(e) if e.is_per_packet_payload_budget() => {
+                                debug!("tun UDP flow to {dst_addr}: dropping oversized datagram: {e}");
                             }
                             Err(e) => {
                                 break Err(format!("upstream write {dst_addr}: {e}"));
@@ -1158,6 +1159,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tun_fake_ip_udp_uses_hostname_and_keeps_original_flows() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            assert_no_dns_query, route_fixture, HOST, PORT, TIMEOUT,
+        };
+        use meow_proxy::dialer::UdpTarget;
+        use meow_rules::final_rule::FinalRule;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+
+        let (tunnel, dns, mut writes) = route_fixture(true, true).await;
+        let resolver = tunnel.resolver();
+        let v4 = SocketAddr::new(resolver.lookup_ipv4(HOST).await.unwrap(), PORT);
+        let v6 = SocketAddr::new(resolver.lookup_ipv6(HOST).await.unwrap(), PORT);
+        let client = "192.0.2.10:40000".parse().unwrap();
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(run_udp(
+            tunnel.clone(),
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            Arc::clone(&gauge),
+            None,
+            None,
+        ));
+
+        for (dst, payload) in [(v4, b"v4"), (v6, b"v6")] {
+            tx.send((payload.to_vec(), client, dst)).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+                Some(("first", UdpTarget::named(HOST, PORT)))
+            );
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
+                Some((payload.to_vec(), dst, client))
+            );
+        }
+        assert_eq!(gauge.load(Ordering::Relaxed), 2);
+
+        tunnel.update_rules(vec![Box::new(FinalRule::new("second"))]);
+        tx.send((b"existing".to_vec(), client, v4)).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::named(HOST, PORT)))
+        );
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
+            Some((b"existing".to_vec(), v4, client))
+        );
+        assert_eq!(gauge.load(Ordering::Relaxed), 2);
+        assert_no_dns_query(&dns);
+        drop(tx);
+        tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    /// TUN uses the same hosts-override path as the socket listeners: a
+    /// static hosts answer becomes the literal wire target without paying a
+    /// DNS query. The flow enters through a fake-range address whose reverse
+    /// mapping restores the original name before the hosts pre-scan.
+    #[tokio::test]
+    async fn tun_named_udp_honors_static_hosts_without_dns() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            assert_no_dns_query, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
+        };
+        use meow_proxy::dialer::UdpTarget;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:
+  lazy.example: pinned.example
+  pinned.example: ['2001:db8::1', '127.0.0.2']
+",
+        )
+        .await;
+        let claimed = SocketAddr::from(([198, 18, 0, 10], PORT));
+        tunnel
+            .resolver()
+            .restore_reverse_cache([meow_dns::cache::ReverseSnapshotEntry {
+                ip: claimed.ip(),
+                domain: HOST.into(),
+                remaining: Duration::from_secs(60),
+            }]);
+        let client = "192.0.2.10:40000".parse().unwrap();
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let sniffer = Arc::new(crate::sniffer::SnifferRuntime::new(
+            meow_common::sniffer::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            },
+        ));
+        let task = tokio::spawn(run_udp(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            gauge,
+            Some(sniffer),
+            None,
+        ));
+        tx.send((b"hosts".to_vec(), client, claimed)).await.unwrap();
+        let dst = SocketAddr::from(([127, 0, 0, 2], PORT));
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::Addr(dst)))
+        );
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
+            Some((b"hosts".to_vec(), claimed, client))
+        );
+        assert_no_dns_query(&dns);
+        drop(tx);
+        tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    /// A hosts alias whose terminal name does not resolve is authoritative:
+    /// the TUN flow dies instead of falling back to the overridden alias.
+    #[tokio::test]
+    async fn tun_named_udp_hosts_alias_nxdomain_fails_closed() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            dns_nxdomain, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:
+  lazy.example: missing.example
+",
+        )
+        .await;
+        let claimed = SocketAddr::from(([198, 18, 0, 10], PORT));
+        tunnel
+            .resolver()
+            .restore_reverse_cache([meow_dns::cache::ReverseSnapshotEntry {
+                ip: claimed.ip(),
+                domain: HOST.into(),
+                remaining: Duration::from_secs(60),
+            }]);
+        let client = "192.0.2.10:40000".parse().unwrap();
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let sniffer = Arc::new(crate::sniffer::SnifferRuntime::new(
+            meow_common::sniffer::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            },
+        ));
+        let task = tokio::spawn(run_udp(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            gauge,
+            Some(sniffer),
+            None,
+        ));
+        tx.send((b"missing".to_vec(), client, claimed))
+            .await
+            .unwrap();
+        assert_eq!(dns_nxdomain(&dns).await, "missing.example");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), writes.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not reach the outbound"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not produce a TUN reply"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn udp_port_53_obeys_reject_rule_without_hijack() {
         let tunnel = crate::test_rule_tunnel();
         for port in [53, 5353] {
@@ -1166,6 +1361,7 @@ mod tests {
             let result = super::relay_flow(
                 &tunnel,
                 super::FlowSpec {
+                    flush: tunnel.inner().udp_flush_watch(),
                     rx,
                     reply_tx,
                     key: (
@@ -1371,6 +1567,7 @@ mod cleanup_tests {
         let (tx, rx) = mpsc::channel(1);
         let (reply_tx, _reply_rx) = mpsc::channel(1);
         let spec = FlowSpec {
+            flush: tunnel.inner().udp_flush_watch(),
             rx,
             reply_tx,
             key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into()),
@@ -1619,6 +1816,14 @@ mod cleanup_tests {
         let fake = resolver.lookup_ipv4("pending.example").await.unwrap();
         let (tunnel, mut spec, _tx, probe) = fixture();
         tunnel.set_resolver(resolver, true);
+        // Put an IP rule before the catch-all so the lazy scan reaches DNS.
+        tunnel.update_rules(vec![
+            Box::new(
+                meow_rules::ipcidr::IpCidrRule::new("203.0.113.0/24", "REJECT", false, false)
+                    .unwrap(),
+            ),
+            Box::new(meow_rules::final_rule::FinalRule::new("cleanup-fixture")),
+        ]);
         spec.key.1.set_ip(fake);
         let worker_tunnel = tunnel.clone();
         let mut task = tokio::spawn(async move { relay_flow(&worker_tunnel, spec).await });
@@ -1695,6 +1900,59 @@ mod cleanup_tests {
             "UDP loop stopped but its blocked flow retained the connection"
         );
         assert!(probe.read_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flush_before_first_flow_poll_cancels_admitted_datagram() {
+        let (tunnel, spec, _keepalive, probe) = fixture();
+        probe.stall_dial.store(true, Ordering::SeqCst);
+        let (tx, incoming) = mpsc::channel(1);
+        let (replies, _reply_rx) = mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        tx.try_send((vec![1], spec.key.0, spec.key.1)).unwrap();
+
+        let owner = run_udp(
+            tunnel.clone(),
+            UdpIo::Direct { incoming, replies },
+            false,
+            Duration::from_secs(60),
+            "tun".into(),
+            TunNets {
+                v4: "198.18.0.1/30".parse().unwrap(),
+                v6: None,
+                nat: None,
+            },
+            Arc::clone(&gauge),
+            None,
+            None,
+        );
+        tokio::pin!(owner);
+        // Drive admission without yielding to the freshly spawned flow.
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(owner.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        tunnel.close_all_udp_sessions();
+
+        // The owner must reap the queued flow without dialing the outbound.
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = &mut owner => panic!("owner exited with ingress open"),
+                () = probe.dialing.notified() => panic!("flushed datagram dialed an outbound"),
+                () = async {
+                    while gauge.load(Ordering::Relaxed) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {},
+            }
+        })
+        .await;
+        result.expect("flushed flow was not reaped");
+        drop(tx);
+        owner.await;
     }
 
     #[tokio::test]

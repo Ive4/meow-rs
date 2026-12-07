@@ -82,6 +82,12 @@ fn validate_for_platform(document: &Value, mobile: bool) -> protocol::Result<Val
                 ) || proxy_names.contains(name)
             })
             .map_err(|_| invalid(&path, "unsupported or invalid resolver URL"))?;
+            if matches!(entry.url, meow_dns::NameServerUrl::System) {
+                return Err(invalid(
+                    &path,
+                    "system DNS requires the mobile network resolver list",
+                ));
+            }
             Ok(entry)
         })
         .collect::<protocol::Result<Vec<_>>>()?;
@@ -174,8 +180,10 @@ mod tests {
 
     #[test]
     fn mobile_system_dns_validation_rewrites_only_a_copy_and_empty_network_fails_closed() {
-        let document =
-            json!({"dns":{"direct-nameserver":["system"],"direct-nameserver-follow-policy":true}});
+        let document = json!({
+            "dns":{"direct-nameserver":["system"],"direct-nameserver-follow-policy":true},
+            "profile-modules":[{"name":"override","dns":{"direct-nameserver":["dhcp://system"]}}]
+        });
         let original = document.clone();
         crate::mobile::set_system_dns("192.0.2.53,2001:db8::53");
         let parsed = validate_for_platform(&document, true).unwrap();
@@ -186,6 +194,12 @@ mod tests {
         );
         assert!(
             matches!(&parsed.nameservers[1].url, meow_dns::NameServerUrl::Udp { addr:meow_dns::HostOrIp::Ip(ip), .. } if ip.is_ipv6())
+        );
+        let mut effective = document.clone();
+        crate::mobile::patch_system_dns(&mut effective);
+        assert_eq!(
+            effective["profile-modules"][0]["dns"]["direct-nameserver"],
+            json!(["udp://192.0.2.53:53", "udp://[2001:db8::53]:53"])
         );
         crate::mobile::set_system_dns("");
         let empty = validate_for_platform(&document, true).unwrap();
