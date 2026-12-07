@@ -1133,6 +1133,7 @@ impl TunnelInner {
             || metadata.conn_type != meow_common::ConnType::Tun
             || metadata.is_internal()
             || !metadata.special_rules().is_empty()
+            || cfg!(target_env = "ohos")
             || !meow_common::process_lookup::PROCESS_LOOKUP_SUPPORTED
         {
             return None;
@@ -5075,16 +5076,17 @@ rules:
         tunnel
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     #[tokio::test]
     async fn managed_app_lookup_does_not_activate_subscription_process_rules() {
         let raw = serde_saphyr::from_str(
             r#"
 find-process-mode: off
-proxies:
-  - {name: APP, type: direct}
 local-application-rules:
-  - 'AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:^/opt/应用, Suite/stub-owner$))),APP'
+  - 'AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:^/opt/应用, Suite/stub-owner$))),REJECT'
 rule-providers:
   owned:
     type: inline
@@ -5144,7 +5146,7 @@ rules:
         selected.path = "/opt/应用, Suite/stub-owner".into();
         let calls = counting_hook(&tunnel, Some(selected));
         for (conn_type, expected) in [
-            (meow_common::ConnType::Tun, "APP"),
+            (meow_common::ConnType::Tun, "REJECT"),
             (meow_common::ConnType::Http, "DIRECT"),
             (meow_common::ConnType::Socks5, "DIRECT"),
         ] {
