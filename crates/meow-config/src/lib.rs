@@ -3502,8 +3502,8 @@ fn reject_declared_group_cycles(raw_groups: &[raw::RawProxyGroup]) -> Result<(),
 /// holding every registry entry — modelling declared membership before the
 /// build would miss both.
 ///
-/// Conservative over-approximations, all fail-closed: `include-all-proxies`
-/// expands to the successfully parsed top-level `proxies:` entries; relay
+/// Conservative over-approximations, all fail-closed: the static expansion
+/// considers the successfully parsed top-level `proxies:` entries; relay
 /// members are all
 /// treated as reachable heads (only the first member's dialer can actually
 /// fire); provider-slot members (`use:` / `include-all`) are dead ends —
@@ -3522,25 +3522,30 @@ fn reject_group_membership_cycles(
     }
     let mut members_of: HashMap<&str, Vec<&str>> = HashMap::new();
     for group in raw_groups {
-        if !proxies.contains_key(group.name.as_str()) {
-            // Never built — its entry is absent, so it contributes no
-            // membership edges at runtime.
+        if !proxies.contains_key(group.name.as_str())
+            || (global_auto_created && group.name == "GLOBAL")
+        {
+            // This declaration never built, so it supplies no runtime edges.
             continue;
         }
+        let static_filter =
+            proxy_parser::StaticGroupFilter::from_group(group).map_err(anyhow::Error::msg)?;
         let mut members: Vec<&str> = group
             .proxies
             .as_deref()
             .unwrap_or(&[])
             .iter()
             .map(String::as_str)
-            .filter(|m| proxies.contains_key(*m))
+            .filter(|m| proxies.contains_key(*m) && static_filter.keep_explicit(m))
             .collect();
-        if group.include_all_proxies.unwrap_or(false) {
+        if static_filter.expand {
             members.extend(
                 include_all_proxy_names
                     .iter()
-                    .filter(|name| proxies.contains_key(name.as_str()))
-                    .map(SmolStr::as_str),
+                    .map(SmolStr::as_str)
+                    .filter(|name| {
+                        proxies.contains_key(*name) && static_filter.keep_expanded(name)
+                    }),
             );
         }
         members_of
@@ -3549,13 +3554,8 @@ fn reject_group_membership_cycles(
             .extend(members);
     }
     if global_auto_created {
-        // `or_default().extend` also covers the corner where a GLOBAL
-        // group was declared but failed to build: its declared members
-        // merged with this all-registry list. Those phantom edges are
-        // safe — they can only point at the filtered built-ins
-        // (PASS/REJECT-DROP/COMPATIBLE), which are dead ends in this
-        // graph (built-ins are never dialer sources and have no
-        // members), so the merge cannot produce a false-positive cycle.
+        // A declared GLOBAL that failed to build is replaced by the
+        // generated selector, including when its filter failed to compile.
         members_of
             .entry("GLOBAL")
             .or_default()
@@ -4054,10 +4054,8 @@ fn parse_dialered_leaf(
     }
 }
 
-/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`
-/// (`proxy.name()` only as fallback — `DirectAdapter::name()` is hardcoded to
-/// "DIRECT" and would overwrite the built-in, hiding a user-named direct proxy
-/// from groups). `static_proxy_names` collects the same keys so the caller can
+/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`.
+/// `static_proxy_names` collects the same keys so the caller can
 /// distinguish static leaves from group/provider members when modelling
 /// `include-all-proxies` and membership cycles. Factored out of
 /// `build_proxy_layer` so the key derivation lives in exactly one place.
@@ -9518,7 +9516,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
     let strict = raw.strict.unwrap_or(false);
     let mut resolvable: std::collections::HashSet<&str> =
         BUILTIN_ADAPTER_NAMES.iter().copied().collect();
-    let mut landed_leaves = 0usize;
+    let mut landed_leaves = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for block in raw.proxies.as_deref().unwrap_or(&[]) {
         // Same determination the leaf pass applies: a name that can never
@@ -9535,7 +9533,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
         // the built map's slot exactly like a live adapter.
         if declared_leaf_binding(n, raw).is_some() {
             resolvable.insert(n);
-            landed_leaves += 1;
+            landed_leaves.push(n);
         }
     }
     // Only a provider that would construct supplies member slots —
@@ -9582,7 +9580,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
                 still.push(g);
                 continue;
             }
-            if declared_group_would_land(g, &resolvable, &providers, landed_leaves, strict) {
+            if declared_group_would_land(g, &resolvable, &providers, &landed_leaves, strict) {
                 landed.insert(g.name.as_str());
                 resolvable.insert(g.name.as_str());
                 progress = true;
@@ -9595,7 +9593,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
         }
         if !progress {
             for g in &still {
-                if declared_group_would_land(g, &resolvable, &providers, landed_leaves, strict) {
+                if declared_group_would_land(g, &resolvable, &providers, &landed_leaves, strict) {
                     landed.insert(g.name.as_str());
                     resolvable.insert(g.name.as_str());
                 }
@@ -9646,7 +9644,7 @@ fn declared_group_would_land(
     g: &raw::RawProxyGroup,
     resolvable: &std::collections::HashSet<&str>,
     providers: &std::collections::HashSet<&str>,
-    landed_leaves: usize,
+    landed_leaves: &[&str],
     strict: bool,
 ) -> bool {
     if !declared_group_type_buildable(&g.group_type) {
@@ -9656,6 +9654,9 @@ fn declared_group_would_land(
     if crate::proxy_provider::GroupFilter::from_raw_group(g).is_err() {
         return false;
     }
+    let Ok(static_filter) = proxy_parser::StaticGroupFilter::from_group(g) else {
+        return false;
+    };
     let is_relay = g.group_type == "relay";
     let proxy_names = g.proxies.as_deref().unwrap_or(&[]);
     // `parse_proxy_group_inner` consults `use:` only when include-all
@@ -9683,10 +9684,13 @@ fn declared_group_would_land(
     }
     let mut members = proxy_names
         .iter()
-        .filter(|n| resolvable.contains(n.as_str()))
+        .filter(|n| resolvable.contains(n.as_str()) && static_filter.keep_explicit(n))
         .count();
-    if g.include_all_proxies.unwrap_or(false) {
-        members += landed_leaves;
+    if static_filter.expand {
+        members += landed_leaves
+            .iter()
+            .filter(|name| static_filter.keep_expanded(name))
+            .count();
     }
     // Provider slots never supply relay members — a `use:` there is
     // inert (issue #533) — so they count only for the other types.
@@ -12262,18 +12266,50 @@ mod dialer_proxy_tests {
         );
     }
 
-    /// `include-all-proxies` expands to every top-level proxy — same self-route.
+    /// Both static expansion switches can close a dialer cycle. The
+    /// expanded name filter can keep the dialer source out of that cycle.
     #[test]
-    fn include_all_proxies_group_is_a_config_error() {
-        let mut proxies = registry(&["A", "B"]);
-        let mut g = raw_group("G", &[]);
-        g.include_all_proxies = Some(true);
-        let err = apply_chains_with_groups(&mut proxies, &[raw_proxy("A", Some("G"))], &[g])
-            .expect_err("an include-all-proxies dialer must be rejected");
-        assert!(
-            err.to_string().contains("through group membership"),
-            "unexpected: {err}"
-        );
+    fn include_all_group_dialer_cycle_respects_static_filter() {
+        for flag in ["include-all", "include-all-proxies"] {
+            let raw = |filter| {
+                parse_raw_yaml(&format!(
+                    "strict: true\nproxies:\n\
+                       - {{name: A, type: http, server: 127.0.0.1, port: 12345, dialer-proxy: G}}\n\
+                       - {{name: B, type: direct}}\n\
+                     proxy-groups:\n\
+                       - {{name: G, type: select, {flag}: true{filter}}}\n"
+                ))
+                .unwrap()
+            };
+            let err = rebuild_from_raw(&raw(""))
+                .err()
+                .expect("static expansion into the dialer source must be rejected");
+            assert!(
+                err.to_string().contains("through group membership"),
+                "unexpected: {err}"
+            );
+            let config = rebuild_from_raw(&raw(", filter: '^B$'")).unwrap();
+            assert_eq!(config.proxies["G"].members().unwrap(), ["B"]);
+        }
+    }
+
+    #[test]
+    fn declared_group_admission_uses_filtered_static_expansion() {
+        let raw = |filter| {
+            parse_raw_yaml(&format!(
+                "proxies: [{{name: node, type: direct}}]\n\
+                 proxy-groups: [{{name: G, type: select, include-all: true, filter: {filter}}}]\n"
+            ))
+            .unwrap()
+        };
+        for (filter, expected) in [("'^node$'", true), ("'^missing$'", false)] {
+            let raw = raw(filter);
+            assert_eq!(declared_group_lands("G", &raw, None), expected);
+            assert_eq!(
+                rebuild_from_raw(&raw).unwrap().proxies.contains_key("G"),
+                expected
+            );
+        }
     }
 
     /// A group-valued dialer that cannot reach back to its source is fine.

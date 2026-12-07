@@ -85,6 +85,7 @@ fn required_port(
 /// Wraps a ProxyAdapter to implement the full Proxy trait
 pub struct WrappedProxy {
     adapter: Box<dyn ProxyAdapter>,
+    declared_name: Option<SmolStr>,
     route_node: Option<AppRouteNode>,
     route_dialer: Option<DialerTarget>,
     route_transport: Option<Box<ChainedRouteTransport>>,
@@ -113,6 +114,7 @@ impl WrappedProxy {
     pub fn new(adapter: Box<dyn ProxyAdapter>) -> Self {
         Self {
             adapter,
+            declared_name: None,
             route_node: None,
             route_dialer: None,
             route_transport: None,
@@ -127,6 +129,11 @@ impl WrappedProxy {
             available: false,
             ..Self::new(adapter)
         }
+    }
+
+    fn with_declared_name(mut self, name: &str) -> Self {
+        self.declared_name = Some(SmolStr::new(name));
+        self
     }
 
     fn with_app_route_source(
@@ -235,7 +242,9 @@ impl WrappedProxy {
 #[async_trait]
 impl ProxyAdapter for WrappedProxy {
     fn name(&self) -> &str {
-        self.adapter.name()
+        self.declared_name
+            .as_deref()
+            .unwrap_or_else(|| self.adapter.name())
     }
     fn adapter_type(&self) -> AdapterType {
         self.adapter.adapter_type()
@@ -816,6 +825,7 @@ pub(crate) fn parse_static_proxy(
             let adapter = parse_direct(name, config, ipv6, Some(slot))?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
+                    .with_declared_name(name)
                     .with_node_dialer_opts(parse_node_dialer_opts(config, name)?),
             ))
         }
@@ -1528,7 +1538,16 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
-    let adapter = parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
+    let mut adapter =
+        parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
+    if adapter.adapter_type() == AdapterType::Direct {
+        // The adapter itself names the built-in DIRECT. A static leaf has
+        // its own registry name for filtering and selecting group members.
+        let name = config["name"]
+            .as_str()
+            .expect("proxy parser validated name");
+        adapter = adapter.with_declared_name(name);
+    }
     Ok(Arc::new(adapter.with_app_route_source(
         config,
         ipv6,
@@ -6572,6 +6591,55 @@ pub fn parse_proxy_group_lenient_with_store(
     )
 }
 
+/// Filters the static part of groups that expand the top-level proxy list.
+/// The positive filter applies only to expanded names. The exclusion also
+/// applies to explicit names, matching mihomo's later aggregate exclusion.
+pub(super) struct StaticGroupFilter {
+    pub(super) expand: bool,
+    filter: Option<fancy_regex::Regex>,
+    exclude: Option<fancy_regex::Regex>,
+}
+
+impl StaticGroupFilter {
+    pub(super) fn from_group(
+        config: &crate::raw::RawProxyGroup,
+    ) -> std::result::Result<Self, String> {
+        // Relay has its own fixed-chain semantics. Only its existing
+        // include-all-proxies expansion contributes hops.
+        let relay = config.group_type == "relay";
+        let expand = config.include_all_proxies.unwrap_or(false)
+            || (!relay && config.include_all.unwrap_or(false));
+        let compile = |value: Option<&str>, field: &str| {
+            value
+                .filter(|value| expand && !relay && !value.is_empty())
+                .map(fancy_regex::Regex::new)
+                .transpose()
+                .map_err(|err| format!("group '{}': {field} regex error: {err}", config.name))
+        };
+        Ok(Self {
+            expand,
+            filter: compile(config.filter.as_deref(), "filter")?,
+            exclude: compile(config.exclude_filter.as_deref(), "exclude-filter")?,
+        })
+    }
+
+    pub(super) fn keep_explicit(&self, name: &str) -> bool {
+        !self
+            .exclude
+            .as_ref()
+            .is_some_and(|re| re.is_match(name).unwrap_or(false))
+    }
+
+    pub(super) fn keep_expanded(&self, name: &str) -> bool {
+        self.expand
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|re| re.is_match(name).unwrap_or(false))
+            && self.keep_explicit(name)
+    }
+}
+
 fn parse_proxy_group_inner(
     config: &crate::raw::RawProxyGroup,
     existing_proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -6583,20 +6651,23 @@ fn parse_proxy_group_inner(
     if config.group_type == "app-route" {
         return parse_app_route(config, existing_proxies, strict);
     }
-    let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
-
-    // Match mihomo: include only top-level `proxies:` entries, not built-ins
-    // or proxy groups that happen to have entered the registry already.
-    if config.include_all_proxies.unwrap_or(false) {
-        for p in include_all_proxies {
-            proxies.push(Arc::clone(p));
-        }
+    let static_filter = StaticGroupFilter::from_group(config)?;
+    let mut expanded = Vec::new();
+    if static_filter.expand {
+        expanded.extend(
+            include_all_proxies
+                .iter()
+                .filter(|proxy| static_filter.keep_expanded(proxy.name()))
+                .map(Arc::clone),
+        );
     }
+    let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
 
     let proxy_names = config.proxies.as_deref().unwrap_or(&[]);
     for name in proxy_names {
         match existing_proxies.get(name.as_str()) {
-            Some(proxy) => proxies.push(Arc::clone(proxy)),
+            Some(proxy) if static_filter.keep_explicit(name) => proxies.push(Arc::clone(proxy)),
+            Some(_) => {}
             None if strict => {
                 return Err(format!(
                     "group '{}' references unknown proxy '{}'",
@@ -6612,10 +6683,16 @@ fn parse_proxy_group_inner(
             }
         }
     }
+    // Mihomo places explicit names before the sorted expansion and preserves
+    // repeats. Relay keeps the existing expansion-first chain order.
+    if config.group_type == "relay" {
+        expanded.append(&mut proxies);
+        proxies = expanded;
+    } else {
+        proxies.append(&mut expanded);
+    }
 
-    // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
-    // provider-sourced members only, mirroring mihomo (static `proxies:`
-    // members bypass it — upstream never filters compatible providers).
+    // Provider slots keep their own live, group-filtered member views.
     let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
         .map_err(|e| format!("group '{}': {e}", config.name))?;
     let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
@@ -6940,8 +7017,7 @@ fn provider_member_fields(config: &crate::raw::RawProxyGroup) -> [(&'static str,
 /// Warn-once for each provider-member field present on a group type that
 /// never consumes provider slots (currently only `relay` — upstream
 /// `NewRelay` takes providers; `RelayGroup` here is static-only).
-/// `filter`/`exclude-*` act on provider members only on every group type,
-/// so they are inert wherever no provider can supply members.
+/// Relay's fixed chain bypasses the membership filters.
 fn warn_dropped_provider_fields(group_type: &str, name: &str, config: &crate::raw::RawProxyGroup) {
     for (field, present) in provider_member_fields(config) {
         if present {
@@ -8538,9 +8614,11 @@ tls: true
     }
 
     #[test]
-    fn parse_direct_without_dns_ok() {
+    fn parse_direct_without_dns_keeps_its_declared_name() {
         let cfg = direct_config("name: my-direct\ntype: direct\n");
-        assert!(parse_proxy(&cfg).is_ok());
+        let proxy = parse_proxy(&cfg).unwrap();
+        assert_eq!(proxy.adapter_type(), AdapterType::Direct);
+        assert_eq!(proxy.name(), "my-direct");
     }
 
     #[test]
@@ -9953,8 +10031,7 @@ tls: true
         );
     }
 
-    // `include-all-providers` is the upstream providers-only alias — wired
-    // identically to `include-all` (ours never pulls statics).
+    // `include-all-providers` enables only the provider expansion.
     #[cfg(feature = "ss")]
     #[tokio::test]
     async fn load_balance_include_all_providers_alias_wires_slots() {
