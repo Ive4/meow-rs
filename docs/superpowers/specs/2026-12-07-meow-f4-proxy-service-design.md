@@ -1,12 +1,12 @@
 # meow-rs 0.30.0-f4 代理服务基座设计
 
-状态为待确认。本文覆盖 f4 的发布范围和后续兼容任务队列。
+内置面板的默认行为已确认。f4 的实现范围待用户从下列需求中选择。
 
 ## 目标
 
-Clash of Rust 负责桌面界面、TUI、订阅编辑及操作反馈。meow-rs 负责代理进程的运行、配置校验和应用、策略选择、DNS、流量转发、TUN 和供客户端使用的控制接口。Clash of Rust 可以换用同一份经过验收的 Core 制品，通过现有 GUI、TUI 和命令行操作真实流量。
+meow-rs 负责代理进程的运行、配置校验和应用、策略选择、DNS、流量转发、TUN 和供客户端使用的控制接口。默认构建继续提供内置网页面板 `/ui`，支持指定 `external-ui` 目录。Clash of Rust 通过同一控制接口提供桌面界面、TUI、订阅编辑及操作反馈。
 
-f4 优先解决配置看似成功却丢失策略组、更新返回成功却没有应用、代理进程正常响应但数据路径尚未就绪这三类问题。同时把网页资源的分发和展示交给客户端。
+需求清单覆盖之前实测的配置和控制接口差异，以及由源码确认的平台、协议和构建缺口。网页面板沿用当前默认行为，作为控制器回归场景。
 
 ## 基线和约束
 
@@ -16,46 +16,49 @@ f4 优先解决配置看似成功却丢失策略组、更新返回成功却没�
 - 构建和验证采用 Rust 1.100.1。f4 发布门槛为 Windows x64 GNU 和 Linux x64 GNU 运行测试。Linux 可以使用隔离 WSL，Windows 使用隔离来宾。涉及系统代理、路由和 DNS 的测试在隔离环境执行。其它架构有结果时分别记录原生、模拟器或交叉构建证据。
 - 每项完成目标测试、受影响回归和评审后独立本地提交。任务记录包含命令、结果、Git SHA 和下一项。当前项的门槛未通过时留在该项排查。Mac 实机条件未就绪时，延续已经确认的 macOS 专项验收延期安排。
 
-## 实施顺序的取舍
+## 可单独选择的需求
 
-**推荐从现有服务的可用性开始。** 先锁定 Clash of Rust 的真实请求和流量结果，再开展无网页制品、配置兼容、热更新、DNS 和运行恢复。可以较早用已有节点验收 f4，新增协议仍按各自的对端和平台条件单独验收。
+编号用于选择范围。选择后再按依赖安排实施顺序。
 
-**协议覆盖优先也是可行的。** 先实现高频的新出站和入站，特定订阅会较早可用。配置加载和控制接口差异会留到后续任务，共用客户端的验证要等接口和数据路径稳定。适合已经明确依赖某种 f3 无法连接的协议的部署。
-
-本文以第一条路线作为提案。下文将所有已经识别的差异列入队列，f4 的建议门槛集中在现有服务可用性。
-
-## 建议纳入 f4
-
-| 顺序 | 独立交付 | 验收边界 |
+| 编号 | 需求 | 当前影响与验收边界 |
 | --- | --- | --- |
-| 1 | Clash of Rust 与当前 Core 的合同基线 | 使用锁定制品和受控对端，记录 `/version`、配置读写、策略组选择、连接和日志观察以及 TCP、UDP 转发。已支持场景要跑通，已知差异要复现并关联后续修复任务。复用客户端已有集成入口。进程就绪同时核对配置、预期策略组和实际数据路径。退出 TUI 后可继续查询和转发。 |
-| 2 | 默认代理服务制品去掉网页面板 | 默认构建移除内置网页资源、`/ui` 服务和面板下载入口。已有 `external-ui*` 字段给出迁移提示。外部控制 API 的认证、启动和 GUI/TUI 使用合同通过前一项回归。 |
-| 3 | 托管进程的配置来源限制 | 从 f3 补丁中提取可复用的配置来源契约，验证内联配置可应用，越界的文件读取请求被拒绝，旧配置继续服务。GeoData 路径、外部插件和宿主退出处理各自留作独立任务。 |
-| 4 | `include-all` 和成员来源 | 静态节点与 provider 成员按 Mihomo 语义加入。`include-all-providers` 和 `include-all-proxies` 保留独立用途。覆盖重名、过滤、成员消失和热更新后的实际分流，并与 Clash of Rust 的受保护自动选组回归一起检查。 |
-| 5 | `proxy-providers.type: inline` | 加载内联节点、筛选与关联策略组。profile 加载和真实拨号覆盖有效节点。被规则使用的组缺失或节点错误时给出明确结果，事务测试检查原运行配置和策略选择。 |
-| 6 | `PUT /configs` 入参兼容 | 使用现有配置事务接入 Mihomo 的原始 YAML，以及有持久配置来源时的空请求重载。Clash of Rust 已使用的 Base64 输入继续可用。验证文档损坏、无来源和托管权限限制。 |
-| 7 | `PATCH /configs` 的运行结果 | 接通 `port`、`socks-port` 和 `mixed-port`，回归客户端使用的 `mode` 和 `tun.enable`。覆盖端口占用、候选生效、当前连接和失败回滚。显式变更需重启的字段时整体返回可读错误，保留已支持的只读字段回显兼容。成功后通过查询和真实监听验收。 |
-| 8 | DNS Fake-IP 规则模式 | 支持 `fake-ip-filter-mode: rule`，验证顺序、真实 IP 与 Fake-IP、A/AAAA 和配置重载。用同一受控解析数据对照 Mihomo。 |
-| 9 | 嗅探排除与按协议覆盖 | 实现源地址和目的地址排除，以及按协议设置目的覆盖。测试覆盖绕过和命中、原域名与嗅探域名的可观测结果。 |
-| 10 | 托管 Linux TUN 的 DNS 恢复 | 从下游补丁复现已有部署的分链路 DNS 变更，验证应用、应用失败和正常退出后的恢复。系统接口变化和其它平台的 TUN 恢复按独立任务处理。前面已经通过的场景用于受本项改动影响的回归，macOS 保持原有独立验收安排。 |
-| 11 | 版本与发布前本地验收 | 递增维护号 `3 → 4` 后构建 Windows x64 GNU 和 Linux x64 GNU 的独立服务制品，并用同一源码构建 Clash of Rust 托管制品。两类制品分别完成配置应用和受控 TCP/UDP 冒烟，托管制品再跑实际接入。记录构建特性、下游补丁、源提交和制品摘要。核对 CLI、Core 和 `/version` 输出 `0.30.0-f4`，通过后单独提交维护号。 |
+| 1 | 策略组 `include-all` | 实测仅有静态节点的策略组从 `/proxies` 消失。对照 Mihomo 的静态节点与 provider 成员合并规则，以查询和实际分流验收，覆盖过滤、重名和刷新。 |
+| 2 | 内联代理 provider | 实测 `proxy-providers.type: inline` 配置通过 `-t`，provider 被跳过，依赖它的组无法建立。验证加载、筛选、拨号和错误候选回滚。 |
+| 3 | `PUT /configs` 输入兼容 | 实测 Mihomo 的原始 YAML 和空请求重载在 meow-rs 返回 400。增加等价入口，保留 Clash of Rust 已使用的 Base64 输入。有持久配置来源时才执行空请求重载，继承当前模式的文件访问限制。 |
+| 4 | `PATCH /configs` 端口热更 | 实测修改 `mixed-port` 返回 204，端口未变。覆盖 HTTP、SOCKS5 和 Mixed 监听，验证端口占用回滚，以及 `mode`、`tun.enable` 的既有调用。显式变更需重启的字段时拒绝整份更新并说明原因。 |
+| 5 | 托管进程的配置来源限制 | 从 Clash of Rust f3 补丁中提取已核实的通用配置来源契约。验证允许的内联变更、生效结果和不允许的文件访问，失败时原配置继续服务。 |
+| 6 | Fake-IP 规则模式 | 实测 `fake-ip-filter-mode: rule` 降级为 `blacklist`。对照 Mihomo 验证规则顺序、真实 IP、Fake-IP、A/AAAA 和重载。 |
+| 7 | DNS 查询结果保真 | Clash of Rust 会调用 `/dns/query`。让 A/AAAA 查询返回真实 RCODE、TTL 和响应段。使用可控解析端验证成功、NXDOMAIN 和解析失败的输出。 |
+| 8 | 嗅探地址排除 | 实测 `skip-src-address` 和 `skip-dst-address` 被告警后忽略。分别验证排除与命中时的连接元数据和下游选择。 |
+| 9 | 嗅探按协议覆盖 | 实测协议级 `override-destination` 被告警后忽略。验证局部设置的优先级，以及原域名、嗅探域名和实际目的地址。 |
+| 10 | 托管 Linux TUN 的 DNS 恢复 | 复现下游补丁覆盖的分链路 DNS 行为。分别验证启动、应用失败和正常退出后的恢复。 |
+| 11 | 配置预检与失败诊断 | 补齐常用配置引用丢失时的诊断。遇到声明过但未成功加载的 provider 或策略组时，预检和热更能给出定位信息，验证失败后保持原运行结果。可复用第 1、2 项的迁移样例。 |
+| 12 | 长期运行与后台恢复 | 验证反复重载、provider 刷新失败、TUI 退出后后台常驻。观察进程、监听、路由、配置、缓存和资源是否恢复。 |
 
-## 还要完善的能力
+第 3 项在普通服务模式和托管模式分别验收。若同时选择第 5 项，先验证托管模式的配置来源限制，再扩展请求输入。
 
-后续任务都列入执行计划的候选队列。各项先验证与实际配置或调用场景的关联，再独立定范围、对端和验收门槛。
+## 可按具体功能选择的扩展
 
-| 范围 | 候选任务 |
-| --- | --- |
-| 服务诊断和数据一致性 | `GET /dns/query` 返回真实 RCODE、TTL 和 DNS 报文各段。按客户端消费的字段补齐连接链、provider 信息与订阅状态。增加经过同一客户端入口的预检与重载失败诊断。 |
-| 长期运行 | 对反复重载、TUI 退出后常驻、无效配置和 provider 刷新失败增加受控循环验收。记录进程、监听、路由、配置、缓存和资源是否能恢复。 |
-| 托管 Core 的通用补丁 | 对 GeoData 资源路径、外部插件权限、宿主退出清理、DNS 节点解析和受保护测速逐项比对现有实现。每个缺口通过对应的正常入口验收，验证通过后可在集成制品中撤销相应下游补丁。 |
-| DNS 和 GeoData | 按实际配置补 `fallback-lazy-query`、缓存选项、Fake-IP TTL、按接口 DHCP 与 DoH 参数兼容，以及 `GeoIP.dat`、匹配器、provider 下载限制、ETag 和 `path-in-bundle`。 |
-| TUN 和透明代理 | 分平台补 `strict-route`、Linux `auto-redirect`、规则集驱动的路由、接口与 UID/端口过滤、默认网卡变化和指定目标的 DNS 劫持。明确 `system`、`mixed`、lwIP、`gvisor`、`mips` 的数据路径和配置映射。macOS utun 继续使用任务 18 的真实来宾验收。 |
-| 出站的现有子能力 | WireGuard 多 peer、AmneziaWG 与专用 DNS，VLESS XHTTP 的 `stream-up`、`packet-up` 和 H3，VMess/Trojan 传输、Hysteria2 Realm、TUIC、Mieru、Snell 与 MASQUE 的差异。按传输、认证或网络行为拆任务。 |
-| 新出站 | `shadowquic`、`gost-relay`、`sudoku`、`openvpn`、`tailscale`、`zerotier`、`easytier` 各自有配置、有效流量和失败场景。覆盖本地受控对端，外部网络或账户由单项验收授权。 |
-| 新入站 | `tunnel`、Snell、VMess、Trojan、Hysteria2、Hysteria2 Realm、TUIC、ShadowQUIC、Mieru、Sudoku、TrustTunnel 各自跟踪。先核实实际服务端用途，分别验证授权、转发、热更和停机行为。已有入站的插件和传输差异单列。 |
-| 支持的构建形态 | 依据 Clash of Rust 的真实需求核对独立版与嵌入 Core 的 Cargo 特性。区分能解析分享链接、配置可加载、发行制品已编入、实际连接可用四种证据。 |
-| 管理接口取舍 | 按实际客户端需求评估 `external-doh-server`、控制器 mTLS 和 socket 标记。进程管理、升级和展示遵循外部客户端或系统服务的职责。 |
+同一行内的功能可以单独选择和交付。协议项需要配置、成功转发和失败场景的有效对端，TUN 项需要对应平台的系统网络证据。
+
+| 编号 | 范围 | 子项 |
+| --- | --- | --- |
+| 13 | 托管 Core 补丁 | GeoData 路径权限、外部插件权限、宿主退出清理、DNS 节点解析、受保护测速。逐项确认当前 Core 与下游补丁的差异。 |
+| 14 | DNS 配置差异 | `fallback-lazy-query`、缓存算法和容量、Fake-IP TTL、独立 IPv6 与超时、监听 socket 标记、按接口 DHCP、DoH 参数以及 `fallback-filter.geosite`。 |
+| 15 | GeoData 与 provider 资源 | `GeoIP.dat` 后端、匹配器、provider 下载限制、ETag 和 `path-in-bundle`。已实现的 GeoData 热更新用于回归。 |
+| 16 | 高级 TUN 和透明代理 | 分平台处理 `strict-route`、Linux `auto-redirect`、规则集路由、接口与 UID/端口过滤、默认网卡变化及指定目标的 DNS 劫持。验证各栈实际数据路径和配置映射。 |
+| 17 | 现有出站子能力 | WireGuard 多 peer、AmneziaWG 与专用 DNS；VLESS XHTTP 的 `stream-up`、`packet-up` 和 H3；VMess 的 HTTP/H2/gRPC 与 Trojan gRPC；Hysteria v1 `faketcp`、Hysteria2 Realm；TUIC `udp-over-stream`、Mieru `traffic-pattern`、Snell v1/v2、MASQUE H2 与 `h3-l4proxy`。 |
+| 18 | 新出站 | `shadowquic`、`gost-relay`、`sudoku`、`openvpn`、`tailscale`、`zerotier`、`easytier`。 |
+| 19 | 新入站 | `tunnel`、Snell、VMess、Trojan、Hysteria2、Hysteria2 Realm、TUIC、ShadowQUIC、Mieru、Sudoku、TrustTunnel。顶层 `tunnels` 配置入口与现有入站的插件和传输也可单独选择。 |
+| 20 | 构建特性对齐 | 按 Clash of Rust 使用的制品核对独立版和嵌入 Core 的 SSR、Hysteria v1、TUIC、SSH、Mieru、MASQUE 与 TrustTunnel H3。每项区分链接可识别、配置可加载、制品已编入和数据转发通过。 |
+| 21 | 控制器扩展 | `external-doh-server`、控制器 mTLS、证书重载、socket 标记，以及客户端确实读取的连接链和 provider 字段。验收由调用方和部署场景决定。 |
+| 22 | macOS utun 专项 | 延续已延期的任务 18，在隔离 macOS 来宾完成排除项、路由和 DNS 恢复的原生验收，分别记录 Apple silicon 和 Intel 证据。 |
+
+## 共用验收
+
+选定任务复用现有 Clash of Rust 集成入口和受控对端。针对范围核对控制器认证、配置、策略组、日志与连接、TCP/UDP 数据路径。默认 `/ui` 和外部客户端入口都纳入相关回归。已有能力要跑通，复现出的差异关联到具体修复项。
+
+选定版本范围后，在 Windows x64 GNU 和 Linux x64 GNU 验收独立服务制品，并按同一源码验证 Clash of Rust 的托管制品。版本候选只递增维护号 `3 → 4`，验证 CLI、Core 和 `/version` 输出 `0.30.0-f4` 后单独提交。记录构建特性、剩余下游补丁、提交及制品摘要。
 
 ## 交付边界
 
