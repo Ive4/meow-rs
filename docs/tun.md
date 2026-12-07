@@ -365,6 +365,33 @@ curl 'http://[2606:4700:4700::1111]/' # IPv6 literal — captured (the reply nee
 
 ### What was verified on Linux
 
+The Rust Core integration fixture ran with Rust 1.100.1 GNU on an isolated
+Ubuntu 24.04.5 x86_64 WSL2 guest (Linux 6.18.33.1). It drives
+`setupConfig`, `startListener` and `stopListener` with a real `/dev/net/tun`
+device and a TCP/UDP peer in a separate network namespace. Both `lwip` and
+`system` passed IPv4 route inclusion and exclusion, `DIRECT` and `REJECT`
+rules, and UDP and TCP DNS hijacking. A missing outbound interface failed at
+startup and during live replacement. After replacement failed, the prior
+profile, routes, resolver and traffic remained available. With default-route
+interface detection, the global policy table forwarded traffic and Core
+shutdown restored routes, rules and the resolver.
+
+To reproduce in a disposable Linux guest with `iproute2` and Python 3, build
+the test executable and pass the path printed by Cargo to the fixture runner.
+
+```bash
+cargo +1.100.1 test --locked --manifest-path integrations/flclash/Cargo.toml \
+    --test tun_routes --no-run
+sudo bash integrations/flclash/tests/support/run_linux_tun.sh /path/from/cargo/tun_routes-...
+```
+
+On Linux, Rust `system` and `mixed` use kernel TCP and Rust packet handling
+for UDP. Go mihomo `v1.19.34` `system` also handles UDP from TUN packets and
+drops fragmented IPv4 UDP. Its `mixed` stack sends UDP to gVisor. The Rust
+parser maps `gvisor` and `mips` to lwIP and logs a warning.
+[Go system source](https://github.com/metacubex/sing-tun/blob/v0.4.29/stack_system.go#L659-L722),
+[Go mixed source](https://github.com/metacubex/sing-tun/blob/v0.4.29/stack_mixed.go#L21-L54).
+
 Run for #375 in privileged containers (Docker on a Linux 6.8 aarch64 VM,
 `aarch64-unknown-linux-musl` build with default features): a client
 container whose default route points at a router container, and a server
@@ -545,7 +572,7 @@ Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: 
 | `route-exclude-address` | `[]` | CIDRs to subtract from the routes captured by `auto-route`. |
 | `outbound-interface` | auto-detect | Physical interface bound to outbound sockets for global or explicit routes. Use the interface name on Linux/macOS (`eth0`, `en0`) or the alias on Windows (`Ethernet`). |
 | `dns-hijack` | on | In-process answering of UDP and TCP :53 flows entering the device, and in fake-ip mode the OS resolver redirect. Absent = on; a list with any `:53` entry = on; `[]` = off. Non-`:53` entries warn and are ignored. |
-| `stack` | `lwip` | `system` (or `mixed`): TCP is terminated by the host kernel — the pump rewrites each TCP packet's addresses to a kernel listener on the device address and back (a NAT inside the device subnet, so `inet4-address` needs a /31 or wider) — like mihomo's system stack; several times the throughput per CPU, and DIRECT flows splice in the kernel. UDP is parsed and built in the pump for both values — mihomo's `system` also uses the kernel for UDP and its `mixed` uses gVisor, so `mixed` maps to `system` here with a warning; IP fragments and IPv6 extension headers go to lwIP, which reassembles UDP, while fragmented TCP is dropped. Without TSO on TUN the device opens without offload. Linux only (Windows and macOS keep lwIP); `gvisor` and `mips` (mihomo's own stack) fall back to `lwip` with a warning. |
+| `stack` | `lwip` | On Linux, `system` hands TCP to the kernel by rewriting packet addresses to a listener on the device address and back. This NAT requires `inet4-address` to have a /31 or wider subnet. DIRECT flows can splice in the kernel. The Rust packet pump parses and builds UDP packets. IP fragments and IPv6 extension headers go to lwIP for UDP reassembly, and fragmented TCP is dropped. The device opens without offload when TSO is unavailable. `mixed` maps to `system` with a warning. On Windows and macOS the stack uses lwIP. A request for `gvisor` or `mips` selects lwIP with a warning. |
 | `udp-timeout` | `60` | Seconds of idle before a UDP flow is evicted. |
 | `max-connections` | `256` | Inherited from the top-level `max-connections` (`0` = unlimited); bounds **TCP** flows — on lwIP the slot is taken at accept, before the flow's 200 ms sniff window, so one that closes inside the window still occupies its slot briefly; under `stack: system` the slot is taken when the kernel accepts the connection, just before the window — a change while TUN runs restarts the listener. The UDP flow table has its own fixed bound (1024 live flows, least-recently-active eviction) that `max-connections` does not adjust. |
 

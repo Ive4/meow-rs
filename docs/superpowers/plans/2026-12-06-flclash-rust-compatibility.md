@@ -279,15 +279,15 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 19: Linux TUN
 
-**Files:** crates/meow-listener/src/tun/system.rs、policy_route.rs、route.rs、integrations/flclash/src/tun_routes.rs。
+**Files:** `integrations/flclash/tests/tun_routes.rs`、`integrations/flclash/tests/support/linux_tun.rs`、`integrations/flclash/tests/support/run_linux_tun.sh`、`docs/tun.md`。若基线复现运行时缺口，修正 Linux TUN 或 Core 适配层中对应的代码。
 
 **Interfaces:** 现有 Linux TUN 配置支持系统栈及 lwIP，记录与 Go 特殊栈的映射。
 
 - [ ] **写失败用例。** 新增 linux_tun_route_compatibility，使用具备 TUN 权限的隔离环境验证规则分流、DNS、包含和排除、失败恢复，并分别验证两种仍支持的栈。
-- [ ] **执行 RED。** `cargo test --manifest-path $bridge --locked --test tun_routes linux_tun_route_compatibility`。基线复现可修复的 Go 配置差异或路径失败。
-- [ ] **实现。** 修正阶段化路由和 socket 绑定。对仍异于 Go 的栈给出可复现的记录。
-- [ ] **验证 GREEN 和回归。** 同一命令、tun_routes 全套和 Linux 原生流量用例通过。
-- [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `fix(tun): align Linux tunnel routes` 并记录 `git rev-parse HEAD`。
+- [ ] **运行基线。** `cargo +1.100.1 test --manifest-path $bridge --locked --test tun_routes --no-run`。在隔离 Linux 来宾内以 root 调用 `bash integrations/flclash/tests/support/run_linux_tun.sh <Cargo 输出的测试程序路径>`。对失败追查到测试夹具或运行时的具体原因。
+- [ ] **实现。** 修正实测确认的运行时问题，记录 Go 栈名称到 Rust 实现的映射及差异。
+- [ ] **验证和回归。** 原生用例、Core 的 `tun_routes`、`methods_contract`、`process_ipc` 及 TUN 配置、路由和 socket 绑定回归通过。
+- [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交并记录 `git rev-parse HEAD`。
 
 ### Task 20: Android TUN
 

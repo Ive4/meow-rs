@@ -6,6 +6,10 @@ use flclash::{
 use ipnet::IpNet;
 use serde_json::json;
 
+#[cfg(target_os = "linux")]
+#[path = "support/linux_tun.rs"]
+mod linux_tun;
+
 async fn call(
     core: &flclash::core::Core,
     method: &str,
