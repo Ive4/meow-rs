@@ -5377,6 +5377,145 @@ rules: ['MATCH,PASS', 'MATCH,tcp-only', 'MATCH,DIRECT']
         }
     }
 
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    async fn resolve_managed_tun_fixture(tunnel: &Tunnel, flow: &mut Metadata) -> ResolvedTarget {
+        let view = tunnel
+            .inner()
+            .routing_view()
+            .with_managed_process(Some(Arc::new(ManagedProcess {
+                pid: 42,
+                socket: Some(87),
+                process: owner(),
+            })));
+        flow.conn_type = meow_common::ConnType::Tun;
+        tunnel
+            .inner()
+            .resolve_proxy_lazy_on(&view, flow)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[tokio::test]
+    async fn managed_app_lookup_ignores_synthesized_global_on_reload() {
+        let condition = r"(IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:\A/usr/bin/stub\-owner\z))";
+        let source = format!(
+            "proxy-groups: [{{name: GLOBAL, type: select, proxies: [DIRECT]}}]\n\
+             local-application-rules: ['AND,({condition}),GLOBAL', 'AND,({condition}),REJECT']\n\
+             rules: ['DOMAIN,global.example,GLOBAL', 'MATCH,DIRECT']\n"
+        );
+        let startup = meow_config::load_config_from_str(&source).await.unwrap();
+        let tunnel = test_tunnel();
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel.update_routing_with_local_applications(
+            startup.proxies,
+            startup.rules,
+            startup.sub_rules,
+            startup.dialer_registry,
+            startup.local_application_rules,
+        );
+        assert_eq!(
+            resolve_managed_tun_fixture(&tunnel, &mut flow_meta())
+                .await
+                .adapter
+                .name(),
+            "GLOBAL"
+        );
+
+        for (policy, expected) in [(true, "REJECT"), (false, "DIRECT")] {
+            let mut invalid = source.replace("type: select", "type: unsupported-fixture");
+            if !policy {
+                invalid = invalid.replace(&format!(", 'AND,({condition}),REJECT'"), "");
+            }
+            let raw = meow_config::parse_raw_yaml(&invalid).unwrap();
+            let reload = meow_config::rebuild_from_raw_runtime(
+                &raw,
+                None,
+                &HashMap::new(),
+                None,
+                &startup.provider_dialer_registry,
+                &startup.selection,
+                &startup.provider_dns_cell,
+            )
+            .unwrap();
+            tunnel.reload_routing_with_local_applications(
+                reload.proxies,
+                reload.rules,
+                reload.sub_rules,
+                None,
+                reload.dialer_registry,
+                reload.local_application_rules,
+            );
+            assert_eq!(
+                resolve_managed_tun_fixture(&tunnel, &mut flow_meta())
+                    .await
+                    .adapter
+                    .name(),
+                expected,
+                "reject_missing={policy}"
+            );
+            let mut ordinary = Metadata {
+                host: "global.example".into(),
+                ..flow_meta()
+            };
+            let target = tunnel
+                .inner()
+                .resolve_proxy_flow(&mut ordinary)
+                .await
+                .unwrap();
+            assert_eq!(target.adapter.name(), "GLOBAL");
+        }
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[tokio::test]
+    async fn managed_app_lookup_preserves_global_control_targets_at_hop_sixteen() {
+        use std::fmt::Write as _;
+
+        for (leaf, expected) in [("inspect", "REJECT-DROP"), ("PASS", "DIRECT")] {
+            let mut groups = String::from("  - {name: GLOBAL, type: select, proxies: [g2]}\n");
+            for i in 2..16 {
+                writeln!(
+                    groups,
+                    "  - {{name: g{i}, type: select, proxies: [g{}]}}",
+                    i + 1
+                )
+                .unwrap();
+            }
+            let condition = r"(IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:\A/usr/bin/stub\-owner\z))";
+            let source = format!(
+                "proxies: [{{name: inspect, type: rematch, target-rematch-name: stage1}}]\n\
+                 proxy-groups:\n{groups}  - {{name: g16, type: select, proxies: [{leaf}]}}\n\
+                 local-application-rules: ['AND,({condition}),GLOBAL', 'AND,({condition}),REJECT']\n\
+                 rules: ['REMATCH-NAME,stage1,REJECT-DROP', 'MATCH,DIRECT']\n"
+            );
+            let raw = meow_config::parse_raw_yaml(&source).unwrap();
+            let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+            let tunnel = test_tunnel();
+            tunnel.set_mode(TunnelMode::Rule);
+            tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+            tunnel.update_routing_with_local_applications(
+                rebuilt.proxies,
+                rebuilt.rules,
+                rebuilt.sub_rules,
+                rebuilt.dialer_registry,
+                rebuilt.local_application_rules,
+            );
+            let target = resolve_managed_tun_fixture(&tunnel, &mut flow_meta()).await;
+            assert_eq!(target.adapter.name(), expected, "leaf={leaf}");
+        }
+    }
+
     /// `always`: the pre-dispatch scan runs with NO process rule at all —
     /// and writes the owner into the tracked metadata itself (upstream
     /// fills `metadata.Process*` before dispatch).

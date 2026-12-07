@@ -4367,14 +4367,12 @@ fn materialize_proxy_providers(
     Ok(out)
 }
 
-/// The registry map one `build_proxy_layer` produces plus the names it
-/// bound to unavailable placeholders — [`check_ntp_dialer_target`] needs
-/// the set: `contains_key` alone cannot tell a placeholder (every dial
-/// fails) from a live leaf.
-type BuiltProxyLayer = (
-    HashMap<SmolStr, Arc<dyn Proxy>>,
-    std::collections::HashSet<SmolStr>,
-);
+struct BuiltProxyLayer {
+    proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+    /// A registry lookup alone cannot distinguish these from live leaves.
+    placeholder_names: std::collections::HashSet<SmolStr>,
+    global_auto_created: bool,
+}
 
 /// Build the complete proxy layer for one config: built-ins, `proxies:` leaf
 /// adapters, `dialer-proxy` chains, proxy groups and the auto-created GLOBAL
@@ -4932,7 +4930,11 @@ fn build_proxy_layer(
 
     seed_chain_owners(&dialer_edges.declared, &proxies);
 
-    Ok((proxies, placeholder_names))
+    Ok(BuiltProxyLayer {
+        proxies,
+        placeholder_names,
+        global_auto_created,
+    })
 }
 
 /// Tell each automatic group used as a `dialer-proxy` which outbounds dial
@@ -5003,7 +5005,7 @@ impl CandidateProviderRoutes {
                 Ok((name.to_owned(), Arc::new(provider)))
             })
             .collect::<anyhow::Result<_>>()?;
-        let (proxies, _) =
+        let BuiltProxyLayer { proxies, .. } =
             build_proxy_layer(raw, None, &providers, None, &registry, &dns_cell, true)?;
         registry.publish(Arc::new(proxies.clone()));
         Ok(Self {
@@ -5110,7 +5112,7 @@ fn prefetch_proxy_map(
     // cycle) hard-fails the real build with the same error; surface it
     // now instead of letting default-proxy provider/geodata fetches
     // egress direct on a config that intends chained egress.
-    let (map, _) = build_proxy_layer(
+    let BuiltProxyLayer { proxies: map, .. } = build_proxy_layer(
         raw,
         None,
         providers,
@@ -5286,7 +5288,11 @@ fn rebuild_from_raw_impl(
         provider_dns_cell,
         &mut dropped,
     )?;
-    let (proxies, placeholder_names) = build_proxy_layer(
+    let BuiltProxyLayer {
+        proxies,
+        placeholder_names,
+        global_auto_created,
+    } = build_proxy_layer(
         raw,
         resolver,
         &candidate_providers,
@@ -5455,12 +5461,16 @@ fn rebuild_from_raw_impl(
     )
     .map_err(|e| rule_admission_err(&e))?;
 
-    let local_application_rules = rule_parser::parse_rules(
+    let mut local_application_rules = rule_parser::parse_rules(
         raw.local_application_rules.as_deref().unwrap_or_default(),
         &meow_rules::ParserContext::empty(),
         true,
     )
     .map_err(|error| rule_admission_err(&anyhow::anyhow!("local-application-rules: {error}")))?;
+    if global_auto_created {
+        // A synthetic GLOBAL cannot stand in for a declared application target.
+        local_application_rules.retain(|rule| rule.adapter() != "GLOBAL");
+    }
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
     // defined block — plain, conditional or fallback form alike (issue

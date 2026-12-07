@@ -93,6 +93,9 @@ rule strings. These rules run before the ordinary table in rule mode for
 local desktop TUN traffic with a known executable path. The local list
 uses the existing rule syntax and main proxy registry. Malformed entries
 fail config validation even when `strict: false`.
+Local rules targeting `GLOBAL` require a declared outbound that builds
+successfully. An automatically created `GLOBAL` remains available to
+ordinary rules, and the local table continues to its next rule.
 
 Local rules use a fresh native owner lookup against the original TUN
 endpoints. A missing path, wildcard-only source bind or competing owner
