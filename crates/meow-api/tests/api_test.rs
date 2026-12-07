@@ -914,7 +914,7 @@ async fn version_endpoint() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let json = body_json(resp).await;
-    assert_eq!(json["version"], format!("v{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(json["version"], format!("v{}", meow_common::FORK_VERSION));
     assert_eq!(json["meta"], true);
 }
 

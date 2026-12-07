@@ -4,6 +4,9 @@
 //! [`Metadata`], connection types, and shared error values used by every
 //! other meow crate.
 
+/// The fork build version reported to users.
+pub const FORK_VERSION: &str = env!("MEOW_FORK_VERSION");
+
 /// Largest `u64` seconds value a config field may carry into
 /// `Duration::from_secs` + `Instant`/`tokio`-timer arithmetic. Beyond a few
 /// hundred years `Instant + Duration` overflows and panics, and the release

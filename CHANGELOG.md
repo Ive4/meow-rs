@@ -8,18 +8,7 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
-## [0.31.0] - 2026-12-07
-
 ### Added
-
-- Add TUIC v4 and v5, ShadowsocksR, Hysteria v1, SSH, and Mieru outbounds.
-  Enable WireGuard outbounds in the FlClash Core build.
-- Add route previews and connection diagnostics, with UDP sessions in the
-  connection list.
-- Import Shadowrocket configuration files and manage rule and DNS overlays
-  through configuration modules.
-- Add redirects and Map Local responses for explicit HTTP proxy requests.
-- Apply listener and GeoData updates at runtime with rollback on failure.
 
 - With `connection-notes` enabled, the recent connection history keeps
   completed UDP flows and UDP dial failures, including byte counts and
@@ -78,9 +67,6 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
-- Keep the active Android and OpenHarmony VPN when a replacement TUN
-  descriptor is invalid.
-
 - Resolve cold proxy server hostnames through applicable unproxied DNS
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
 - SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when
@@ -136,6 +122,27 @@ the canonical, in-repo source a release is cut from.
   empty after trimming is now skipped — it carries no credential, so the
   result equals an empty list. A non-empty entry without a colon is still a
   hard error.
+
+## [0.30.0-f3] - 2026-12-07
+
+Includes upstream Prerelease-Alpha from commit `05b54fda`.
+
+### Added
+
+- Add TUIC v4 and v5, ShadowsocksR, Hysteria v1, SSH, and Mieru outbounds.
+  Enable WireGuard outbounds in the FlClash Core build.
+- Add route previews and connection diagnostics, with UDP sessions in the
+  connection list.
+- Import Shadowrocket configuration files and manage rule and DNS overlays
+  through configuration modules.
+- Add redirects and Map Local responses for explicit HTTP proxy requests.
+- Apply listener and GeoData updates at runtime with rollback on failure.
+
+### Fixed
+
+- Keep the active Android and OpenHarmony VPN when a replacement TUN
+  descriptor is invalid.
+- Keep SOCKS5 UDP available in mobile Core builds.
 
 ## [0.30.0] - 2026-11-26
 

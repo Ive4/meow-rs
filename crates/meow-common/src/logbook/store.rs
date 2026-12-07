@@ -100,7 +100,7 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// A commit that failed is tried again after this, or with the next one.
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = crate::FORK_VERSION;
 
 /// A repeat folded into an entry reaches the disk at most this often, and
 /// at the latest this long after it happened. The entry in memory is

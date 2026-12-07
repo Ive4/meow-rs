@@ -54,8 +54,13 @@ mod windows_service;
 #[cfg(target_os = "linux")]
 const SERVICE_NAME: &str = "meow";
 
+const VERSION: &str = match option_env!("MEOW_VERSION_OVERRIDE") {
+    Some(version) => version,
+    None => meow_common::FORK_VERSION,
+};
+
 #[derive(Parser)]
-#[command(name = "meow", version = env!("MEOW_VERSION"), about = "A rule-based tunnel in Rust")]
+#[command(name = "meow", version = VERSION, about = "A rule-based tunnel in Rust")]
 struct Args {
     /// Path to configuration file
     #[arg(short = 'f', long = "config", default_value = "config.yaml")]
@@ -253,7 +258,7 @@ fn main() -> Result<()> {
 
     // nyanpasu uses -v to query version (mihomo format)
     if std::env::args_os().any(|a| a == "-v") {
-        println!("Meow Meta {}", env!("MEOW_VERSION"));
+        println!("Meow Meta {VERSION}");
         return Ok(());
     }
 

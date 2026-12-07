@@ -7,8 +7,10 @@ compatibility crate carries the [FlClash license](../integrations/flclash/LICENS
 
 ## Select the Release asset
 
-Pin a fork tag such as `v0.30.0-f.2` and the SHA-256 of every asset the caller
-uses. Use `https://github.com/Ive4/meow-rs/releases/download/<tag>/<asset>`.
+Pin a published fork tag and the SHA-256 of every asset the caller uses.
+Use `https://github.com/Ive4/meow-rs/releases/download/<tag>/<asset>`.
+New builds use [fork versions](RELEASING.md#fork-versions) such as
+`v0.30.0-f3`. The download example uses the published `v0.30.0-f.2`.
 
 | Platform | Target | Release assets |
 | --- | --- | --- |

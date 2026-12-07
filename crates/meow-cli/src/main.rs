@@ -34,7 +34,7 @@ const SKILL: &str = include_str!("../skills/meow-cli/SKILL.md");
 #[derive(Parser)]
 #[command(
     name = "meow-cli",
-    version,
+    version = meow_common::FORK_VERSION,
     about = "Control a running meow over its REST API",
     after_help = "Environment: MEOW_CONTROLLER (host:port), MEOW_CONFIG (config file), \
                   MEOW_SECRET (API secret)."

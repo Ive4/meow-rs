@@ -724,7 +724,7 @@ struct VersionResponse {
 
 async fn version() -> Json<VersionResponse> {
     Json(VersionResponse {
-        version: format!("v{}", env!("CARGO_PKG_VERSION")),
+        version: format!("v{}", meow_common::FORK_VERSION),
         meta: true,
     })
 }
@@ -7074,7 +7074,7 @@ async fn get_metrics(State(_state): State<Arc<AppState>>) -> Response {
         // meow_info — gauge{version,mode} always = 1
         let info = Family::<Vec<(String, String)>, Gauge<i64, AtomicI64>>::default();
         info.get_or_create(&vec![
-            ("version".to_string(), env!("CARGO_PKG_VERSION").to_string()),
+            ("version".to_string(), meow_common::FORK_VERSION.to_string()),
             ("mode".to_string(), _state.tunnel.mode().to_string()),
         ])
         .set(1);
