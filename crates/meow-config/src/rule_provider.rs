@@ -2835,6 +2835,7 @@ mod tests {
             .unwrap();
 
         let err = read_file_payload("test", &raw, Some(dir.path()))
+            .map(drop)
             .expect_err("prefetch must reject the oversized file");
         assert!(format!("{err:#}").contains("exceeds 128 MiB"), "{err:#}");
         let cold = load_providers(&providers, Some(dir.path()), &ctx(), None, true).unwrap();
