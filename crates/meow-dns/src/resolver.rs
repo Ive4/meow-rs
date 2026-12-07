@@ -5473,19 +5473,25 @@ mod tests {
                 resolver.resolve_ips("node.test").await.unwrap(),
                 Some(vec![pinned])
             );
-            // …and a miss goes to the system resolver, completing in
-            // bounded time — `.invalid` NXDOMAINs (an `Err`) or answers
-            // empty, but never fabricates an address list.
-            let miss = tokio::time::timeout(
-                Duration::from_secs(15),
-                resolver.resolve_ips("unresolvable.invalid"),
-            )
-            .await
-            .expect("fenced miss must complete, not deadlock");
-            assert!(
-                matches!(miss, Ok(None) | Err(_)),
-                "fenced miss must surface the system resolver's verdict \
-                 (empty answer or lookup failure), got {miss:?}"
+            // A miss goes to the system resolver. Use localhost so the test
+            // works even when the host DNS returns synthetic external answers.
+            let mut expected: Vec<IpAddr> = tokio::net::lookup_host(("localhost", 0u16))
+                .await
+                .unwrap()
+                .map(|addr| addr.ip())
+                .filter(IpAddr::is_ipv4)
+                .collect();
+            expected.sort();
+            expected.dedup();
+            let miss =
+                tokio::time::timeout(Duration::from_secs(15), resolver.resolve_ips("localhost"))
+                    .await
+                    .expect("fenced miss must complete, not deadlock")
+                    .expect("localhost must resolve via the system resolver");
+            assert_eq!(
+                miss,
+                (!expected.is_empty()).then_some(expected),
+                "fenced miss must return the enabled-family system answer"
             );
         });
         tokio::time::timeout(Duration::from_secs(20), scoped)

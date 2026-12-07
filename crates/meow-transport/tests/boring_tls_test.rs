@@ -659,19 +659,32 @@ async fn c2_all_profiles_ja3_distinct() {
         }
     }
 
-    // Pinned expected hashes for the distinct profiles (from task #8)
-    assert_eq!(
-        hashes["firefox"], "dfe508530f13e5ed9cdf7af72dde2c82",
-        "firefox JA3 hash mismatch"
-    );
-    assert_eq!(
-        hashes["android"], "96fc7e74abab428b46cc5f9a556a4b87",
-        "android JA3 hash mismatch"
-    );
-    assert_eq!(
-        hashes["edge"], "74970fac61e4a224d200b2458ca4dc51",
-        "edge JA3 hash mismatch"
-    );
+    // BoringSSL sends TLS 1.3 ChaCha20 first when AES hardware support is
+    // unavailable, including in its Windows build with assembly disabled.
+    // Pin the full JA3 for both orders to catch changes to the rest of each hello.
+    for (profile, aes_first, chacha_first) in [
+        (
+            "firefox",
+            "dfe508530f13e5ed9cdf7af72dde2c82",
+            "3c6bd993435d0fd6665a0c86eaddc14b",
+        ),
+        (
+            "android",
+            "96fc7e74abab428b46cc5f9a556a4b87",
+            "30c29794aba391526bd535c85dfc966c",
+        ),
+        (
+            "edge",
+            "74970fac61e4a224d200b2458ca4dc51",
+            "3063d8d2a89bbf3e499673e115dacb49",
+        ),
+    ] {
+        let actual = &hashes[profile];
+        assert!(
+            actual == aes_first || actual == chacha_first,
+            "{profile} JA3 hash mismatch: {actual}"
+        );
+    }
 
     // ios is an intentional alias for safari in v1: identical JA3 hash and sigalgs
     let safari_hash = hashes["safari"].clone();

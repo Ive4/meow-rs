@@ -203,30 +203,80 @@ async fn close_connection_cancels_pending_proxy_handshake() {
 
 #[tokio::test]
 async fn close_connection_cancels_blocked_prefix_write() {
-    use tokio::io::AsyncReadExt;
+    use meow_common::{
+        AdapterType, MeowError, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    };
+    use meow_config::proxy_parser::WrappedProxy;
+    use meow_proxy::StreamConn;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, DuplexStream};
+
+    struct BoundedPeer {
+        stream: Mutex<Option<DuplexStream>>,
+        health: ProxyHealth,
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyAdapter for BoundedPeer {
+        fn name(&self) -> &str {
+            "GLOBAL"
+        }
+
+        fn adapter_type(&self) -> AdapterType {
+            AdapterType::Direct
+        }
+
+        fn addr(&self) -> &str {
+            ""
+        }
+
+        fn support_udp(&self) -> bool {
+            false
+        }
+
+        async fn dial_tcp(&self, _metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            let stream = self.stream.lock().unwrap().take().expect("one dial");
+            Ok(Box::new(StreamConn(Box::new(stream))))
+        }
+
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+            Err(MeowError::UdpNotSupported)
+        }
+
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+    }
+
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         let tunnel = direct_tunnel();
-        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dst = upstream.local_addr().unwrap();
+        let (outbound, mut remote) = tokio::io::duplex(8);
+        let proxy: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(BoundedPeer {
+            stream: Mutex::new(Some(outbound)),
+            health: ProxyHealth::new(),
+        })));
+        tunnel.update_proxies([("GLOBAL".into(), proxy)].into(), Default::default());
+        tunnel.set_mode(meow_common::TunnelMode::Global);
         let (mut server, mut client) = loopback_pair().await;
         let inner = Arc::clone(tunnel.inner());
         let task = tokio::spawn(async move {
-            // Larger than the loopback TCP buffers: the peer reads one byte,
-            // leaving write_all pending before the relay can start.
-            let prefix = vec![b'x'; 16 * 1024 * 1024];
+            // The peer reads one byte from an eight-byte buffer, so this
+            // prefix cannot complete before the test closes the connection.
             meow_tunnel::route_inbound_tcp(
                 &inner,
                 &mut server,
                 Metadata {
-                    dst_ip: Some(dst.ip()),
-                    dst_port: dst.port(),
+                    dst_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+                    dst_port: 12345,
                     ..Default::default()
                 },
-                &prefix,
+                &[b'x'; 32],
             )
             .await;
         });
-        let (mut remote, _) = upstream.accept().await.unwrap();
         assert_eq!(remote.read_u8().await.unwrap(), b'x');
         let info = tunnel.statistics().active_connections().pop().unwrap();
         assert_eq!(

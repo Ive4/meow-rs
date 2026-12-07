@@ -62,7 +62,10 @@ fn no_proxy_dep() {
 /// checked only for socket-ownership symbols, not for acceptor naming.
 #[test]
 fn no_server_side_symbols_in_src() {
-    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .canonicalize()
+        .expect("resolve transport source directory");
 
     // Files exempt from the check (relative to `src/`).
     let exempt: &[&str] = &["simple_obfs/server.rs"];
@@ -87,24 +90,31 @@ fn no_server_side_symbols_in_src() {
 
     let mut violations: Vec<String> = Vec::new();
 
+    let mut sources = Vec::new();
     walk_rs_files(&src_dir, &mut |path, content| {
+        sources.push(Source {
+            path: path.to_path_buf(),
+            raw: content.to_owned(),
+            code: blank_literals_and_comments(content),
+        });
+    });
+    let test_files = test_only_module_files(&sources);
+    for src in &sources {
+        if test_files.contains(&src.path) {
+            continue;
+        }
         // Skip exempt files (e.g. `simple_obfs/server.rs`). Normalise path
         // separators so the check works on both Unix and Windows.
         let mut stream_acceptor = false;
-        if let Ok(rel) = path.strip_prefix(&src_dir) {
+        if let Ok(rel) = src.path.strip_prefix(&src_dir) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if exempt.contains(&rel_str.as_str()) {
-                return;
+                continue;
             }
             stream_acceptor = stream_acceptors.contains(&rel_str.as_str());
         }
-        let test_only = test_only_lines(path, content);
-        for (line_no, line) in content.lines().enumerate() {
-            // Skip comment lines — doc comments that *describe* the restriction
-            // are not violations.  Only live code is checked.
-            if line.trim().starts_with("//") {
-                continue;
-            }
+        let test_only = test_only_lines(&src.path, &src.code);
+        for (line_no, (code, raw)) in src.code.lines().zip(src.raw.lines()).enumerate() {
             // Skip `#[cfg(test)]` items — test scaffolding, not shipped code.
             if test_only.contains(&line_no) {
                 continue;
@@ -115,18 +125,18 @@ fn no_server_side_symbols_in_src() {
                 {
                     continue;
                 }
-                if re.is_match(line) {
+                if re.is_match(code) {
                     violations.push(format!(
                         "{}:{}: '{}' matches pattern '{}'",
-                        path.display(),
+                        src.path.display(),
                         line_no + 1,
-                        line.trim(),
+                        raw.trim(),
                         pat
                     ));
                 }
             }
         }
-    });
+    }
 
     assert!(
         violations.is_empty(),
@@ -539,8 +549,8 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-common/src/socket_protect.rs",
         "Socket::new(",
-        4,
-        "the chokepoints: Android protect() + SO_BINDTODEVICE paths",
+        5,
+        "the chokepoints: Android protect(), TUN routing, and explicit interface binding",
     ),
     (
         "crates/meow-common/src/socket_protect.rs",
