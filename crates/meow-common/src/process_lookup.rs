@@ -108,15 +108,31 @@ fn canonical_endpoint(address: SocketAddr) -> SocketAddr {
 // original source address arriving at the TUN belongs to this computer.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn unique_owner<T: Copy + Eq>(matches: impl IntoIterator<Item = (T, bool)>) -> Option<T> {
-    let mut rows = matches.into_iter();
-    let (owner, mut exact) = rows.next()?;
-    for (candidate, exact_address) in rows {
-        if candidate != owner {
+    unique_inspected_owner(matches.into_iter().map(|owner| Ok(Some(owner))))
+}
+
+// An incomplete inspection could hide a competing owner even after a match.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn unique_inspected_owner<T: Copy + Eq>(
+    observations: impl IntoIterator<Item = Result<Option<(T, bool)>, ()>>,
+) -> Option<T> {
+    let mut matched = None;
+    let mut exact = false;
+    for observation in observations {
+        let Some((candidate, exact_address)) = observation.ok()? else {
+            continue;
+        };
+        if matched.is_some_and(|owner| owner != candidate) {
             return None;
         }
+        matched = Some(candidate);
         exact |= exact_address;
     }
-    exact.then_some(owner)
+    if exact {
+        matched
+    } else {
+        None
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -363,6 +379,7 @@ impl FlowLookup {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::unique_inspected_owner;
     use super::{
         canonical_endpoint, owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo,
         SocketAddr,
@@ -553,29 +570,92 @@ mod platform {
     }
 
     fn unique_pid_for_socket(inode: u64) -> Option<u32> {
+        if !proc_processes_visible(&fs::read_to_string("/proc/self/mountinfo").ok()?) {
+            return None;
+        }
         let needle = format!("socket:[{inode}]");
-        let mut owner = None;
-        for entry in fs::read_dir("/proc").ok()?.flatten() {
+        unique_inspected_owner(fs::read_dir("/proc").ok()?.map(|entry| {
+            let entry = entry.map_err(|_| ())?;
             let Some(pid) = entry
                 .file_name()
                 .to_str()
                 .and_then(|s| s.parse::<u32>().ok())
             else {
-                continue;
+                return Ok(None);
             };
-            let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            Ok(process_holds_socket(&entry.path(), &needle)?.then_some((pid, true)))
+        }))
+    }
+
+    fn proc_processes_visible(mountinfo: &str) -> bool {
+        let mut found = false;
+        for (mount, filesystem) in mountinfo.lines().filter_map(|line| line.split_once(" - ")) {
+            let mut fields = mount.split_whitespace();
+            let root = fields.nth(3);
+            if fields.next() != Some("/proc") {
                 continue;
-            };
-            if fds.flatten().any(|fd| {
-                fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == needle.as_str())
-            }) {
-                if owner.is_some() {
-                    return None;
-                }
-                owner = Some(pid);
+            }
+            let mut filesystem = filesystem.split_whitespace();
+            if root != Some("/") || filesystem.next() != Some("proc") {
+                return false;
+            }
+            let hidden = fields
+                .next()
+                .into_iter()
+                .chain(filesystem.nth(1))
+                .any(|options| {
+                    options.split(',').any(|option| {
+                        option
+                            .strip_prefix("hidepid=")
+                            .is_some_and(|value| !matches!(value, "0" | "off"))
+                    })
+                });
+            if hidden {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
+    fn process_holds_socket(process: &std::path::Path, needle: &str) -> Result<bool, ()> {
+        let fds = match fs::read_dir(process.join("fd")) {
+            Ok(fds) => fds,
+            // The main thread may have exited while the process is alive.
+            // An absent fd directory alone does not prove that all its FDs closed.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && fs::symlink_metadata(process)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(false)
+            }
+            Err(_) => return Err(()),
+        };
+        for fd in fds {
+            match fs::read_link(fd.map_err(|_| ())?.path()) {
+                Ok(link) if link.as_os_str() == needle => return Ok(true),
+                Ok(_) => {}
+                // read_link reads the named descriptor and never follows it.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(()),
             }
         }
-        owner
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_rejects_a_proc_mount_that_hides_processes() {
+        assert!(proc_processes_visible(
+            "36 24 0:32 / /proc rw - proc proc rw,hidepid=off"
+        ));
+        assert!(!proc_processes_visible(
+            "36 24 0:32 / /proc rw - proc proc rw,hidepid=2"
+        ));
+        assert!(!proc_processes_visible(
+            "36 24 0:32 /1 /proc rw - proc proc rw"
+        ));
     }
 
     #[cfg(test)]
@@ -870,11 +950,17 @@ mod platform {
     ) -> Option<(i32, u64, u32)> {
         let mut matches = Vec::new();
         for pid in pids_by_type(ProcFilter::All).ok()? {
+            if pid == 0 {
+                continue;
+            }
             let pid = pid as i32;
-            let Ok(info) = pidinfo::<BSDInfo>(pid, 0) else {
+            let Some(info) = inspect_live_process(pid, pidinfo::<BSDInfo>(pid, 0).ok()).ok()?
+            else {
                 continue;
             };
-            let Some(fds) = pid_fds(pid, info.pbi_nfiles as usize) else {
+            let Some(fds) =
+                inspect_live_process(pid, pid_fds(pid, info.pbi_nfiles as usize)).ok()?
+            else {
                 continue;
             };
             if fds.len() == PID_FD_CAP {
@@ -884,8 +970,11 @@ mod platform {
                 .iter()
                 .filter(|fd| fd.proc_fdtype == ProcFDType::Socket as u32)
             {
-                let Ok(socket) = pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd) else {
-                    continue;
+                let Some(socket) =
+                    inspect_live_process(pid, pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd).ok())
+                        .ok()?
+                else {
+                    break;
                 };
                 let ini = unsafe {
                     match (network, SocketInfoKind::from(socket.psi.soi_kind)) {
@@ -932,6 +1021,21 @@ mod platform {
             }
         }
         unique_owner(matches).filter(|(_, cookie, _)| *cookie != 0)
+    }
+
+    fn inspect_live_process<T>(pid: i32, result: Option<T>) -> Result<Option<T>, ()> {
+        if result.is_some() {
+            return Ok(result);
+        }
+        // libproc returns formatted errors. EACCES and other lookup failures
+        // leave the process in the candidate set. Only ESRCH proves exit.
+        let exited = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if exited {
+            Ok(None)
+        } else {
+            Err(())
+        }
     }
 
     /// Upper bound on the fd-list buffer in [`pid_fds`] — 64 Ki entries is
@@ -1490,10 +1594,20 @@ mod platform {
 mod tests {
     use super::*;
 
-    #[cfg(all(
-        not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "windows")
-    ))]
+    #[test]
+    fn managed_lookup_rejects_incomplete_ownership_scan() {
+        let selected = Ok(Some((41, true)));
+        let exited_or_unrelated = Ok(None);
+        let inaccessible = Err(());
+        assert_eq!(
+            unique_inspected_owner([selected, exited_or_unrelated]),
+            Some(41)
+        );
+        assert_eq!(unique_inspected_owner([selected, inaccessible]), None);
+        assert_eq!(unique_inspected_owner([inaccessible, selected]), None);
+    }
+
+    #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn managed_tcp_lookup_requires_original_remote_endpoint() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

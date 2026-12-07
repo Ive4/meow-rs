@@ -14,14 +14,14 @@
 //! inside the routed range); without it the flow follows ordinary routing
 //! rules, including REJECT and proxy selection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{FutureExt, StreamExt};
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::process_lookup::{find_managed_process, ManagedProcess};
@@ -52,6 +52,11 @@ const MAX_FLOWS: usize = 1024;
 /// Without a bound, a query flood could spawn an unbounded number of
 /// tasks here (issue #515).
 const HIJACK_IN_FLIGHT: usize = 64;
+
+/// Number of flow keys with a running ownership probe. Each key can queue
+/// at most eight later datagrams. Full queues drop the new packet.
+const OWNER_CHECKS_IN_FLIGHT: usize = 8;
+const OWNER_QUEUE_PER_FLOW: usize = 8;
 
 /// Most client datagrams a QUIC sniff holds back before routing the flow.
 const QUIC_SNIFF_PACKETS: usize = 4;
@@ -103,6 +108,11 @@ pub(super) const DIRECT_REPLY_QUEUE: usize = REPLY_QUEUE;
 /// `(client source, packet destination)` — the flow-table key.
 type FlowKey = (SocketAddr, SocketAddr);
 type FlowOwners = HashMap<tokio::task::Id, (FlowKey, Arc<AtomicU64>)>;
+
+struct PendingOwnership {
+    packet: UdpPkt,
+    generation: u64,
+}
 
 fn reap_flow(flows: &mut FlowTable, owners: &mut FlowOwners, id: tokio::task::Id) {
     if let Some((key, identity)) = owners.remove(&id) {
@@ -312,10 +322,41 @@ async fn run_udp_with_lookup<F>(
     let mut sweep_countdown = SWEEP_INTERVAL;
     let hijack_permits = Arc::new(tokio::sync::Semaphore::new(HIJACK_IN_FLIGHT));
     let hijack_dropped = Arc::new(AtomicU64::new(0));
+    let mut checks = FuturesUnordered::new();
+    let mut pending: HashMap<FlowKey, VecDeque<PendingOwnership>> = HashMap::new();
+    let ownership_enabled =
+        || route_override.is_none() && tunnel.inner().local_application_lookup_enabled();
+    let verify = |work: PendingOwnership| {
+        let lookup = lookup_owner(work.packet.1, work.packet.2);
+        async move { (work, lookup.await) }
+    };
 
     loop {
-        let packet = tokio::select! {
-            packet = incoming.next() => packet,
+        let (packet, checked) = tokio::select! {
+            packet = incoming.next() => (packet, None),
+            Some(completed) = checks.next(), if !checks.is_empty() => {
+                let (work, result): (PendingOwnership, Option<ManagedProcess>) = completed;
+                let key = (work.packet.1, work.packet.2);
+                let queue = pending.get_mut(&key).expect("running probe has a queue");
+                let current = tunnel.inner().udp_flush_generation();
+                while queue.front().is_some_and(|next| next.generation != current) {
+                    queue.pop_front();
+                }
+                if let Some(next) = queue.pop_front() {
+                    checks.push(verify(next));
+                } else {
+                    pending.remove(&key);
+                }
+                let Some(flush) = tunnel.inner().udp_flush_watch_for(work.generation) else {
+                    continue;
+                };
+                let owner = if ownership_enabled() {
+                    result.map_or(FlowOwner::Unknown, |owner| FlowOwner::Verified(Arc::new(owner)))
+                } else {
+                    FlowOwner::Unmanaged
+                };
+                (Some(work.packet), Some((owner, flush)))
+            }
             done = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 let id = match done {
                     Some(Ok((id, ()))) => id,
@@ -350,11 +391,11 @@ async fn run_udp_with_lookup<F>(
         // as its source is forged (a LAN peer forwarded in under loose
         // rp_filter) and must not mint a flow — its replies would only
         // route back into the device and die on `is_looping_dst` anyway.
-        if tun_net.nat.is_some_and(|a| a.is_peer(src.ip())) {
+        if checked.is_none() && tun_net.nat.is_some_and(|a| a.is_peer(src.ip())) {
             debug!("tun UDP: dropping datagram forged from NAT peer {src} -> {dst}");
             continue;
         }
-        if dns_hijack && dst.port() == 53 {
+        if checked.is_none() && dns_hijack && dst.port() == 53 {
             let resolver = tunnel.resolver();
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
@@ -435,7 +476,7 @@ async fn run_udp_with_lookup<F>(
             continue;
         }
 
-        if is_looping_dst(dst.ip(), tun_net) {
+        if checked.is_none() && is_looping_dst(dst.ip(), tun_net) {
             debug!("tun UDP: dropping non-routable dst {dst} (from {src})");
             continue;
         }
@@ -459,16 +500,31 @@ async fn run_udp_with_lookup<F>(
             });
         }
 
-        let owner = if route_override.is_none() && tunnel.inner().local_application_lookup_enabled()
-        {
-            match lookup_owner(src, dst).await {
-                Some(owner) => FlowOwner::Verified(Arc::new(owner)),
-                None => FlowOwner::Unknown,
-            }
-        } else {
-            FlowOwner::Unmanaged
-        };
         let key = (src, dst);
+        let (owner, admission) = match checked {
+            Some((owner, flush)) if !flush.is_flushed() => (owner, Some(flush)),
+            Some(_) => continue,
+            None if ownership_enabled() || (!pending.is_empty() && pending.contains_key(&key)) => {
+                let generation = tunnel.inner().udp_flush_generation();
+                if let Some(queue) = pending.get_mut(&key) {
+                    if queue.len() < OWNER_QUEUE_PER_FLOW {
+                        queue.push_back(PendingOwnership {
+                            packet: (data, src, dst),
+                            generation,
+                        });
+                    }
+                } else if pending.len() < OWNER_CHECKS_IN_FLIGHT {
+                    pending.insert(key, VecDeque::new());
+                    checks.push(verify(PendingOwnership {
+                        packet: (data, src, dst),
+                        generation,
+                    }));
+                }
+                // Complete this datagram's own check before it can reach a relay.
+                continue;
+            }
+            None => (FlowOwner::Unmanaged, None),
+        };
         if let Some(entry) = flows.get(&key).filter(|entry| entry.owner != owner) {
             if let Some(task) = &entry.task {
                 flow_owners.remove(&task.id());
@@ -533,7 +589,7 @@ async fn run_udp_with_lookup<F>(
         // capture would subscribe past it, and neither flush check in
         // `relay_flow` would see it — admitted pre-reset traffic would
         // dial anyway.
-        let flush = tunnel.inner().udp_flush_watch();
+        let flush = admission.unwrap_or_else(|| tunnel.inner().udp_flush_watch());
         tx.try_send(data).expect("fresh flow queue has capacity");
         let last_activity = Arc::new(AtomicU64::new(activity_ms()));
         let identity = Arc::clone(&last_activity);
@@ -1386,6 +1442,155 @@ mod tests {
             );
         }
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 5);
+        drop(tx);
+        tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[tokio::test]
+    async fn tun_managed_udp_slow_lookup_only_holds_its_own_flow() {
+        use super::{
+            run_udp_with_lookup, AtomicUsize, ManagedProcess, UdpIo, OWNER_QUEUE_PER_FLOW,
+        };
+        use crate::udp_route::test_support::{route_fixture, HOST, PORT, TIMEOUT};
+        use meow_common::ProcessInfo;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let (tunnel, _dns, mut writes) = route_fixture(false, true).await;
+        let prior = tunnel.route_snapshot();
+        let dst = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let slow = "192.0.2.10:40000".parse().unwrap();
+        let fast = "192.0.2.10:40001".parse().unwrap();
+        let rules = meow_config::rebuild_from_raw(
+            &meow_config::parse_raw_yaml(
+                "local-application-rules: ['PROCESS-PATH-REGEX,^/app/selected$,second']",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .local_application_rules;
+        tunnel.update_routing_with_local_applications(
+            (*prior.proxies).clone(),
+            vec![Box::new(meow_rules::final_rule::FinalRule::new("first"))],
+            Default::default(),
+            prior.dialer_registry.clone(),
+            rules,
+        );
+
+        let (tx, incoming) = tokio::sync::mpsc::channel(4);
+        let (replies, mut reply) = tokio::sync::mpsc::channel(OWNER_QUEUE_PER_FLOW + 4);
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let slow_calls = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(run_udp_with_lookup(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            None,
+            {
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                let slow_calls = Arc::clone(&slow_calls);
+                move |local, remote| {
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    let slow_calls = Arc::clone(&slow_calls);
+                    async move {
+                        assert_eq!(remote, dst);
+                        if local == slow {
+                            match slow_calls.fetch_add(1, Ordering::SeqCst) {
+                                0 => {
+                                    return Some(ManagedProcess {
+                                        pid: 41,
+                                        socket: Some(551),
+                                        process: ProcessInfo {
+                                            path: "/app/selected".into(),
+                                            ..Default::default()
+                                        },
+                                    })
+                                }
+                                1 => {
+                                    started.notify_one();
+                                    release.notified().await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                }
+            },
+        ));
+
+        tx.send((vec![0], slow, dst)).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "second"
+        );
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, reply.recv()).await.unwrap(),
+            Some((vec![0], dst, slow)),
+        );
+        tx.send((vec![1], slow, dst)).await.unwrap();
+        tokio::time::timeout(TIMEOUT, started.notified())
+            .await
+            .unwrap();
+        let admitted = OWNER_QUEUE_PER_FLOW as u8 + 1;
+        for marker in 2..=admitted + 1 {
+            tx.send((vec![marker], slow, dst)).await.unwrap();
+        }
+        tx.send((vec![100], fast, dst)).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, reply.recv())
+                .await
+                .expect("unrelated flow must progress"),
+            Some((vec![100], dst, fast)),
+        );
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "first"
+        );
+        assert_eq!(slow_calls.load(Ordering::SeqCst), 2);
+        release.notify_one();
+        for marker in 1..=admitted {
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, writes.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "first"
+            );
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, reply.recv()).await.unwrap(),
+                Some((vec![marker], dst, slow)),
+            );
+        }
+        tx.send((vec![101], slow, dst)).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, reply.recv()).await.unwrap(),
+            Some((vec![101], dst, slow)),
+            "the over-capacity datagram must have been dropped",
+        );
+        assert_eq!(slow_calls.load(Ordering::SeqCst), usize::from(admitted) + 2);
         drop(tx);
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
     }

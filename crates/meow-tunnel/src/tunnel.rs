@@ -435,6 +435,18 @@ impl TunnelInner {
         udp::UdpFlushWatch::new(self.udp_flush.subscribe())
     }
 
+    /// Capture the reset generation without counting a pending packet as a live relay.
+    pub fn udp_flush_generation(&self) -> u64 {
+        *self.udp_flush.borrow()
+    }
+
+    /// Subscribe after an asynchronous admission check and reject pre-reset packets.
+    pub fn udp_flush_watch_for(&self, generation: u64) -> Option<udp::UdpFlushWatch> {
+        let watch = self.udp_flush.subscribe();
+        let current = *watch.borrow();
+        (current == generation).then(|| udp::UdpFlushWatch::new(watch))
+    }
+
     /// The whole-connection relay idle bound [`Tunnel::set_tcp_idle_timeout`]
     /// installed, resolved for one relay's use: `None` when the bound is
     /// disabled (`tcp-idle-timeout: 0` or never set programmatically).

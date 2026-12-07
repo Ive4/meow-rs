@@ -98,8 +98,12 @@ Local rules use a fresh native owner lookup against the original TUN
 endpoints. A missing path, wildcard-only source bind or competing owner
 leaves the flow to ordinary routing. On Windows the UDP table exposes a
 local bind and PID, so the lookup requires a unique exact local bind.
-Established TUN UDP associations are reused only while the current owner
-evidence agrees with the evidence used at admission.
+An incomplete process or descriptor inspection also leaves ownership
+unknown. Established TUN UDP associations are reused only while the
+current owner evidence agrees with the evidence used at admission.
+Ownership probes for different endpoint pairs can run concurrently.
+Each pair keeps its datagrams in order, and new datagrams are dropped
+before forwarding when the ownership queues reach their bounds.
 
 This lookup is independent of `find-process-mode:`. When no local rule
 matches, ordinary rules receive their original metadata and use their
