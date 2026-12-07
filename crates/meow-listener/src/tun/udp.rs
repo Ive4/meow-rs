@@ -24,10 +24,12 @@ use std::time::Duration;
 use futures::{FutureExt, StreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
+use meow_common::process_lookup::{find_managed_process, ManagedProcess};
 use meow_common::{ConnType, Metadata, Network};
 use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer, LocalResponse};
 use meow_tunnel::{udp::UdpFlushWatch, MatchedRule, Tunnel, UsingProxy};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
 
@@ -137,7 +139,25 @@ struct FlowEntry {
     /// Owning task's id — every entry removal must also drop this slot
     /// from `flow_owners` so slow-winding evictees cannot accumulate
     /// stale owner records (`None` only in test fixtures).
-    task_id: Option<tokio::task::Id>,
+    task: Option<AbortHandle>,
+    owner: FlowOwner,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum FlowOwner {
+    #[default]
+    Unmanaged,
+    Unknown,
+    Verified(Arc<ManagedProcess>),
+}
+
+impl FlowOwner {
+    fn evidence(&self) -> Option<Arc<ManagedProcess>> {
+        match self {
+            Self::Verified(owner) => Some(Arc::clone(owner)),
+            Self::Unmanaged | Self::Unknown => None,
+        }
+    }
 }
 
 /// One loop's flow table bundled with its share of the shared occupancy
@@ -226,6 +246,39 @@ pub(super) async fn run_udp(
     sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     route_override: Option<meow_common::InboundRouteOverride>,
 ) {
+    run_udp_with_lookup(
+        tunnel,
+        io,
+        dns_hijack,
+        udp_timeout,
+        in_name,
+        tun_net,
+        live_flows,
+        sniffer,
+        route_override,
+        |src, dst| find_managed_process(Network::Udp, src, dst),
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the UDP loop and its ownership probe"
+)]
+async fn run_udp_with_lookup<F>(
+    tunnel: Tunnel,
+    io: UdpIo,
+    dns_hijack: bool,
+    udp_timeout: Duration,
+    in_name: String,
+    tun_net: TunNets,
+    live_flows: Arc<AtomicUsize>,
+    sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
+    route_override: Option<meow_common::InboundRouteOverride>,
+    lookup_owner: impl Fn(SocketAddr, SocketAddr) -> F,
+) where
+    F: std::future::Future<Output = Option<ManagedProcess>> + Send,
+{
     // One owner for the loop's cancellable async work: flows, DNS queries
     // and the lwIP reply pump. Blocking nftset hooks are handled separately.
     let mut tasks = tokio::task::JoinSet::new();
@@ -396,7 +449,7 @@ pub(super) async fn run_udp(
             // reap and skip harmlessly.
             flows.retain(|_, e| {
                 if e.tx.is_closed() {
-                    if let Some(id) = e.task_id {
+                    if let Some(id) = e.task.as_ref().map(AbortHandle::id) {
                         flow_owners.remove(&id);
                     }
                     false
@@ -406,7 +459,23 @@ pub(super) async fn run_udp(
             });
         }
 
+        let owner = if route_override.is_none() && tunnel.inner().local_application_lookup_enabled()
+        {
+            match lookup_owner(src, dst).await {
+                Some(owner) => FlowOwner::Verified(Arc::new(owner)),
+                None => FlowOwner::Unknown,
+            }
+        } else {
+            FlowOwner::Unmanaged
+        };
         let key = (src, dst);
+        if let Some(entry) = flows.get(&key).filter(|entry| entry.owner != owner) {
+            if let Some(task) = &entry.task {
+                flow_owners.remove(&task.id());
+                task.abort();
+            }
+            flows.remove(&key);
+        }
         let data = match flows.get(&key) {
             Some(entry) => {
                 entry.last_activity.store(activity_ms(), Ordering::Relaxed);
@@ -417,7 +486,7 @@ pub(super) async fn run_udp(
                     // Flow task ended (idle timeout or error): evict and fall
                     // through to re-create the flow with this datagram.
                     Err(mpsc::error::TrySendError::Closed(data)) => {
-                        let task_id = entry.task_id;
+                        let task_id = entry.task.as_ref().map(AbortHandle::id);
                         flows.remove(&key);
                         if let Some(id) = task_id {
                             flow_owners.remove(&id);
@@ -475,6 +544,7 @@ pub(super) async fn run_udp(
                 rx,
                 reply_tx: reply_tx.clone(),
                 key,
+                managed_process: owner.evidence(),
                 udp_timeout,
                 in_name: in_name.clone(),
                 last_activity,
@@ -488,7 +558,8 @@ pub(super) async fn run_udp(
             FlowEntry {
                 tx,
                 last_activity: Arc::clone(&identity),
-                task_id: Some(task_id),
+                task: Some(task),
+                owner,
             },
         );
         flow_owners.insert(task_id, (key, identity));
@@ -508,6 +579,7 @@ struct FlowSpec {
     reply_tx: mpsc::Sender<ReplyMsg>,
     /// `(client source, packet destination)` — same layout as `FlowKey`.
     key: FlowKey,
+    managed_process: Option<Arc<ManagedProcess>>,
     udp_timeout: Duration,
     in_name: String,
     last_activity: Arc<AtomicU64>,
@@ -542,7 +614,7 @@ fn note_hijack_drop(counter: &AtomicU64) {
 fn evict_for_admission(flows: &mut FlowTable, owners: &mut FlowOwners) {
     flows.retain(|_, e| {
         if e.tx.is_closed() {
-            if let Some(id) = e.task_id {
+            if let Some(id) = e.task.as_ref().map(AbortHandle::id) {
                 owners.remove(&id);
             }
             false
@@ -554,7 +626,7 @@ fn evict_for_admission(flows: &mut FlowTable, owners: &mut FlowOwners) {
         if let Some((victim, task_id)) = flows
             .iter()
             .min_by_key(|(_, e)| e.last_activity.load(Ordering::Relaxed))
-            .map(|(k, e)| (*k, e.task_id))
+            .map(|(k, e)| (*k, e.task.as_ref().map(AbortHandle::id)))
         {
             debug!("tun UDP flow table full: evicting LRU flow {victim:?}");
             flows.remove(&victim);
@@ -596,6 +668,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         mut rx,
         reply_tx,
         key: (src, dst),
+        managed_process,
         udp_timeout,
         in_name,
         last_activity,
@@ -642,7 +715,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     };
 
     let inner = tunnel.inner();
-    let routing = inner.routing_view();
+    let routing = inner.routing_view().with_managed_process(managed_process);
     if sniffer.is_some() {
         crate::sniffer::prefill_host(&routing.resolver, &mut metadata);
     }
@@ -952,7 +1025,8 @@ mod tests {
                 FlowEntry {
                     tx,
                     last_activity: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(i as u64)),
-                    task_id: None,
+                    task: None,
+                    owner: Default::default(),
                 },
             );
         }
@@ -1218,6 +1292,104 @@ mod tests {
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
     }
 
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[tokio::test]
+    async fn tun_managed_udp_rechecks_owner_before_reusing_the_same_endpoints() {
+        use super::{run_udp_with_lookup, AtomicUsize, ManagedProcess, UdpIo};
+        use crate::udp_route::test_support::{route_fixture, HOST, PORT, TIMEOUT};
+        use meow_common::ProcessInfo;
+        use meow_proxy::dialer::UdpTarget;
+        use std::sync::Arc;
+
+        let (tunnel, _dns, mut writes) = route_fixture(false, true).await;
+        tunnel.set_process_lookup_mode(meow_common::ProcessLookupMode::Off);
+        let prior = tunnel.route_snapshot();
+        let dst = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let src = "192.0.2.10:40000".parse().unwrap();
+        let raw = meow_config::parse_raw_yaml(
+            "rules: ['MATCH,first']\nlocal-application-rules: ['PROCESS-PATH-REGEX,^/app/selected$,second']\nstrict: false",
+        ).unwrap();
+        let rules = meow_config::rebuild_from_raw(&raw)
+            .unwrap()
+            .local_application_rules;
+        tunnel.update_routing_with_local_applications(
+            (*prior.proxies).clone(),
+            vec![Box::new(meow_rules::final_rule::FinalRule::new("first"))],
+            Default::default(),
+            prior.dialer_registry.clone(),
+            rules,
+        );
+
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut reply) = tokio::sync::mpsc::channel(1);
+        let sample = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sample);
+        let task = tokio::spawn(run_udp_with_lookup(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            None,
+            move |local, remote| {
+                assert_eq!(
+                    (local, remote),
+                    (src, dst),
+                    "use the original fake-IP endpoint"
+                );
+                let index = sample.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(match index {
+                    0 | 1 | 3 => Some(ManagedProcess {
+                        pid: 41,
+                        socket: Some(551),
+                        process: ProcessInfo {
+                            path: "/app/selected".into(),
+                            ..Default::default()
+                        },
+                    }),
+                    2 => Some(ManagedProcess {
+                        pid: 42,
+                        socket: Some(552),
+                        process: ProcessInfo {
+                            path: "/sibling/selected".into(),
+                            ..Default::default()
+                        },
+                    }),
+                    4 => None,
+                    _ => panic!("unexpected attribution probe"),
+                })
+            },
+        ));
+
+        for (marker, expected) in [
+            (1, "second"),
+            (2, "second"),
+            (3, "first"),
+            (4, "second"),
+            (5, "first"),
+        ] {
+            tx.send((vec![marker], src, dst)).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+                Some((expected, UdpTarget::named(HOST, PORT))),
+                "outbound for datagram {marker}",
+            );
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, reply.recv()).await.unwrap(),
+                Some((vec![marker], dst, src)),
+            );
+        }
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 5);
+        drop(tx);
+        tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
     /// TUN uses the same hosts-override path as the socket listeners: a
     /// static hosts answer becomes the literal wire target without paying a
     /// DNS query. The flow enters through a fake-range address whose reverse
@@ -1368,6 +1540,7 @@ mod tests {
                         "127.0.0.1:12345".parse().unwrap(),
                         ([127, 0, 0, 1], port).into(),
                     ),
+                    managed_process: None,
                     udp_timeout: std::time::Duration::from_millis(100),
                     in_name: "tun".to_string(),
                     last_activity: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1571,6 +1744,7 @@ mod cleanup_tests {
             rx,
             reply_tx,
             key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into()),
+            managed_process: None,
             udp_timeout: Duration::from_secs(60),
             in_name: "tun".into(),
             last_activity: Arc::new(AtomicU64::new(0)),
@@ -1596,11 +1770,10 @@ mod cleanup_tests {
             let old = Arc::new(AtomicU64::new(0));
             let fresh = Arc::new(AtomicU64::new(0));
             let mut tasks = tokio::task::JoinSet::new();
-            let id = tasks
-                .spawn(async move {
-                    assert!(!panic, "fixture panic");
-                })
-                .id();
+            let task = tasks.spawn(async move {
+                assert!(!panic, "fixture panic");
+            });
+            let id = task.id();
             owners.insert(id, (key, old));
             let (tx, _rx) = mpsc::channel(1);
             flows.insert(
@@ -1608,7 +1781,8 @@ mod cleanup_tests {
                 FlowEntry {
                     tx,
                     last_activity: Arc::clone(&fresh),
-                    task_id: Some(id),
+                    task: Some(task),
+                    owner: Default::default(),
                 },
             );
             let completed = match tasks.join_next_with_id().await.unwrap() {

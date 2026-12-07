@@ -5,6 +5,7 @@ use crate::udp::{self, NatTable};
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
 use meow_common::http_action::HttpActionRule;
+use meow_common::process_lookup::ManagedProcess;
 use meow_common::{
     is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
     ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe, TunnelMode,
@@ -14,6 +15,7 @@ use meow_proxy::DirectAdapter;
 use parking_lot::{Mutex, RwLock};
 use smol_str::SmolStr;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tracing::{debug, info, warn};
@@ -78,6 +80,15 @@ pub struct RouteTable {
 pub struct RoutingView {
     pub route: Arc<RouteTable>,
     pub resolver: Arc<Resolver>,
+    managed_process: Option<Arc<ManagedProcess>>,
+}
+
+impl RoutingView {
+    /// Attach the current owner observed at native TUN admission.
+    pub fn with_managed_process(mut self, owner: Option<Arc<ManagedProcess>>) -> Self {
+        self.managed_process = owner;
+        self
+    }
 }
 
 impl RouteTable {
@@ -240,6 +251,7 @@ pub struct TunnelInner {
     pub needs_ip_resolution: AtomicBool,
     /// Whether an enabled top-level rule requires the flow owner.
     pub needs_process_lookup: AtomicBool,
+    local_application_rules_active: AtomicBool,
     /// Live `find-process-mode` (issue #974): whether routing may walk the
     /// OS socket table for a flow's owner — `always` / `strict` / `off`.
     /// Per-tunnel and shared with the traffic ledger's app-lookup lane, so
@@ -376,7 +388,38 @@ impl TunnelInner {
         RoutingView {
             route: Arc::clone(&route),
             resolver: self.resolver(),
+            managed_process: None,
         }
+    }
+
+    /// Cheap test for TUN UDP admission, including the established-flow path.
+    pub fn local_application_lookup_enabled(&self) -> bool {
+        meow_common::process_lookup::PROCESS_LOOKUP_SUPPORTED
+            && !cfg!(target_env = "ohos")
+            && self.local_application_rules_active.load(Ordering::Acquire)
+            && *self.mode.read() == TunnelMode::Rule
+    }
+
+    pub(crate) async fn capture_tun_tcp_owner(&self, view: &mut RoutingView, metadata: &Metadata) {
+        if view.route.local_application_rules.is_none()
+            || metadata.conn_type != meow_common::ConnType::Tun
+            || metadata.is_internal()
+            || !metadata.special_proxy().is_empty()
+            || !metadata.special_rules().is_empty()
+            || *self.mode.read() != TunnelMode::Rule
+        {
+            return;
+        }
+        let (Some(src), Some(dst)) = (metadata.src_ip, metadata.dst_ip) else {
+            return;
+        };
+        view.managed_process = meow_common::process_lookup::find_managed_process(
+            Network::Tcp,
+            SocketAddr::new(src, metadata.src_port),
+            SocketAddr::new(dst, metadata.dst_port),
+        )
+        .await
+        .map(Arc::new);
     }
 
     /// Snapshot the current resolver generation: one short read lock +
@@ -1122,13 +1165,13 @@ impl TunnelInner {
         .ok()
     }
 
-    async fn match_local_application_rule<'a>(
+    fn match_local_application_rule<'a>(
         &self,
-        route: &'a RouteTable,
+        view: &'a RoutingView,
         metadata: &Metadata,
         evaluation: RouteEvaluation,
     ) -> Option<(CompiledMatchResult<'a>, Option<RematchCandidate>)> {
-        let table = route.local_application_rules.as_deref()?;
+        let table = view.route.local_application_rules.as_deref()?;
         if evaluation.is_preview()
             || metadata.conn_type != meow_common::ConnType::Tun
             || metadata.is_internal()
@@ -1138,18 +1181,18 @@ impl TunnelInner {
         {
             return None;
         }
-        // The ordinary process policy owns the flow memo. Keep this lookup's
-        // outcome in a private copy so fallback has exactly the original input.
-        let mut app = metadata.clone();
-        if app.process_path.is_empty() {
-            let info = self.scan_flow_process(metadata).await?;
-            fill_process_fields(&mut app, &info);
-        }
-        if app.process_path.is_empty() {
+        let owner = &view.managed_process.as_ref()?.process;
+        if owner.path.is_empty() {
             return None;
         }
+        // Ordinary subscription identities and their flow memo are separate
+        // from the evidence captured at TUN admission.
+        let mut app = metadata.clone();
+        app.process = owner.name.as_str().into();
+        app.process_path = owner.path.as_str().into();
+        app.uid = owner.uid;
         let rematch = std::cell::Cell::new(None);
-        let probe = Self::target_probe(route, &app, None, true, &rematch);
+        let probe = Self::target_probe(&view.route, &app, None, true, &rematch);
         let result = table.compiled.match_rules(&app, &table.rules, &probe)?;
         Some((result, rematch.take()))
     }
@@ -1185,9 +1228,7 @@ impl TunnelInner {
         let mut listener_seeded = !active.is_empty();
         let mut ip_attempted = false;
         let mut visited: std::collections::HashSet<SmolStr> = std::collections::HashSet::new();
-        let mut application = self
-            .match_local_application_rule(route, metadata, evaluation)
-            .await;
+        let mut application = self.match_local_application_rule(view, metadata, evaluation);
         loop {
             let (result, candidate, stats) = if let Some((result, candidate)) = application.take() {
                 (Some(result), candidate, None)
@@ -2139,6 +2180,7 @@ impl Tunnel {
                 health_checks: Mutex::new(crate::health_check::HealthCheckSupervisor::default()),
                 needs_ip_resolution: AtomicBool::new(false),
                 needs_process_lookup: AtomicBool::new(false),
+                local_application_rules_active: AtomicBool::new(false),
                 process_policy,
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
@@ -2799,6 +2841,9 @@ impl Tunnel {
             self.inner
                 .needs_process_lookup
                 .store(needs_process, Ordering::Relaxed);
+            self.inner
+                .local_application_rules_active
+                .store(route.local_application_rules.is_some(), Ordering::Release);
             let old = std::mem::replace(&mut *current, route);
             drop(current);
             if let Some(mode) = mode {
@@ -5113,7 +5158,18 @@ rules:
             rebuilt.local_application_rules,
         );
 
-        let calls = counting_hook(&tunnel, Some(owner()));
+        let view_with_owner = |process: ProcessInfo| {
+            tunnel
+                .inner()
+                .routing_view()
+                .with_managed_process(Some(Arc::new(ManagedProcess {
+                    pid: 42,
+                    socket: Some(87),
+                    process,
+                })))
+        };
+        let ordinary_calls = counting_hook(&tunnel, Some(owner()));
+        let unselected = view_with_owner(owner());
         for host in ["top.example", "sub.example", "provider.example"] {
             for network in [Network::Tcp, Network::Udp] {
                 let mut flow = Metadata {
@@ -5122,13 +5178,21 @@ rules:
                     host: host.into(),
                     ..flow_meta()
                 };
-                let target = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+                let target = tunnel
+                    .inner()
+                    .resolve_proxy_lazy_on(&unselected, &mut flow)
+                    .await
+                    .unwrap();
                 assert_eq!(target.adapter.name(), "DIRECT", "{network:?} {host}");
                 assert!(flow.process.is_empty() && flow.process_path.is_empty());
                 assert!(!flow.flow_lookup.process_attempted());
             }
         }
-        assert_eq!(scan_count(&calls), 6, "managed lookup must actually run");
+        assert_eq!(
+            scan_count(&ordinary_calls),
+            0,
+            "application evidence cannot activate ordinary lookup"
+        );
 
         // Prove each subscription fixture can match when its own lookup is enabled.
         tunnel.set_process_lookup_mode(ProcessLookupMode::Strict);
@@ -5140,11 +5204,12 @@ rules:
             let target = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
             assert_eq!(target.adapter.name(), "REJECT", "{host}");
         }
+        assert_eq!(scan_count(&ordinary_calls), 3);
         tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
 
         let mut selected = owner();
         selected.path = "/opt/应用, Suite/stub-owner".into();
-        let calls = counting_hook(&tunnel, Some(selected));
+        let picked = view_with_owner(selected.clone());
         for (conn_type, expected) in [
             (meow_common::ConnType::Tun, "REJECT"),
             (meow_common::ConnType::Http, "DIRECT"),
@@ -5154,14 +5219,13 @@ rules:
                 conn_type,
                 ..flow_meta()
             };
-            let target = tunnel.inner().resolve_proxy_lazy(&mut flow).await.unwrap();
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy_on(&picked, &mut flow)
+                .await
+                .unwrap();
             assert_eq!(target.adapter.name(), expected, "{conn_type:?}");
         }
-        assert_eq!(
-            scan_count(&calls),
-            1,
-            "only TUN may trigger managed lookups"
-        );
 
         for mode in [TunnelMode::Direct, TunnelMode::Global] {
             tunnel.set_mode(mode);
@@ -5169,27 +5233,39 @@ rules:
                 conn_type: meow_common::ConnType::Tun,
                 ..flow_meta()
             };
-            tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy_on(&picked, &mut flow)
+                .await
+                .unwrap();
+            assert_ne!(target.adapter.name(), "REJECT", "{mode:?}");
+            assert!(!tunnel.inner().local_application_lookup_enabled());
         }
-        assert_eq!(scan_count(&calls), 1, "only Rule mode may look up the app");
         tunnel.set_mode(TunnelMode::Rule);
 
-        for hit in [
-            None,
-            Some(ProcessInfo {
-                name: owner().name,
-                ..Default::default()
-            }),
-        ] {
-            let calls = counting_hook(&tunnel, hit);
+        let without_evidence = tunnel.inner().routing_view();
+        let basename_only = view_with_owner(ProcessInfo {
+            name: selected.name,
+            ..Default::default()
+        });
+        for view in [&without_evidence, &basename_only, &unselected] {
             let mut flow = Metadata {
                 conn_type: meow_common::ConnType::Tun,
+                process_path: selected.path.as_str().into(),
                 ..flow_meta()
             };
-            let target = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
-            assert_eq!(target.adapter.name(), "DIRECT", "unknown image path");
-            assert_eq!(scan_count(&calls), 1);
+            let target = tunnel
+                .inner()
+                .resolve_proxy_lazy_on(view, &mut flow)
+                .await
+                .unwrap();
+            assert_eq!(
+                target.adapter.name(),
+                "DIRECT",
+                "ordinary or stale metadata isn't owner evidence"
+            );
         }
+        assert_eq!(scan_count(&ordinary_calls), 3);
     }
 
     /// `always`: the pre-dispatch scan runs with NO process rule at all —

@@ -488,7 +488,8 @@ async fn route_inbound_tcp_scoped<C>(
     // is dropped — dialing it loops back into a fake-IP-routed inbound
     // (issue #618).
     let admission = inner.tcp_admission();
-    let routing = inner.routing_view();
+    let mut routing = inner.routing_view();
+    inner.capture_tun_tcp_owner(&mut routing, &metadata).await;
     if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
         return;
     }

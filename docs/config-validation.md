@@ -94,6 +94,13 @@ local desktop TUN traffic with a known executable path. The local list
 uses the existing rule syntax and main proxy registry. Malformed entries
 fail config validation even when `strict: false`.
 
+Local rules use a fresh native owner lookup against the original TUN
+endpoints. A missing path, wildcard-only source bind or competing owner
+leaves the flow to ordinary routing. On Windows the UDP table exposes a
+local bind and PID, so the lookup requires a unique exact local bind.
+Established TUN UDP associations are reused only while the current owner
+evidence agrees with the evidence used at admission.
+
 This lookup is independent of `find-process-mode:`. When no local rule
 matches, ordinary rules receive their original metadata and use their
 configured process lookup policy. HTTP and SOCKS listeners continue
