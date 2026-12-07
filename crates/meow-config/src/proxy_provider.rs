@@ -1327,7 +1327,7 @@ impl ProxyProvider {
     /// leaves the provider to the commit's detached fetch. Runs on a
     /// scoped thread + `current_thread` runtime for the same reason
     /// [`Self::initial_load_blocking`] does.
-    pub(crate) fn adopt_transferred_payload(&self, content: Vec<u8>) -> anyhow::Result<()> {
+    pub(crate) fn adopt_transferred_payload(&self, content: &[u8]) -> anyhow::Result<()> {
         let name = self.name.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::scope(|s| {
@@ -1340,7 +1340,7 @@ impl ProxyProvider {
                         .context("building temporary tokio runtime for proxy-provider load")?;
                     rt.block_on(async {
                         let _generation = self.refresh_lock.lock().await;
-                        self.ingest(&content, Source::Cache, EchResolution::Defer, false)
+                        self.ingest(content, Source::Cache, EchResolution::Defer, false)
                             .await
                             .map(|_| ())
                     })

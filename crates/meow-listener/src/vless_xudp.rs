@@ -198,6 +198,7 @@ struct MeterCharge {
 
 impl MeterCharge {
     fn acquire(meter: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
+        #[allow(deprecated, reason = "AtomicUsize::try_update requires Rust 1.95")]
         meter
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
                 let charged = pending.checked_add(bytes)?;

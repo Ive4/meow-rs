@@ -382,11 +382,7 @@ impl TunnelInner {
         .await;
         // A name form declined by the outbound can still be retried through
         // the same route. Only publish the final failure for that flow.
-        if retry_capability_error
-            && dial
-                .as_ref()
-                .is_err_and(|error| error.is_capability_error())
-        {
+        if retry_capability_error && dial.as_ref().is_err_and(MeowError::is_capability_error) {
             return dial;
         }
         let picked_leaf =

@@ -4343,7 +4343,7 @@ fn materialize_proxy_providers(
                     // re-parse the new one rejects (e.g. a REALITY node
                     // left without a profile) is a feed defect, not a
                     // config defect: the commit's detached fetch retries.
-                    if let Err(e) = provider.adopt_transferred_payload(content) {
+                    if let Err(e) = provider.adopt_transferred_payload(&content) {
                         warn!(provider = %name, error = %e,
                             "inherited proxy-provider payload failed to re-parse under \
                              the new client fingerprint; starting empty until a fetch succeeds");
@@ -10296,14 +10296,12 @@ fn build_named_listeners(
                 );
             }
         }
-        for (key, set) in [("padding-scheme", raw_l.padding_scheme.is_some())] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: anytls`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
+        if raw_l.padding_scheme.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
+            warn!(
+                "listeners[{}].padding-scheme: only meaningful on `type: anytls`, ignored; \
+                 remove it to suppress this warning",
+                raw_l.name
+            );
         }
         // VLESS-only fields set on another listener type warn — same
         // shape. (`type: vless` validates these keys inside its own

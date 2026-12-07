@@ -270,7 +270,7 @@ mod tests {
     fn explicit_plan_installs_exactly_and_teardown_reverses_every_owned_route() {
         let changes = std::sync::Arc::new(std::sync::Mutex::new(Changes::default()));
         let table = RecordingTable {
-            changes: changes.clone(),
+            changes: std::sync::Arc::clone(&changes),
             attempts: 0,
             fail_at: None,
         };
@@ -298,7 +298,7 @@ mod tests {
         for strict in [true, false] {
             let changes = std::sync::Arc::new(std::sync::Mutex::new(Changes::default()));
             let table = RecordingTable {
-                changes: changes.clone(),
+                changes: std::sync::Arc::clone(&changes),
                 attempts: 0,
                 fail_at: Some(2),
             };

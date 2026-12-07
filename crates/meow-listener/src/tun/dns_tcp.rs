@@ -31,7 +31,11 @@ async fn tcp_dns_reads_the_current_resolver_for_each_frame() {
     let slot = new_resolver_slot(resolver(10));
     let (mut client, server) = tokio::io::duplex(4096);
     let budget = Arc::new(Semaphore::new(64));
-    let task = tokio::spawn(serve_tcp_stream(server, slot.clone(), Arc::clone(&budget)));
+    let task = tokio::spawn(serve_tcp_stream(
+        server,
+        Arc::clone(&slot),
+        Arc::clone(&budget),
+    ));
     for (id, kind, last) in [(1u16, 1u16, 10u8), (2, 1, 11), (3, 28, 11)] {
         if id == 2 {
             slot.write().resolver = resolver(last);

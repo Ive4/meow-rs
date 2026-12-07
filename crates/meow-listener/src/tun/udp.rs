@@ -195,6 +195,7 @@ impl FlowTable {
     /// Saturating subtract: a delta missed by a future change must never
     /// wrap the shared gauge to `usize::MAX`.
     fn sub(&self, n: usize) {
+        #[allow(deprecated, reason = "AtomicUsize::try_update requires Rust 1.95")]
         let _ = self
             .gauge
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {

@@ -117,8 +117,11 @@ fn native_dns_changes_only_the_owned_test_adapter() {
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+
+    type AdapterState = (String, (u32, bool), bool);
+
     #[derive(Clone)]
-    struct Recording(Rc<RefCell<(String, (u32, bool), bool)>>);
+    struct Recording(Rc<RefCell<AdapterState>>);
     impl Port for Recording {
         fn dns(&mut self) -> io::Result<String> {
             Ok(self.0.borrow().0.clone())
@@ -146,7 +149,7 @@ mod tests {
         for previous in ["", "1.1.1.1,8.8.8.8"] {
             let state = Rc::new(RefCell::new((previous.to_owned(), (35, true), false)));
             let guard =
-                Scope::setup(Recording(state.clone()), "198.18.0.2".parse().unwrap()).unwrap();
+                Scope::setup(Recording(Rc::clone(&state)), "198.18.0.2".parse().unwrap()).unwrap();
             assert_eq!(state.borrow().0, "198.18.0.2");
             assert_eq!(state.borrow().1, (0, false));
             drop(guard);
@@ -157,10 +160,11 @@ mod tests {
     #[test]
     fn partial_setup_rolls_back_and_manual_adapter_changes_survive() {
         let state = Rc::new(RefCell::new(("1.1.1.1".into(), (35, true), true)));
-        assert!(Scope::setup(Recording(state.clone()), "198.18.0.2".parse().unwrap()).is_err());
+        assert!(Scope::setup(Recording(Rc::clone(&state)), "198.18.0.2".parse().unwrap()).is_err());
         assert_eq!(state.borrow().0, "1.1.1.1");
         state.borrow_mut().2 = false;
-        let guard = Scope::setup(Recording(state.clone()), "198.18.0.2".parse().unwrap()).unwrap();
+        let guard =
+            Scope::setup(Recording(Rc::clone(&state)), "198.18.0.2".parse().unwrap()).unwrap();
         state.borrow_mut().0 = "9.9.9.9".into();
         state.borrow_mut().1 = (9, false);
         drop(guard);

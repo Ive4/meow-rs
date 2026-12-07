@@ -100,8 +100,8 @@ async fn provider_rebuild_replaces_a_changed_scope_with_the_same_definition() {
     let cache = tmp.path().to_path_buf();
     let providers = prior.proxy_providers.clone();
     let registry = prior.provider_dialer_registry.clone();
-    let selection = prior.selection.clone();
-    let dns_cell = prior.provider_dns_cell.clone();
+    let selection = Arc::clone(&prior.selection);
+    let dns_cell = Arc::clone(&prior.provider_dns_cell);
     let next = tokio::task::spawn_blocking(move || {
         meow_config::rebuild_from_raw_runtime(
             &raw,

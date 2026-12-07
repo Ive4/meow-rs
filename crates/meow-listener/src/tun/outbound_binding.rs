@@ -97,7 +97,7 @@ fn default_interface_error(error: io::Error) -> io::Error {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if error
         .get_ref()
-        .is_some_and(|cause| cause.is::<super::MissingIpv4DefaultRoute>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::MissingIpv4DefaultRoute>)
     {
         return error;
     }
@@ -117,7 +117,7 @@ fn missing_default_route_is_preserved_for_the_host() {
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(error
         .get_ref()
-        .is_some_and(|cause| cause.is::<crate::MissingIpv4DefaultRoute>()));
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::MissingIpv4DefaultRoute>));
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

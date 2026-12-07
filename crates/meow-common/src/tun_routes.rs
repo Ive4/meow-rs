@@ -14,6 +14,10 @@ impl TunRouteLists {
     }
 
     /// Use the default routes when no inclusions are specified, then subtract exclusions.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "preserve the public Vec argument while ipnet aggregates by reference"
+    )]
     pub fn routes(&self, defaults: Vec<IpNet>) -> Vec<IpNet> {
         let include = if self.include.is_empty() {
             &defaults
