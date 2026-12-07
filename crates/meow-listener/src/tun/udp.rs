@@ -686,7 +686,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::resolve_hosts_override(&routing.resolver, &mut metadata) => result,
+        result = crate::udp_route::resolve_hosts_override(&routing, &mut metadata) => result,
     };
     let hosts_override = match hosts_override {
         Ok(overridden) => overridden,
@@ -729,7 +729,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::dial(inner, &routing.resolver, &target, &mut metadata, Some(dst), hosts_override) => result,
+        result = crate::udp_route::dial(inner, &routing, &target, &mut metadata, Some(dst), hosts_override) => result,
     };
     let (conn, dst_addr) = match dialed {
         Ok((conn, dst_addr)) => (

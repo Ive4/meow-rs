@@ -558,10 +558,9 @@ async fn run_session(
         }
         // Apply static hosts before scanning rules, using the same resolver
         // generation that recovered the FakeIP destination.
-        let hosts_override =
-            crate::udp_route::resolve_hosts_override(&routing.resolver, &mut metadata)
-                .await
-                .map_err(|e| e.to_string())?;
+        let hosts_override = crate::udp_route::resolve_hosts_override(&routing, &mut metadata)
+            .await
+            .map_err(|e| e.to_string())?;
         // Resolve lazily and keep the routing generation alive across the dial.
         let Some(target) = inner.resolve_proxy_lazy_on(&routing, &mut metadata).await else {
             return Err(format!(
@@ -580,7 +579,7 @@ async fn run_session(
 
         let (conn, dst_addr) = crate::udp_route::dial(
             &inner,
-            &routing.resolver,
+            &routing,
             &target,
             &mut metadata,
             claimed,

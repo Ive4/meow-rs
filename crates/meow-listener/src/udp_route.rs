@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use meow_common::{AdapterType, Metadata, ProxyPacketConn};
-use meow_dns::Resolver;
+use meow_tunnel::tunnel::RoutingView;
 use meow_tunnel::{ResolvedTarget, TunnelInner};
 
 /// Resolve an explicit `hosts:` override for a name-carrying flow before the
@@ -14,9 +14,10 @@ use meow_tunnel::{ResolvedTarget, TunnelInner};
 /// than silently falling back to the overridden name. The failure is the DNS
 /// lookup error/empty answer, so operators see and correct the bad alias.
 pub(crate) async fn resolve_hosts_override(
-    resolver: &Resolver,
+    routing: &RoutingView,
     metadata: &mut Metadata,
 ) -> meow_common::Result<bool> {
+    let resolver = &routing.resolver;
     if metadata.domain_udp_target().is_none() || !resolver.has_hosts_entry(&metadata.host) {
         return Ok(false);
     }
@@ -36,7 +37,7 @@ pub(crate) async fn resolve_hosts_override(
 /// a literal, resolve it and retry the dial without scanning the rules again.
 pub(crate) async fn dial(
     inner: &TunnelInner,
-    resolver: &Resolver,
+    routing: &RoutingView,
     target: &ResolvedTarget,
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
@@ -66,7 +67,7 @@ pub(crate) async fn dial(
         }
     }
     let conn = inner
-        .dial_routed_udp_with_literal_retry(target, metadata, resolver)
+        .dial_routed_udp_with_literal_retry(target, metadata, &routing.resolver)
         .await?;
 
     // The DNS outbound echoes the claimed destination as the reply source.
@@ -399,7 +400,7 @@ mod tests {
             let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
             let _conn = super::dial(
                 tunnel.inner(),
-                &tunnel.inner().resolver(),
+                &tunnel.inner().routing_view(),
                 &resolved,
                 &mut metadata,
                 None,
@@ -441,7 +442,7 @@ mod tests {
         let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
         let _conn = super::dial(
             tunnel.inner(),
-            &tunnel.inner().resolver(),
+            &tunnel.inner().routing_view(),
             &resolved,
             &mut metadata,
             None,
@@ -520,7 +521,7 @@ mod tests {
             adapter: Arc::new(group),
             rule_name: Default::default(),
             rule_payload: Default::default(),
-            route: view.route,
+            route: Arc::clone(&view.route),
         };
         let mut metadata = Metadata {
             network: Network::Udp,
@@ -529,16 +530,10 @@ mod tests {
             dst_ip: Some(ip),
             ..Default::default()
         };
-        let (conn, dst_addr) = super::dial(
-            tunnel.inner(),
-            &view.resolver,
-            &resolved,
-            &mut metadata,
-            None,
-            true,
-        )
-        .await
-        .unwrap();
+        let (conn, dst_addr) =
+            super::dial(tunnel.inner(), &view, &resolved, &mut metadata, None, true)
+                .await
+                .unwrap();
         assert!(
             metadata.host.is_empty(),
             "a remote pre-clearing shape must force clearing even when the \
