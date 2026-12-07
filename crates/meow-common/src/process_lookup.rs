@@ -573,8 +573,12 @@ mod platform {
         if !proc_processes_visible(&fs::read_to_string("/proc/self/mountinfo").ok()?) {
             return None;
         }
+        unique_pid_in_proc(std::path::Path::new("/proc"), inode)
+    }
+
+    fn unique_pid_in_proc(root: &std::path::Path, inode: u64) -> Option<u32> {
         let needle = format!("socket:[{inode}]");
-        unique_inspected_owner(fs::read_dir("/proc").ok()?.map(|entry| {
+        unique_inspected_owner(fs::read_dir(root).ok()?.map(|entry| {
             let entry = entry.map_err(|_| ())?;
             let Some(pid) = entry
                 .file_name()
@@ -619,29 +623,101 @@ mod platform {
     }
 
     fn process_holds_socket(process: &std::path::Path, needle: &str) -> Result<bool, ()> {
-        let fds = match fs::read_dir(process.join("fd")) {
-            Ok(fds) => fds,
-            // The main thread may have exited while the process is alive.
-            // An absent fd directory alone does not prove that all its FDs closed.
+        let Some(tasks) = task_ids(process)? else {
+            return Ok(false);
+        };
+        let task_dir = process.join("task");
+        let mut found = false;
+        // A task can unshare its FD table. Inspect the entire thread group
+        // and report one process owner even if several of its tasks match.
+        for tid in &tasks {
+            let fds = fs::read_dir(task_dir.join(tid).join("fd")).map_err(|_| ())?;
+            for fd in fds {
+                match fs::read_link(fd.map_err(|_| ())?.path()) {
+                    Ok(link) => found |= link.as_os_str() == needle,
+                    // A vanished descriptor has no target to inspect.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+        match task_ids(process)? {
+            Some(current) if current == tasks => Ok(found),
+            None => Ok(false),
+            // A changed list cannot establish coverage of all live task tables.
+            Some(_) => Err(()),
+        }
+    }
+
+    fn task_ids(process: &std::path::Path) -> Result<Option<Vec<std::ffi::OsString>>, ()> {
+        let entries = match fs::read_dir(process.join("task")) {
+            Ok(entries) => entries,
+            // A missing task directory alone does not prove the group exited:
+            // the group leader may have exited before its worker threads.
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && fs::symlink_metadata(process)
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(false)
+                return Ok(None);
             }
             Err(_) => return Err(()),
         };
-        for fd in fds {
-            match fs::read_link(fd.map_err(|_| ())?.path()) {
-                Ok(link) if link.as_os_str() == needle => return Ok(true),
-                Ok(_) => {}
-                // read_link reads the named descriptor and never follows it.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(()),
-            }
+        let mut ids = entries
+            .map(|entry| entry.map(|entry| entry.file_name()).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Err(());
         }
-        Ok(false)
+        ids.sort_unstable();
+        Ok(Some(ids))
+    }
+
+    #[cfg(test)]
+    fn mock_fd_table(root: &std::path::Path, location: &str, socket: bool) {
+        let dir = root.join(location);
+        fs::create_dir_all(&dir).unwrap();
+        if socket {
+            std::os::unix::fs::symlink("socket:[551]", dir.join("3")).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_finds_a_socket_held_only_by_a_nonleader_task() {
+        let proc = tempfile::tempdir().unwrap();
+        mock_fd_table(proc.path(), "41/fd", false);
+        mock_fd_table(proc.path(), "41/task/41/fd", false);
+        mock_fd_table(proc.path(), "41/task/42/fd", true);
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), Some(41));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_rejects_an_apparent_owner_when_a_nonleader_competes() {
+        let proc = tempfile::tempdir().unwrap();
+        mock_fd_table(proc.path(), "41/fd", true);
+        mock_fd_table(proc.path(), "41/task/41/fd", true);
+        mock_fd_table(proc.path(), "60/fd", false);
+        mock_fd_table(proc.path(), "60/task/60/fd", false);
+        mock_fd_table(proc.path(), "60/task/61/fd", true);
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_deduplicates_threads_and_rejects_incomplete_task_coverage() {
+        let proc = tempfile::tempdir().unwrap();
+        mock_fd_table(proc.path(), "41/fd", true);
+        mock_fd_table(proc.path(), "41/task/41/fd", true);
+        mock_fd_table(proc.path(), "41/task/42/fd", true);
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), Some(41));
+
+        let task = proc.path().join("41/task/43");
+        fs::create_dir(&task).unwrap();
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), None);
+        fs::write(task.join("fd"), "").unwrap();
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), None);
     }
 
     #[cfg(test)]
