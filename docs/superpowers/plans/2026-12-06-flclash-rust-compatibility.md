@@ -291,14 +291,14 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 20: Android TUN
 
-**Files:** `integrations/flclash/src/mobile.rs`、`integrations/flclash/src/mobile_tun.rs`、`integrations/flclash/tests/mobile_contract.rs`。目标机用独立 JNI 测试夹具调用仓库内已有入口。
+**Files:** `integrations/flclash/src/mobile.rs`、`integrations/flclash/src/mobile_tun.rs`、`integrations/flclash/tests/mobile_contract.rs`、`integrations/flclash/tests/support/android_vpn/`、`docs/flclash-core.md`。
 
 **Interfaces:** 通过现有 JNI 配置、socket protect、VPN fd 和停止命令验证 Core。
 
 - [ ] **写失败用例。** 新增 android_tun_fd_and_protection；目标设备覆盖授权、出站保护、传输、fd 转移、重启或停止。用测试专用握手材料。
-- [ ] **执行 RED。** `cargo test --manifest-path $bridge --locked --test mobile_contract android_tun_fd_and_protection`。基线契约或目标设备缺失某项预期性质。
-- [ ] **实现。** 让设备生命周期和 Core 代际共享正确的 fd 所有权和出站排除。
-- [ ] **验证 GREEN 和回归。** 同一命令及移动端契约绿色，按目标 Android ABI 另附设备上的授权、转发与停止证据。
+- [ ] **执行 RED。** `cargo +1.100.1 test --manifest-path $bridge --locked --test mobile_contract android_tun_fd_and_protection`。用独立 Android VPN 夹具加载同一基线的发布版 Core，复现无效替换对当前会话的影响。
+- [ ] **实现。** 在退出现有 TUN 前注册新的 fd，并在两个代际的收发任务之间切换出站保护回调。
+- [ ] **验证 GREEN 和回归。** 运行目标测试和 `mobile_contract`、`mobile_packets`、`mobile_procfs`、`mobile_ohos`、`tun_routes`、`methods_contract`。在 Android x86_64 环境中使用发布构建，验证授权、TCP 和 UDP 保护、停止和重启，记录运行结果及构建 ABI。
 - [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `fix(flclash): align Android TUN lifecycle` 并记录 `git rev-parse HEAD`。
 
 ### Task 21: HarmonyOS TUN

@@ -155,6 +155,7 @@ mod android {
         object: GlobalRef,
     }
     static TUN: RwLock<Option<Arc<Callback>>> = RwLock::new(None);
+    static TUN_LIFECYCLE: Mutex<()> = Mutex::const_new(());
     static EVENTS: Mutex<Option<(CancellationToken, JoinHandle<()>)>> = Mutex::const_new(None);
     static SDK_LEVEL: AtomicI32 = AtomicI32::new(29);
 
@@ -443,29 +444,26 @@ mod android {
             let options = text(env, &options)?;
             let callback = Callback::new(env, handler)?;
             let result = crate::runtime().block_on(async {
+                let _lifecycle = TUN_LIFECYCLE.lock().await;
                 let options = TunOptions::parse(&address, &dns, &options)?;
                 let core = crate::shared_core();
                 let engine = core.active()?;
-                *TUN.write() = Some(callback.clone());
-                let result = crate::mobile_tun::start(
+                crate::mobile_tun::start_with_activation(
                     owned.as_raw_fd(),
                     engine.state.tunnel.clone(),
                     options,
-                    callback,
+                    callback.clone(),
+                    |running| *TUN.write() = running.then_some(callback),
                 )
-                .await;
-                if result.is_ok() {
-                    if let Err(error) = invoke_value("startListener", Value::Null).await {
-                        let _ = crate::mobile_tun::stop().await;
-                        *TUN.write() = None;
-                        return Err(error);
-                    }
-                    let _ = invoke_value("resetConnections", Value::Null).await;
-                    core.route_changed(false);
-                } else {
+                .await?;
+                if let Err(error) = invoke_value("startListener", Value::Null).await {
+                    let _ = crate::mobile_tun::stop().await;
                     *TUN.write() = None;
+                    return Err(error);
                 }
-                result
+                let _ = invoke_value("resetConnections", Value::Null).await;
+                core.route_changed(false);
+                Ok(())
             });
             if let Err(error) = &result {
                 tracing::error!("Mobile TUN start failed: {error}");
@@ -481,6 +479,7 @@ mod android {
     ) {
         export(&mut env, (), |_| {
             crate::runtime().block_on(async {
+                let _lifecycle = TUN_LIFECYCLE.lock().await;
                 let _ = crate::mobile_tun::stop().await;
                 let _ = invoke_value("stopListener", Value::Null).await;
                 *TUN.write() = None;

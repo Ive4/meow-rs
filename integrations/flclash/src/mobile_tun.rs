@@ -556,8 +556,16 @@ mod fd {
         options: TunOptions,
         owners: Arc<dyn OwnerResolver>,
     ) -> Result<()> {
-        let mut active = ACTIVE.lock().await;
-        stop_locked(&mut active).await?;
+        start_with_activation(fd, tunnel, options, owners, |_| {}).await
+    }
+
+    pub(crate) async fn start_with_activation(
+        fd: RawFd,
+        tunnel: Tunnel,
+        options: TunOptions,
+        owners: Arc<dyn OwnerResolver>,
+        activate: impl FnOnce(bool),
+    ) -> Result<()> {
         if fd < 0 {
             bail!("Invalid VPN file descriptor");
         }
@@ -573,9 +581,17 @@ mod fd {
         {
             return Err(io::Error::last_os_error().into());
         }
-        let device = Arc::new(AsyncFd::new(owned)?);
+        // SAFETY: The private OwnedFd keeps the duplicate open for the registration.
+        let device = Arc::new(unsafe { AsyncFd::register(owned) }.map_err(io::Error::from)?);
+
+        let mut active = ACTIVE.lock().await;
         let os_routes = options.os_routes.clone();
-        let mut session = PacketSession::start(tunnel, options, owners)?;
+        let session = stop_locked(&mut active)
+            .await
+            .and_then(|()| PacketSession::start(tunnel, options, owners));
+        // Change the platform callback after the old pumps exit and before new pumps start.
+        activate(session.is_ok());
+        let mut session = session?;
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let task = tokio::spawn(async move {
@@ -700,5 +716,7 @@ mod fd {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use fd::start_with_activation;
 #[cfg(unix)]
 pub use fd::{start, stop, validate_routes};

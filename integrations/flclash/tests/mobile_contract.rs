@@ -176,6 +176,65 @@ async fn owner_broker_bounds_pending_work_and_ignores_stale_answers() {
     assert!(broker.take().is_empty());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn android_tun_fd_and_protection() {
+    use flclash::engine::Engine;
+    use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+
+    struct NoOwner;
+    #[async_trait]
+    impl OwnerResolver for NoOwner {
+        async fn resolve(&self, _: u8, _: SocketAddr, _: SocketAddr) -> Option<Owner> {
+            None
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let (logs, _) = tokio::sync::broadcast::channel(16);
+    let engine = Engine::create(&json!({"mode":"direct"}), home.path(), logs)
+        .await
+        .unwrap();
+    let options = TunOptions::parse(
+        "198.18.20.1/30",
+        "",
+        r#"{"mtu":1500,"ipv6":false,"routes":["10.0.2.2/32"]}"#,
+    )
+    .unwrap();
+    let (descriptor, _peer) = UnixDatagram::pair().unwrap();
+    let tunnel = engine.state.tunnel.clone();
+    let owners = Arc::new(NoOwner);
+    mobile_tun::start(
+        descriptor.as_raw_fd(),
+        tunnel.clone(),
+        options.clone(),
+        owners.clone(),
+    )
+    .await
+    .unwrap();
+    drop(descriptor);
+
+    let other_routes = json!({"tun":{"route-address":["203.0.113.0/24"]}});
+    let before = mobile_tun::validate_routes(&other_routes).await;
+    let regular = tempfile::tempfile().unwrap();
+    let rejected = mobile_tun::start(regular.as_raw_fd(), tunnel, options, owners).await;
+    let after = mobile_tun::validate_routes(&other_routes).await;
+    mobile_tun::stop().await.unwrap();
+
+    assert!(
+        rejected.is_err(),
+        "a regular file cannot act as a VPN device"
+    );
+    assert_eq!(before.unwrap_err().code, "unsupported_config");
+    assert_eq!(
+        after
+            .expect_err("rejected descriptor must preserve the current VPN routes")
+            .code,
+        "unsupported_config"
+    );
+    assert!(mobile_tun::validate_routes(&other_routes).await.is_ok());
+}
+
 #[tokio::test]
 async fn preconfig_tun_keeps_reject_policy_and_disk_until_real_setup_commits() {
     use flclash::{core::Core, probe};

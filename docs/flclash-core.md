@@ -55,7 +55,7 @@ method signatures, and callback method names to
 | `quickSetup(String init, String setup, ResultHandler result)` | Initialize the Core home and apply the profile. Wait for the callback before starting the listener. |
 | `invokeMethod(String request, ResultHandler result)` | Send the FlClash JSON method envelope. Use the result callback to correlate replies. |
 | `setEventListener(ResultHandler handler)` | Register a callback for Core event envelopes. Dispatch UI work to the UI thread. |
-| `startTun(int fd, TunHandler handler, String stack, String address, String dns, String options) → boolean` | Pass a nonnegative fd detached from the Android descriptor wrapper. Ownership transfers even if setup fails. Rust holds its own duplicate for the active TUN. |
+| `startTun(int fd, TunHandler handler, String stack, String address, String dns, String options) → boolean` | Pass a nonnegative fd detached from the Android descriptor wrapper. Ownership transfers even if setup fails. Rust registers the duplicate before retiring the active TUN, so a rejected descriptor leaves the active generation available. |
 | `stopTun()` | Stop and join the TUN generation. Serialize start and stop in the service. |
 | `startListener()` and `stopListener()` | Control listeners when the service has no TUN. |
 | `backupCodec(byte[] request) → byte[]` | Synchronous UTF-8 JSON codec. Run on a worker. |
@@ -65,6 +65,33 @@ Implement `TunHandler.protect(int fd) → boolean` with
 outbound dialer. Expose `resolveUid(int protocol, String local, String remote)`
 and `resolvePackage(int uid)` for connection owner lookup. Keep the callbacks
 available through TUN stop and preserve their JVM names through shrinking.
+
+### Android VPN fixture
+
+Use an isolated Android x86_64 emulator and a Core built with the release
+profile for `x86_64-linux-android`. The fixture uses the existing JNI class and
+Android `VpnService` APIs. Run its echo server on the emulator host.
+
+```bash
+python3 integrations/flclash/tests/support/android_vpn/echo_peer.py
+```
+
+Build the fixture APK with JDK 21 and Android SDK 36 on Windows. Pass the
+Core release library and the matching NDK `libc++_shared.so`.
+
+```powershell
+./integrations/flclash/tests/support/android_vpn/build-fixture.ps1 `
+    -CoreLibrary path/to/libflclash_rust-x86_64-linux-android.so `
+    -SharedRuntime path/to/libc++_shared-x86_64-linux-android.so `
+    -OutputDirectory path/to/fixture-output -TestKey path/to/fixture-signing.p12
+```
+
+Install `fixture.apk`, open the app, and start the checks. Cancel the first
+VPN prompt to verify that the fixture reports a declined authorization.
+Start the checks again and allow the VPN. The app reports each result and
+ends with `PASS android_tun_fd_and_protection`. The VPN route captures only
+the emulator host alias at `10.0.2.2` for the fixture application. The echo
+peer listens on host loopback at port 17720.
 
 ## HarmonyOS C ABI
 
