@@ -1,7 +1,7 @@
 pub const ENGINE: &str = "meow-rs";
 pub const ENGINE_VERSION: &str = match option_env!("FLCLASH_ENGINE_VERSION") {
     Some(version) => version,
-    None => "0.30.0",
+    None => "0.31.0",
 };
 
 pub mod backup;

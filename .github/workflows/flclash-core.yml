@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: New fork release tag, for example v0.30.0-f.2
+        description: Fork release tag in vX.Y.Z-f.N format using the workspace version
         required: true
         type: string
       publish:

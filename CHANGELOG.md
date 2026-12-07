@@ -8,7 +8,18 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-07
+
 ### Added
+
+- Add TUIC v4 and v5, ShadowsocksR, Hysteria v1, SSH, and Mieru outbounds.
+  Enable WireGuard outbounds in the FlClash Core build.
+- Add route previews and connection diagnostics, with UDP sessions in the
+  connection list.
+- Import Shadowrocket configuration files and manage rule and DNS overlays
+  through configuration modules.
+- Add redirects and Map Local responses for explicit HTTP proxy requests.
+- Apply listener and GeoData updates at runtime with rollback on failure.
 
 - With `connection-notes` enabled, the recent connection history keeps
   completed UDP flows and UDP dial failures, including byte counts and
@@ -66,6 +77,9 @@ the canonical, in-repo source a release is cut from.
 - **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
 
 ### Fixed
+
+- Keep the active Android and OpenHarmony VPN when a replacement TUN
+  descriptor is invalid.
 
 - Resolve cold proxy server hostnames through applicable unproxied DNS
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
