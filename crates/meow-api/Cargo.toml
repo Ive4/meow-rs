@@ -62,13 +62,16 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # `external-controller-pipe` installs a per-owner SDDL security descriptor
 # on every pipe instance (issue #974).
+# RSS sampling uses the current process working set.
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
 ] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(any(target_os = "linux", windows)))'.dependencies]
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 
 [dev-dependencies]

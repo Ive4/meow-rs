@@ -7318,7 +7318,35 @@ async fn read_rss_bytes() -> u64 {
     parse_vmrss_bytes(&status).unwrap_or(0)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+async fn read_rss_bytes() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: GetCurrentProcess takes no arguments and returns a pseudohandle.
+    let process = unsafe { GetCurrentProcess() };
+    read_process_working_set_bytes(process)
+}
+
+#[cfg(windows)]
+fn read_process_working_set_bytes(process: windows_sys::Win32::Foundation::HANDLE) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+
+    // Query one process with a fixed-size buffer to avoid a system-wide snapshot.
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
+    // SAFETY: counters points to a writable structure of size bytes.
+    if unsafe { K32GetProcessMemoryInfo(process, &mut counters, size) } == 0 {
+        return 0;
+    }
+    counters.WorkingSetSize as u64
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn read_rss_bytes() -> u64 {
     tokio::task::spawn_blocking(|| {
         use sysinfo::{Pid, ProcessesToUpdate, System};
@@ -8480,7 +8508,8 @@ mod tests {
     }
 
     /// End-to-end over whichever branch this target compiles: on Linux the
-    /// real `/proc/self/status` read + `VmRSS:` parse, elsewhere `sysinfo`.
+    /// real `/proc/self/status` read + `VmRSS:` parse, on Windows the process
+    /// working set, elsewhere `sysinfo`.
     /// A running test process always has resident pages, so `0` (the
     /// failure sentinel) means the probe is broken on this platform. The
     /// upper bound catches a unit mix-up (KiB not scaled, or scaled twice).
@@ -8492,6 +8521,19 @@ mod tests {
             (1 << 20..1 << 40).contains(&rss),
             "RSS {rss} B is outside a plausible 1 MiB..1 TiB range"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rss_reads_current_process_without_a_tokio_runtime() {
+        let rss = futures::executor::block_on(read_rss_bytes());
+        assert!(rss > 0, "current process RSS was unavailable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rss_returns_zero_for_an_invalid_process_handle() {
+        assert_eq!(read_process_working_set_bytes(std::ptr::null_mut()), 0);
     }
 }
 

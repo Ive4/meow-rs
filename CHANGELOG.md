@@ -67,6 +67,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Avoid a Windows allocation-failure crash during controller RSS sampling by
+  querying the current process working set directly.
 - Resolve cold proxy server hostnames through applicable unproxied DNS
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
 - SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when
