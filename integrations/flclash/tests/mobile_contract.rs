@@ -8,6 +8,9 @@ use meow_common::Network;
 use serde_json::json;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+#[cfg(unix)]
+static FD_TUN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn tun_settings_validate_real_device_inputs() {
     let options = TunOptions::parse(
@@ -182,6 +185,8 @@ async fn android_tun_fd_and_protection() {
     use flclash::engine::Engine;
     use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
 
+    let _serial = FD_TUN_TESTS.lock().await;
+
     struct NoOwner;
     #[async_trait]
     impl OwnerResolver for NoOwner {
@@ -320,4 +325,117 @@ async fn preconfig_tun_keeps_reject_policy_and_disk_until_real_setup_commits() {
         .unwrap()
         .contains("DIRECT"));
     core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn harmony_tun_restores_and_protects() {
+    use flclash::{ipc, ohos};
+    use serde_json::Value;
+    use std::{
+        ffi::{c_char, CStr, CString},
+        os::{fd::AsRawFd, unix::net::UnixDatagram},
+    };
+    use tokio::{net::TcpListener, task::spawn_blocking, time::timeout};
+
+    let _serial = FD_TUN_TESTS.lock().await;
+
+    fn take_error(value: *mut c_char) -> Option<String> {
+        if value.is_null() {
+            return None;
+        }
+        // The C ABI returns an owned NUL-terminated error string.
+        let message = unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { ohos::FlClashFree(value) };
+        Some(message)
+    }
+
+    async fn start_tun(fd: i32, settings: &CString) -> Option<String> {
+        let settings = settings.clone();
+        spawn_blocking(move || take_error(unsafe { ohos::FlClashStartTun(fd, settings.as_ptr()) }))
+            .await
+            .unwrap()
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token = uuid::Uuid::new_v4().simple().to_string().repeat(2);
+    let settings = CString::new(
+        json!({"address":listener.local_addr().unwrap().to_string(),"token":token}).to_string(),
+    )
+    .unwrap();
+    let (finished, result) = tokio::sync::oneshot::channel();
+    let core = std::thread::spawn(move || {
+        let _ = finished.send(take_error(unsafe { ohos::FlClashRun(settings.as_ptr()) }));
+    });
+    let (mut controller, _) = timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), ipc::read_frame(&mut controller))
+            .await
+            .unwrap()
+            .unwrap(),
+        token.as_bytes()
+    );
+    for (method, arguments) in [
+        ("initClash", json!({"home-dir":home.path(),"version":35})),
+        ("startListener", Value::Null),
+    ] {
+        let request = json!({"id":method,"method":method,"arguments":arguments}).to_string();
+        let response: Value = timeout(Duration::from_secs(3), async {
+            ipc::write_frame(&mut controller, request.as_bytes())
+                .await
+                .unwrap();
+            serde_json::from_slice(&ipc::read_frame(&mut controller).await.unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(response["result"], true, "{response}");
+    }
+
+    let settings = CString::new(
+        r#"{"address":"198.18.21.1/30","dns":"198.18.21.2","mtu":1500,"ipv6":false,"routes":["10.0.2.2/32"]}"#,
+    )
+    .unwrap();
+    let (descriptor, peer) = UnixDatagram::pair().unwrap();
+    descriptor
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let fd = descriptor.as_raw_fd();
+    let unmatched = json!({"tun":{"route-address":["203.0.113.0/24"]}});
+    assert_eq!(start_tun(fd, &settings).await, None);
+    assert!(mobile_tun::validate_routes(&unmatched).await.is_err());
+
+    let invalid = tempfile::tempfile().unwrap();
+    let rejected = start_tun(invalid.as_raw_fd(), &settings).await;
+    assert!(rejected.is_some());
+    assert!(
+        invalid.metadata().is_ok(),
+        "the caller owns the rejected descriptor"
+    );
+    assert!(mobile_tun::validate_routes(&unmatched).await.is_err());
+
+    spawn_blocking(|| ohos::FlClashStopTun()).await.unwrap();
+    assert!(mobile_tun::validate_routes(&unmatched).await.is_ok());
+    let payload = b"caller still owns the descriptor";
+    peer.send(payload).unwrap();
+    let mut received = [0; 64];
+    let size = descriptor.recv(&mut received).unwrap();
+    assert_eq!(&received[..size], payload);
+
+    assert_eq!(start_tun(fd, &settings).await, None);
+    assert!(mobile_tun::validate_routes(&unmatched).await.is_err());
+    ohos::FlClashStopCore();
+    let error = timeout(Duration::from_secs(3), result)
+        .await
+        .unwrap()
+        .unwrap();
+    core.join().unwrap();
+    assert_eq!(error, None);
+    assert!(mobile_tun::validate_routes(&unmatched).await.is_ok());
+    assert!(descriptor.local_addr().is_ok());
 }

@@ -1,0 +1,35 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "mainElement": "CheckAbility",
+    "deviceTypes": [
+      "default"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "abilities": [
+      {
+        "name": "CheckAbility",
+        "srcEntry": "./ets/CheckAbility.ets",
+        "exported": true,
+        "startWindowIcon": "$media:test_icon",
+        "startWindowBackground": "$color:window_background"
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "CheckVpn",
+        "srcEntry": "./ets/CheckVpn.ets",
+        "type": "vpn",
+        "exported": false
+      }
+    ],
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.INTERNET"
+      }
+    ]
+  }
+}
