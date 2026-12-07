@@ -1204,8 +1204,15 @@ impl TunnelInner {
         app.process_path = owner.path.as_str().into();
         app.uid = owner.uid;
         let rematch = std::cell::Cell::new(None);
-        let probe = Self::target_probe(&view.route, &app, None, true, &rematch);
+        let live_pass = std::cell::Cell::new(false);
+        let probe = RouteTargetProbe {
+            live_pass: Some(&live_pass),
+            ..Self::target_probe(&view.route, &app, None, true, &rematch)
+        };
         let result = table.compiled.match_rules(&app, &table.rules, &probe)?;
+        if live_pass.get() {
+            return None;
+        }
         Some((result, rematch.take()))
     }
 
@@ -1544,6 +1551,7 @@ impl TunnelInner {
             stats,
             fail_closed_udp,
             rematch,
+            live_pass: None,
         }
     }
 
@@ -1985,6 +1993,8 @@ struct RouteTargetProbe<'a> {
     /// The rematch leaf a matched target unwrapped to — stashed so the
     /// caller can commit its re-entry after the scan returns it.
     rematch: &'a std::cell::Cell<Option<RematchCandidate>>,
+    /// Managed application scans end at a live PASS and resume ordinary rules.
+    live_pass: Option<&'a std::cell::Cell<bool>>,
 }
 
 /// `true` when `adapter` dials through a DIRECT/COMPATIBLE hop for
@@ -2110,6 +2120,11 @@ impl TargetProbe for RouteTargetProbe<'_> {
         };
         // upstream order: membership, then the Unwrap walk, then UDP.
         if self.unwraps_to(Arc::clone(p), AdapterType::Pass) {
+            if let Some(live_pass) = self.live_pass {
+                // Stop before the managed rule's missing-target fallback.
+                live_pass.set(true);
+                return TargetCheck::Usable;
+            }
             return TargetCheck::Pass;
         }
         // A rematch leaf redirects the scan before any transport check —
@@ -5278,6 +5293,88 @@ rules:
             );
         }
         assert_eq!(scan_count(&ordinary_calls), 3);
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[tokio::test]
+    async fn managed_app_lookup_distinguishes_live_pass_from_a_missing_target() {
+        for (declared_type, udp_off, tcp, udp) in [
+            ("select", false, "tcp-only", "DIRECT"),
+            ("unsupported-fixture", false, "REJECT", "REJECT"),
+            ("select", true, "tcp-only", "REJECT"),
+        ] {
+            let condition = r"(IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:\A/usr/bin/stub\-owner\z))";
+            let udp_rule = if udp_off {
+                format!("  - 'AND,({condition},(NETWORK,UDP)),REJECT'\n")
+            } else {
+                String::new()
+            };
+            let raw = meow_config::parse_raw_yaml(&format!(
+                r#"
+proxies:
+  - {{name: tcp-only, type: socks5, server: 127.0.0.1, port: 1080, udp: false}}
+proxy-groups:
+  - {{name: ' Chosen, Group ', type: {declared_type}, proxies: [PASS]}}
+  - {{name: app-alias, type: select, proxies: [' Chosen, Group ']}}
+local-application-rules:
+{udp_rule}  - 'AND,({condition}),app-alias'
+  - 'AND,({condition}),REJECT'
+rules: ['MATCH,PASS', 'MATCH,tcp-only', 'MATCH,DIRECT']
+"#
+            ))
+            .unwrap();
+            let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+            assert_eq!(
+                rebuilt.proxies.contains_key("app-alias"),
+                declared_type == "select"
+            );
+            let tunnel = test_tunnel();
+            tunnel.set_mode(TunnelMode::Rule);
+            tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+            tunnel.update_routing_with_local_applications(
+                rebuilt.proxies,
+                rebuilt.rules,
+                rebuilt.sub_rules,
+                rebuilt.dialer_registry,
+                rebuilt.local_application_rules,
+            );
+            let view = tunnel
+                .inner()
+                .routing_view()
+                .with_managed_process(Some(Arc::new(ManagedProcess {
+                    pid: 42,
+                    socket: Some(87),
+                    process: owner(),
+                })));
+            for (network, managed, ordinary) in [
+                (Network::Tcp, tcp, "tcp-only"),
+                (Network::Udp, udp, "DIRECT"),
+            ] {
+                for (conn_type, expected) in [
+                    (meow_common::ConnType::Tun, managed),
+                    (meow_common::ConnType::Socks5, ordinary),
+                ] {
+                    let mut flow = Metadata {
+                        conn_type,
+                        network,
+                        ..flow_meta()
+                    };
+                    let target = tunnel
+                        .inner()
+                        .resolve_proxy_lazy_on(&view, &mut flow)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        target.adapter.name(),
+                        expected,
+                        "{declared_type}, udp_off={udp_off}, {network:?}, {conn_type:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// `always`: the pre-dispatch scan runs with NO process rule at all —
