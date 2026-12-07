@@ -123,6 +123,7 @@ pub struct Config {
     /// upstream.
     pub provider_dns_cell: meow_dns::DnsOutboundCell,
     pub rules: Vec<Box<dyn Rule>>,
+    pub local_application_rules: Vec<Box<dyn Rule>>,
     /// The `sub-rules:` blocks `listeners[].rule` selects by name —
     /// published into the route table in the same snapshot as `rules` so
     /// a listener's named scan never observes a block and a route that
@@ -2709,6 +2710,7 @@ mod save_scratch_tests {
 pub struct RebuildResult {
     pub proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     pub rules: Vec<Box<dyn Rule>>,
+    pub local_application_rules: Vec<Box<dyn Rule>>,
     /// The `sub-rules:` blocks this build parsed — passed through to
     /// `Tunnel::update_routing`/`reload_routing` so a listener's `rule:`
     /// override publishes in the same route snapshot as `rules`.
@@ -5453,6 +5455,13 @@ fn rebuild_from_raw_impl(
     )
     .map_err(|e| rule_admission_err(&e))?;
 
+    let local_application_rules = rule_parser::parse_rules(
+        raw.local_application_rules.as_deref().unwrap_or_default(),
+        &meow_rules::ParserContext::empty(),
+        true,
+    )
+    .map_err(|error| rule_admission_err(&anyhow::anyhow!("local-application-rules: {error}")))?;
+
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
     // defined block — plain, conditional or fallback form alike (issue
     // #974). `parse_rules_full` warns on unknown blocks; promote
@@ -5514,6 +5523,7 @@ fn rebuild_from_raw_impl(
     Ok(RebuildResult {
         proxies,
         rules,
+        local_application_rules,
         sub_rules,
         dialer_registry: registry.clone(),
         rule_providers,
@@ -10875,7 +10885,7 @@ async fn build_config_inner(
     // re-asserts the same object on every later install (issue #974).
     *provider_dns_cell.write() = Some(Arc::clone(&dns_config.resolver_slot));
 
-    let (proxies, rules, sub_rules, _) = {
+    let (proxies, rules, local_application_rules, sub_rules) = {
         let res = rebuild_from_raw_impl_async(
             raw.clone(),
             cache_dir_buf.clone(),
@@ -10893,7 +10903,12 @@ async fn build_config_inner(
             Some(rule_providers.clone()),
         )
         .await?;
-        (res.proxies, res.rules, res.sub_rules, res.dialer_registry)
+        (
+            res.proxies,
+            res.rules,
+            res.local_application_rules,
+            res.sub_rules,
+        )
     };
 
     // Listener config — `named_listeners`, `tcp_keepalive` and `lan_acl`
@@ -11013,6 +11028,7 @@ async fn build_config_inner(
         provider_dialer_registry,
         provider_dns_cell,
         rules,
+        local_application_rules,
         sub_rules,
         rule_providers,
         dropped_providers,

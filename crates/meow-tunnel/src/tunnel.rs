@@ -54,6 +54,7 @@ pub struct RouteTable {
     pub rules: Arc<Vec<Box<dyn Rule>>>,
     pub domain_index: Arc<DomainIndex>,
     pub compiled_rules: Arc<CompiledRuleSet>,
+    pub(crate) local_application_rules: Option<Arc<SubRuleRoute>>,
     /// `sub-rules:` blocks a named listener's `rule:` override selects by
     /// name. Published inside the same snapshot as `rules`/`proxies` so a
     /// flow never observes a block and a route that disagree.
@@ -89,6 +90,7 @@ impl RouteTable {
         sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
         prior: Option<&RouteTable>,
+        local_application_rules: Vec<Box<dyn Rule>>,
     ) -> Self {
         let rule_stats = prior.map_or_else(
             || crate::rule_stats::RuleStats::new(rules.len()),
@@ -97,11 +99,18 @@ impl RouteTable {
         let domain_index = DomainIndex::build(&rules);
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         let sub_rules = compile_sub_rule_routes(sub_rules);
+        let local_application_rules = (!local_application_rules.is_empty()).then(|| {
+            Arc::new(SubRuleRoute {
+                compiled: CompiledRuleSet::build(&local_application_rules),
+                rules: Arc::new(local_application_rules),
+            })
+        });
         Self {
             rule_stats: Arc::new(rule_stats),
             rules: Arc::new(rules),
             domain_index: Arc::new(domain_index),
             compiled_rules: Arc::new(compiled_rules),
+            local_application_rules,
             sub_rules: Arc::new(sub_rules),
             proxies: Arc::new(proxies),
             dialer_registry,
@@ -113,6 +122,7 @@ impl RouteTable {
             rules: Arc::new(Vec::new()),
             domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
+            local_application_rules: None,
             sub_rules: Arc::new(HashMap::new()),
             proxies: Arc::new(HashMap::new()),
             dialer_registry: meow_proxy::dialer::ProxyRegistry::default(),
@@ -129,6 +139,7 @@ impl RouteTable {
             rules: Arc::clone(&self.rules),
             domain_index: Arc::clone(&self.domain_index),
             compiled_rules: Arc::clone(&self.compiled_rules),
+            local_application_rules: self.local_application_rules.clone(),
             sub_rules: Arc::clone(&self.sub_rules),
             proxies: Arc::clone(&self.proxies),
             dialer_registry: self.dialer_registry.clone(),
@@ -1111,6 +1122,37 @@ impl TunnelInner {
         .ok()
     }
 
+    async fn match_local_application_rule<'a>(
+        &self,
+        route: &'a RouteTable,
+        metadata: &Metadata,
+        evaluation: RouteEvaluation,
+    ) -> Option<(CompiledMatchResult<'a>, Option<RematchCandidate>)> {
+        let table = route.local_application_rules.as_deref()?;
+        if evaluation.is_preview()
+            || metadata.conn_type != meow_common::ConnType::Tun
+            || metadata.is_internal()
+            || !metadata.special_rules().is_empty()
+            || !meow_common::process_lookup::PROCESS_LOOKUP_SUPPORTED
+        {
+            return None;
+        }
+        // The ordinary process policy owns the flow memo. Keep this lookup's
+        // outcome in a private copy so fallback has exactly the original input.
+        let mut app = metadata.clone();
+        if app.process_path.is_empty() {
+            let info = self.scan_flow_process(metadata).await?;
+            fill_process_fields(&mut app, &info);
+        }
+        if app.process_path.is_empty() {
+            return None;
+        }
+        let rematch = std::cell::Cell::new(None);
+        let probe = Self::target_probe(route, &app, None, true, &rematch);
+        let result = table.compiled.match_rules(&app, &table.rules, &probe)?;
+        Some((result, rematch.take()))
+    }
+
     /// The iterative rematch transition loop (issue #974): each pass scans
     /// the active rule vector — the listener's `rule:` block selection
     /// first, then whatever the last committed transition named — and a
@@ -1142,46 +1184,55 @@ impl TunnelInner {
         let mut listener_seeded = !active.is_empty();
         let mut ip_attempted = false;
         let mut visited: std::collections::HashSet<SmolStr> = std::collections::HashSet::new();
+        let mut application = self
+            .match_local_application_rule(route, metadata, evaluation)
+            .await;
         loop {
-            let scan = match Self::rule_scan(route, &active, listener_seeded) {
-                Ok(scan) => scan,
-                Err(()) if listener_seeded => {
-                    return Ok(self.missing_block_reject(
-                        route,
+            let (result, candidate, stats) = if let Some((result, candidate)) = application.take() {
+                (Some(result), candidate, None)
+            } else {
+                let scan = match Self::rule_scan(route, &active, listener_seeded) {
+                    Ok(scan) => scan,
+                    Err(()) if listener_seeded => {
+                        return Ok(self.missing_block_reject(
+                            route,
+                            metadata,
+                            evaluation.records_hits(),
+                            hits,
+                        ));
+                    }
+                    Err(()) => {
+                        // The build warned once already; a rematch-selected
+                        // name that resolves to nothing re-reads the main
+                        // list (upstream `parseRules` semantics).
+                        debug!("rematch target-sub-rule '{active}' is not a declared block; scanning the main rules");
+                        active = SmolStr::default();
+                        Self::rule_scan(route, "", false)
+                            .expect("the main rule list always resolves")
+                    }
+                };
+                let (result, candidate) = self
+                    .match_rule_route(
+                        view,
+                        scan,
                         metadata,
-                        evaluation.records_hits(),
-                        hits,
-                    ));
-                }
-                Err(()) => {
-                    // The build warned once already; a rematch-selected
-                    // name that resolves to nothing re-reads the main
-                    // list (upstream `parseRules` semantics).
-                    debug!("rematch target-sub-rule '{active}' is not a declared block; scanning the main rules");
-                    active = SmolStr::default();
-                    Self::rule_scan(route, "", false).expect("the main rule list always resolves")
-                }
+                        evaluation,
+                        process_mode,
+                        &mut ip_attempted,
+                    )
+                    .await?;
+                (result, candidate, scan.stats)
             };
-            let (result, candidate) = self
-                .match_rule_route(
-                    view,
-                    scan,
-                    metadata,
-                    evaluation,
-                    process_mode,
-                    &mut ip_attempted,
-                )
-                .await?;
             let Some(candidate) = candidate else {
-                return Ok(self.materialize_rule_match(
-                    route, result, evaluation, scan.stats, metadata, hits,
-                ));
+                return Ok(
+                    self.materialize_rule_match(route, result, evaluation, stats, metadata, hits)
+                );
             };
             let m = result.expect("a rematch verdict only rides a terminal match");
             // The chosen slot commits this pass — count it exactly like a
             // terminal match on this vector. A block-local index never
             // reaches the top-level counters.
-            if scan.stats.is_some() {
+            if stats.is_some() {
                 hits.slots.push(m.rule_index);
             }
             conn_note!(
@@ -2492,12 +2543,31 @@ impl Tunnel {
         sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
     ) {
+        self.update_routing_with_local_applications(
+            proxies,
+            rules,
+            sub_rules,
+            dialer_registry,
+            Vec::new(),
+        );
+    }
+
+    /// Publish ordinary and local application rules against the same proxy snapshot.
+    pub fn update_routing_with_local_applications(
+        &self,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        local_application_rules: Vec<Box<dyn Rule>>,
+    ) {
         let route = RouteTable::new(
             proxies,
             rules,
             sub_rules,
             dialer_registry,
             Some(&self.route_snapshot()),
+            local_application_rules,
         );
         drop(self.install_routing(Arc::new(route), None, None));
         info!("Routing configuration updated");
@@ -2525,6 +2595,26 @@ impl Tunnel {
         mode: Option<TunnelMode>,
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
     ) -> usize {
+        self.reload_routing_with_local_applications(
+            proxies,
+            rules,
+            sub_rules,
+            mode,
+            dialer_registry,
+            Vec::new(),
+        )
+    }
+
+    /// Cold-reload the complete routing snapshot, including the local application table.
+    pub fn reload_routing_with_local_applications(
+        &self,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        mode: Option<TunnelMode>,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        local_application_rules: Vec<Box<dyn Rule>>,
+    ) -> usize {
         // A `type: dns` leaf's conn is an in-process pipe to the shared
         // resolver cell — the swap itself cannot strand it; its next query
         // reads the new generation. Cancelling it would only force a
@@ -2542,6 +2632,7 @@ impl Tunnel {
             sub_rules,
             dialer_registry,
             Some(&self.route_snapshot()),
+            local_application_rules,
         ));
         let (old, closed) = self.install_routing(route, Some(&dns_leaves), mode);
         drop(old);
@@ -4982,6 +5073,121 @@ rules:
         tunnel.set_mode(TunnelMode::Rule);
         tunnel.update_routing(res.proxies, rules, Default::default(), res.dialer_registry);
         tunnel
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[tokio::test]
+    async fn managed_app_lookup_does_not_activate_subscription_process_rules() {
+        let raw = serde_saphyr::from_str(
+            r#"
+find-process-mode: off
+proxies:
+  - {name: APP, type: direct}
+local-application-rules:
+  - 'AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:^/opt/应用, Suite/stub-owner$))),APP'
+rule-providers:
+  owned:
+    type: inline
+    behavior: classical
+    payload: ['PROCESS-NAME,stub-owner']
+sub-rules:
+  owned: ['PROCESS-NAME,stub-owner,REJECT']
+rules:
+  - 'AND,((DOMAIN,top.example),(PROCESS-NAME,stub-owner)),REJECT'
+  - 'SUB-RULE,(DOMAIN,sub.example),owned'
+  - 'AND,((DOMAIN,provider.example),(RULE-SET,owned)),REJECT'
+  - MATCH,DIRECT
+"#,
+        )
+        .unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        let tunnel = test_tunnel();
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel.update_routing_with_local_applications(
+            rebuilt.proxies,
+            rebuilt.rules,
+            rebuilt.sub_rules,
+            rebuilt.dialer_registry,
+            rebuilt.local_application_rules,
+        );
+
+        let calls = counting_hook(&tunnel, Some(owner()));
+        for host in ["top.example", "sub.example", "provider.example"] {
+            for network in [Network::Tcp, Network::Udp] {
+                let mut flow = Metadata {
+                    conn_type: meow_common::ConnType::Tun,
+                    network,
+                    host: host.into(),
+                    ..flow_meta()
+                };
+                let target = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+                assert_eq!(target.adapter.name(), "DIRECT", "{network:?} {host}");
+                assert!(flow.process.is_empty() && flow.process_path.is_empty());
+                assert!(!flow.flow_lookup.process_attempted());
+            }
+        }
+        assert_eq!(scan_count(&calls), 6, "managed lookup must actually run");
+
+        // Prove each subscription fixture can match when its own lookup is enabled.
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Strict);
+        for host in ["top.example", "sub.example", "provider.example"] {
+            let mut flow = Metadata {
+                host: host.into(),
+                ..flow_meta()
+            };
+            let target = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+            assert_eq!(target.adapter.name(), "REJECT", "{host}");
+        }
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+
+        let mut selected = owner();
+        selected.path = "/opt/应用, Suite/stub-owner".into();
+        let calls = counting_hook(&tunnel, Some(selected));
+        for (conn_type, expected) in [
+            (meow_common::ConnType::Tun, "APP"),
+            (meow_common::ConnType::Http, "DIRECT"),
+            (meow_common::ConnType::Socks5, "DIRECT"),
+        ] {
+            let mut flow = Metadata {
+                conn_type,
+                ..flow_meta()
+            };
+            let target = tunnel.inner().resolve_proxy_lazy(&mut flow).await.unwrap();
+            assert_eq!(target.adapter.name(), expected, "{conn_type:?}");
+        }
+        assert_eq!(
+            scan_count(&calls),
+            1,
+            "only TUN may trigger managed lookups"
+        );
+
+        for mode in [TunnelMode::Direct, TunnelMode::Global] {
+            tunnel.set_mode(mode);
+            let mut flow = Metadata {
+                conn_type: meow_common::ConnType::Tun,
+                ..flow_meta()
+            };
+            tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+        }
+        assert_eq!(scan_count(&calls), 1, "only Rule mode may look up the app");
+        tunnel.set_mode(TunnelMode::Rule);
+
+        for hit in [
+            None,
+            Some(ProcessInfo {
+                name: owner().name,
+                ..Default::default()
+            }),
+        ] {
+            let calls = counting_hook(&tunnel, hit);
+            let mut flow = Metadata {
+                conn_type: meow_common::ConnType::Tun,
+                ..flow_meta()
+            };
+            let target = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+            assert_eq!(target.adapter.name(), "DIRECT", "unknown image path");
+            assert_eq!(scan_count(&calls), 1);
+        }
     }
 
     /// `always`: the pre-dispatch scan runs with NO process rule at all —

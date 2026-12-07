@@ -489,6 +489,7 @@ mod tests {
             rules: Arc::new(rules),
             domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
+            local_application_rules: None,
             proxies: Arc::new(proxies),
             dialer_registry: meow_proxy::dialer::ProxyRegistry::default(),
             sub_rules: Default::default(),

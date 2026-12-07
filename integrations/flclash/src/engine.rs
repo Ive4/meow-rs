@@ -216,11 +216,12 @@ impl Engine {
         tunnel.set_mode(config.general.mode);
         tunnel.set_connection_notes(config.general.connection_notes);
         tunnel.set_process_lookup_mode(process_lookup);
-        tunnel.update_routing(
+        tunnel.update_routing_with_local_applications(
             config.proxies,
             config.rules,
             config.sub_rules,
             config.dialer_registry,
+            config.local_application_rules,
         );
         tunnel.spawn_background_tasks();
         if config.dns.enabled || cfg!(any(target_os = "android", target_env = "ohos")) {

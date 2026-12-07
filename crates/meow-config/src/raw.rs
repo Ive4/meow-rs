@@ -936,6 +936,9 @@ pub struct RawConfig {
     pub proxy_providers: Option<HashMap<String, RawProxyProvider>>,
     pub delay_test_timeout: Option<u64>,
     pub rules: Option<Vec<String>>,
+    /// Local TUN application rules evaluated separately from ordinary rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_application_rules: Option<Vec<String>>,
     /// Ordered rules, Hosts and DNS overlays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_modules: Option<Vec<RawProfileModule>>,

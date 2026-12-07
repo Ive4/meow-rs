@@ -2415,6 +2415,7 @@ async fn apply_raw_to_tunnel(
         proxies,
         rules,
         sub_rules,
+        local_application_rules,
         dialer_registry,
         rule_providers,
         proxy_providers,
@@ -2476,6 +2477,7 @@ async fn apply_raw_to_tunnel(
                 proxies,
                 rules,
                 sub_rules,
+                local_application_rules,
                 dialer_registry,
                 rule_providers,
                 proxy_providers,
@@ -4755,6 +4757,7 @@ struct PendingRouting {
     proxies: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
     rules: Vec<Box<dyn meow_common::Rule>>,
     sub_rules: meow_config::sub_rules_parser::SubRuleBlocks,
+    local_application_rules: Vec<Box<dyn meow_common::Rule>>,
     dialer_registry: meow_proxy::dialer::ProxyRegistry,
     rule_providers: HashMap<String, Arc<RuleProvider>>,
     proxy_providers: HashMap<String, Arc<ProxyProvider>>,
@@ -5242,21 +5245,23 @@ async fn swap_config_and_reconcile_tun(
             // generation answering (issue #974 review).
             dropped = match routing.install {
                 RouteInstall::KeepTrackedTcp => {
-                    state.tunnel.update_routing(
+                    state.tunnel.update_routing_with_local_applications(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         routing.dialer_registry,
+                        routing.local_application_rules,
                     );
                     0
                 }
                 RouteInstall::CancelTrackedTcp { mode } => {
-                    let n = state.tunnel.reload_routing(
+                    let n = state.tunnel.reload_routing_with_local_applications(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         mode,
                         routing.dialer_registry,
+                        routing.local_application_rules,
                     );
                     if n > 0 {
                         tracing::warn!(
@@ -6243,12 +6248,26 @@ async fn put_configs(
             // #974 review).
             let fpm_changed = committed.find_process_mode.unwrap_or_default()
                 != raw_config.find_process_mode.unwrap_or_default();
-            if profile_changed || keepalive_changed || ntp_changed || tun_changed || fpm_changed {
+            let application_rules_changed = committed
+                .local_application_rules
+                .as_deref()
+                .unwrap_or_default()
+                != raw_config
+                    .local_application_rules
+                    .as_deref()
+                    .unwrap_or_default();
+            if profile_changed
+                || keepalive_changed
+                || ntp_changed
+                || tun_changed
+                || fpm_changed
+                || application_rules_changed
+            {
                 return reload_rejected(
                     StatusCode::BAD_REQUEST,
                     "config validation failed under force, and the candidate \
                      changes an effective profile/ntp/outbound-keepalive/tun/\
-                     find-process-mode policy — the fallback would claim a \
+                     find-process-mode/local-application-rules policy — the fallback would claim a \
                      switch it cannot apply; fix the defect and retry",
                 );
             }
@@ -6564,6 +6583,7 @@ async fn put_configs(
         proxies,
         rules,
         sub_rules,
+        local_application_rules,
         dialer_registry,
         rule_providers,
         proxy_providers,
@@ -6768,6 +6788,7 @@ async fn put_configs(
             proxies,
             rules,
             sub_rules,
+            local_application_rules,
             dialer_registry,
             rule_providers,
             proxy_providers,

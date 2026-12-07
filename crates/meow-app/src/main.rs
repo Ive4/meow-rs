@@ -1881,11 +1881,12 @@ async fn run(
     // shared with the traffic ledger's app lookup (issue #974). `-t`
     // validation never reaches here; PUT/PATCH re-assert at commit.
     tunnel.set_process_lookup_mode(config.general.find_process_mode);
-    tunnel.update_routing(
+    tunnel.update_routing_with_local_applications(
         config.proxies,
         config.rules,
         config.sub_rules,
         config.dialer_registry,
+        config.local_application_rules,
     );
     tunnel.spawn_background_tasks();
 

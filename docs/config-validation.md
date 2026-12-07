@@ -86,6 +86,19 @@ serialize back, so `save_raw_config`, `POST /api/config/save`, and the
 a config saved through the API keeps the keys it warned on, ready for
 when a later build learns to honor them.
 
+## Local application rules
+
+A desktop host can supply `local-application-rules:` as a sequence of
+rule strings. These rules run before the ordinary table in rule mode for
+local desktop TUN traffic with a known executable path. The local list
+uses the existing rule syntax and main proxy registry. Malformed entries
+fail config validation even when `strict: false`.
+
+This lookup is independent of `find-process-mode:`. When no local rule
+matches, ordinary rules receive their original metadata and use their
+configured process lookup policy. HTTP and SOCKS listeners continue
+through ordinary routing.
+
 ## MASQUE node validation
 
 `type: masque` is stricter than a warn-and-ignore compatibility shim
