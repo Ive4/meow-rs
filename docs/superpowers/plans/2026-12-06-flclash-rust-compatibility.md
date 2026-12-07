@@ -255,15 +255,15 @@ cargo check --locked -p meow-app --no-default-features --features mieru,listener
 
 ### Task 17: Windows TUN
 
-**Files:** `crates/meow-listener/src/tun/windows_device.rs`、`windows_dns.rs` 和仓库内已有的 `integrations/flclash/src/tun_routes.rs`。通过隔离 Windows 的 Core 入口验收。
+**Files:** `integrations/flclash/tests/process_ipc.rs`、`integrations/flclash/tests/support/windows_tun.rs` 和 `docs/tun.md`。设备、DNS 与路由的实现沿用 `crates/meow-listener/src/tun/` 和 `integrations/flclash/src/tun_routes.rs`，基线出现差异时修改对应实现。
 
 **Interfaces:** 复用 FlClash Core Windows TUN 启动、路由白名单与恢复入口。
 
-- [ ] **写失败用例。** 在现有 tun_routes 添加 windows_tun_routes_and_restore，锁定已知路由和 LAN 差异。Windows x64 目标上实测流量、排除和关闭或启动失败后的 DNS 与路由恢复。
-- [ ] **执行 RED。** `cargo test --manifest-path $bridge --locked --test tun_routes windows_tun_routes_and_restore`。基线出现具体配置或恢复差异；已等价行为记录相应通过证据。
-- [ ] **实现。** 针对固定 Go 和 FlClash 配置差异调整设备或路由绑定，失败时清理本次拥有的系统改动。
+- [ ] **编写验收用例。** 在现有进程 IPC 测试中添加 `windows_tun_routes_and_restore`，使用真实 Core 验证 TCP、UDP、DNS、LAN 排除、停止和启动失败回滚。
+- [ ] **验证基线。** 在隔离的 Windows x64 来宾运行 `cargo test --manifest-path $bridge --locked --test process_ipc -- windows_tun_routes_and_restore --ignored --nocapture --test-threads 1`。记录实际配置或恢复差异，已有行为通过时保留运行证据。
+- [ ] **处理差异。** 依据实测修正设备、路由绑定和失败清理问题。基线通过时提交可复验的测试并记录剩余兼容差异。
 - [ ] **验证 GREEN 和回归。** 同一命令和现有 tun_routes 通过；在目标 Windows 按 docs/tun.md 的原生入口验收，分别记录 ARM64 构建或运行证据。
-- [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 `fix(tun): align Windows routes and restoration` 并记录 `git rev-parse HEAD`。
+- [ ] **评审后独立提交。** 仅暂存本项文件，检查 `git diff --cached --check`，提交 Windows Wintun 验收与文档并记录 `git rev-parse HEAD`。
 
 ### Task 18: macOS TUN
 

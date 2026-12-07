@@ -461,10 +461,45 @@ Not covered by that run: proxy outbounds (only DIRECT was dialed), a
 host with several active interfaces, and an interface whose index
 changes under a running listener.
 
-### Verified on Windows
+### Windows x64 Core acceptance
 
-Run on Windows 11 arm64 (VM, Wintun adapter, one physical NIC `Ethernet`,
-`MATCH,DIRECT`):
+The managed Core ran with Wintun 0.14.1 in an isolated Windows Server 2022
+x64 guest (build 20348). The `mixed` setting used the Windows lwIP path.
+The test captured IPv4 TCP and UDP through a loopback SOCKS5 peer and answered
+DNS through the adapter over UDP and TCP. An explicit `/31` captured the
+included LAN address and a `/32` exclusion kept the other address on the
+upstream interface.
+
+The upstream adapter kept its DNS servers and metric. An invalid outbound
+interface left the initial routes and DNS as found. When the same candidate
+was applied to a running Core, it restored the previous revision, routes,
+DNS and traffic. Stopping the listener and shutting down with an active
+tunnel each returned the routes and DNS to their initial state. A separate
+test on a disconnected Wintun adapter verified restoration of DNS settings
+and the IPv4 metric, including preservation of a manual DNS change.
+
+In an isolated elevated Windows guest, place the architecture-matched
+`wintun.dll` beside `FlClashCore.exe`. The Cargo test uses the built Core by
+default. If you copy the compiled test executable into a guest, place both
+files beside it and pass the same test arguments after `--`.
+
+```powershell
+$env:RUST_MIN_STACK = '16777216'
+cargo test --locked --manifest-path integrations/flclash/Cargo.toml --test process_ipc -- windows_tun_routes_and_restore --ignored --nocapture --test-threads 1
+```
+
+The Go mihomo v1.19.34 TUN listener also accepts route sets and legacy
+per-family route and exclusion fields. This Core check covers explicit CIDR
+lists. The Core reports unsupported options for `strict-route` and enabled
+route sets. Windows uses lwIP for `system`, `mixed` and `gvisor` requests.
+TCP and UDP stack behavior and route ownership across multiple active
+uplinks require separate validation. [mihomo TUN configuration](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/listener/sing_tun/server.go)
+
+### Earlier Windows ARM64 exercise
+
+The current Core cross-builds for `aarch64-pc-windows-msvc`. An earlier
+standalone run used Windows 11 ARM64 in a VM with Wintun, one physical NIC
+`Ethernet` and `MATCH,DIRECT`.
 
 - Startup auto-detects the physical adapter, logs the `IP_UNICAST_IF`
   binding and puts `0.0.0.0/1` + `128.0.0.0/1` on the Wintun adapter; an
@@ -480,17 +515,13 @@ Run on Windows 11 arm64 (VM, Wintun adapter, one physical NIC `Ethernet`,
   are installed, and IPv6 TCP and UDP to public addresses are relayed.
 - A `PUT /configs` out of and back into global scope removes and
   restores routes, adapter and DNS.
-- A hard kill (`taskkill /F`) cannot leak the routes — they disappear
-  with the Wintun adapter — but with `dns-hijack` it leaves the physical
-  adapter's DNS servers pointing at `127.0.0.1` / `::1`, so name
-  resolution fails until meow runs again: the next start detects the
-  leftover and resets the adapter to DHCP DNS when it stops cleanly.
+- That run used an earlier DNS implementation. The current Windows
+  DNS guard configures only the Wintun adapter. The x64 test above
+  exercises the current clean-stop and rollback behavior.
 
-Not covered by that run: proxy outbounds (only DIRECT was dialed) and
-choosing between several default routes by metric (one NIC).
-
-Still to be run by the maintainers on Windows — please report results
-on #375:
+That run exercised DIRECT on a single NIC. Proxy outbounds and default route
+choice across active NICs remain open on ARM64. The standalone global-route
+smoke uses these commands in an isolated guest.
 
 ```powershell
 # Windows (elevated)

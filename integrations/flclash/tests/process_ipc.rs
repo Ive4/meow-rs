@@ -7,6 +7,10 @@ use tokio::{
     process::Command,
 };
 
+#[cfg(windows)]
+#[path = "support/windows_tun.rs"]
+mod windows_tun;
+
 async fn request<S: AsyncRead + AsyncWrite + Unpin>(
     host: &mut S,
     id: &str,
