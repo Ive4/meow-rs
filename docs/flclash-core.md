@@ -227,3 +227,13 @@ configuration and session warnings can still record endpoint-free details.
 This is an embedding
 contract for native hosts. The existing command-line and mixed listeners
 remain ordinary ingress.
+
+The Windows Clash of Rust candidate connects Meow to its fixed SCM service
+over local, SYSTEM-owned named pipes. The service supplies the pipe instance
+to the child it launched. Meow checks the server process against SCM and
+requires acknowledgements for the same generation before admitting private
+flows. The control pipe revokes the session on EOF or heartbeat expiry.
+Each TCP flow carries the Winsock redirect records and frames directional
+EOF independently across the pipe. New TCP sockets opened through the flow's
+common dial path apply those records before connecting. The host qualifies
+the WFP driver, adapter paths, and signed package before exposing the feature.

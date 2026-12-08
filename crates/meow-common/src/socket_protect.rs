@@ -44,6 +44,58 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 
+#[cfg(windows)]
+tokio::task_local! {
+    static WINDOWS_REDIRECT_RECORDS: Vec<u8>;
+}
+
+/// Scope the opaque Winsock records to a TCP relay received from the fixed
+/// Windows capture service. Ordinary listeners never set this context.
+#[cfg(windows)]
+pub async fn with_windows_redirect_records<F: std::future::Future>(
+    records: Vec<u8>,
+    relay: F,
+) -> F::Output {
+    WINDOWS_REDIRECT_RECORDS.scope(records, relay).await
+}
+
+#[cfg(windows)]
+fn apply_windows_redirect_records(socket: &socket2::Socket) -> io::Result<()> {
+    use std::{os::windows::io::AsRawSocket, ptr};
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAIoctl, SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS,
+    };
+
+    WINDOWS_REDIRECT_RECORDS
+        .try_with(|records| {
+            let mut bytes = 0;
+            let size = u32::try_from(records.len()).map_err(io::Error::other)?;
+            // SAFETY: The unconnected TCP socket remains open and the
+            // opaque record buffer lives through the synchronous call.
+            // Setting records takes no output buffer or callback.
+            let result = unsafe {
+                WSAIoctl(
+                    socket.as_raw_socket() as _,
+                    SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS,
+                    records.as_ptr().cast(),
+                    size,
+                    ptr::null_mut(),
+                    0,
+                    &raw mut bytes,
+                    ptr::null_mut(),
+                    None,
+                )
+            };
+            if result == 0 {
+                return Ok(());
+            }
+            // SAFETY: Read the calling thread's error before any other call.
+            let error = unsafe { WSAGetLastError() };
+            Err(io::Error::from_raw_os_error(error))
+        })
+        .unwrap_or(Ok(()))
+}
+
 // ─── Host-resolver hook (cross-platform) ──────────────────────────────────
 //
 // Unlike the `SocketProtector` (which protects raw fds and is meaningful only
@@ -1171,6 +1223,10 @@ async fn connect_tcp_dial(
     ))]
     {
         let opts = dialer_opts();
+        #[cfg(windows)]
+        if WINDOWS_REDIRECT_RECORDS.try_with(|_| ()).is_ok() {
+            return connect_tcp_with_opts(addr, &opts, policy).await;
+        }
         if opts.needs_socket2()
             || (crate::outbound_iface::binds_peer(addr.ip())
                 && crate::outbound_iface::outbound_interface().is_some())
@@ -1230,6 +1286,8 @@ async fn connect_tcp_with_opts(
     #[cfg(not(target_os = "linux"))]
     let protocol = socket2::Protocol::TCP;
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(protocol))?;
+    #[cfg(windows)]
+    apply_windows_redirect_records(&socket)?;
     #[cfg(target_os = "linux")]
     if let Some(mark) = opts.routing_mark {
         socket.set_mark(mark)?;
