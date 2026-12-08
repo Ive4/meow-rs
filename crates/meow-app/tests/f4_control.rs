@@ -379,3 +379,116 @@ rules: ['MATCH,PICK']
     .await
     .expect("inline provider acceptance timed out");
 }
+
+#[tokio::test]
+async fn preflight_names_broken_declared_rule_target() {
+    timeout(loopback::DEADLINE, async {
+        let home = tempfile::tempdir().unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::udp_port();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let header = format!(
+            "external-controller: 127.0.0.1:{controller}\nmixed-port: {mixed}\nstrict: false\n"
+        );
+        let broken = format!(
+            "{header}proxy-providers:
+  missing: {{type: file}}
+proxy-groups:
+  - {{name: PICK, type: select, use: [missing]}}
+rules: ['MATCH,PICK']
+"
+        );
+        let candidate_path = home.path().join("candidate.yaml");
+        std::fs::write(&candidate_path, &broken).unwrap();
+        let command = || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_meow"));
+            child
+                .arg("-d")
+                .arg(home.path())
+                .arg("-f")
+                .arg(&candidate_path)
+                .env("MEOW_RUNTIME_DIR", home.path().join("candidate-runtime"))
+                .kill_on_drop(true);
+            child
+        };
+        let config_test = command().arg("-t").output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&config_test.stderr);
+        assert!(
+            !config_test.status.success(),
+            "-t accepted the unavailable rules[0] target PICK"
+        );
+        assert!(
+            stderr.contains("rules[0]") && stderr.contains("PICK") && stderr.contains("missing"),
+            "{stderr}"
+        );
+
+        let cold_start = command().output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&cold_start.stderr);
+        assert!(
+            !cold_start.status.success(),
+            "startup accepted the unavailable target"
+        );
+        assert!(
+            stderr.contains("rules[0]") && stderr.contains("PICK"),
+            "{stderr}"
+        );
+
+        let previous = format!(
+            "{header}proxies:
+  - {{name: BASE, type: http, server: 127.0.0.1, port: {port}}}
+proxy-groups:
+  - {{name: UNUSED, type: select, proxies: []}}
+rules: ['MATCH,BASE']
+"
+        );
+        let mut meow = spawn_meow(home.path(), &previous, controller).await;
+        let config_path = home.path().join("config.yaml");
+        let live_config = std::fs::read(&config_path).unwrap();
+        let body = serde_json::json!({"payload": BASE64_STANDARD.encode(&broken)}).to_string();
+        let (reload_status, error) = api(controller, "PUT", "/configs?force=true", &body).await;
+        assert_eq!(reload_status, 400, "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("rules[0]") && message.contains("PICK") && message.contains("missing"),
+            "{message}"
+        );
+        assert!(std::fs::read(&config_path).unwrap() == live_config);
+        let ((), current_reply) = tokio::join!(
+            connect_response(&upstream, b"OLD"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(current_reply, b"OLD");
+
+        let empty = format!(
+            "{header}proxy-providers:
+  window: {{type: file, path: window.yaml}}
+proxy-groups:
+  - {{name: PICK, type: select, use: [window]}}
+rules: ['MATCH,PICK']
+"
+        );
+        std::fs::write(&candidate_path, &empty).unwrap();
+        std::fs::write(home.path().join("window.yaml"), "proxies: []\n").unwrap();
+        let config_test = command().arg("-t").output().await.unwrap();
+        assert!(
+            config_test.status.success(),
+            "a usable provider in an empty refresh window: {config_test:?}"
+        );
+        let body = serde_json::json!({"payload": BASE64_STANDARD.encode(empty)}).to_string();
+        let (status, data) = api(controller, "PUT", "/configs", &body).await;
+        assert_eq!(status, 204, "{data}");
+        write_provider(home.path(), "window.yaml", &[("RECOVERED", port)]);
+        let (status, data) = api(controller, "PUT", "/providers/proxies/window", "").await;
+        assert_eq!(status, 204, "{data}");
+        assert_eq!(group_members(controller, "PICK").await, ["RECOVERED"]);
+        let ((), reply) = tokio::join!(
+            connect_response(&upstream, b"REFRESHED"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(reply, b"REFRESHED");
+        meow.kill().await.unwrap();
+    })
+    .await
+    .expect("declared rule target preflight timed out");
+}

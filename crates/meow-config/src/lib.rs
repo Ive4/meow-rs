@@ -5446,7 +5446,6 @@ fn rebuild_from_raw_impl(
         }
         _ => HashMap::new(),
     };
-
     let strict_key_present =
         rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
     let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
@@ -5486,6 +5485,14 @@ fn rebuild_from_raw_impl(
             }
         }
     }
+    check_declared_rule_targets(
+        raw,
+        &proxies,
+        &candidate_providers,
+        &ruleset_map,
+        ctx,
+        &sub_rules,
+    )?;
 
     // A rematch node's `target-sub-rule` names a block by reference only —
     // like `SUB-RULE` references, a miss falls back to the main rule list
@@ -9235,6 +9242,92 @@ impl std::error::Error for RuleAdmissionRejection {}
 /// Tag an error as a [`RuleAdmissionRejection`] verdict.
 fn rule_admission_err(e: &anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(RuleAdmissionRejection(format!("{e:#}")))
+}
+
+/// Diagnose references to declared groups that failed to enter the route
+/// table. A group wired to a live provider may have an empty member list
+/// while that provider refreshes.
+fn check_declared_rule_targets(
+    raw: &raw::RawConfig,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    providers: &HashMap<String, Arc<ProxyProvider>>,
+    rulesets: &HashMap<String, Arc<dyn meow_rules::RuleSet>>,
+    ctx: &meow_rules::ParserContext,
+    sub_rules: &sub_rules_parser::SubRuleBlocks,
+) -> anyhow::Result<()> {
+    let unavailable: HashMap<_, _> = raw
+        .proxy_groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|group| !proxies.contains_key(group.name.as_str()))
+        .map(|group| (group.name.as_str(), group))
+        .collect();
+    if unavailable.is_empty() {
+        return Ok(());
+    }
+    let absent_provider = proxy_provider::provider_definitions(raw)
+        .map(|(name, _, _)| name)
+        .filter(|name| !providers.contains_key(*name))
+        .min();
+
+    let mut blocks: Vec<_> = raw.sub_rules.iter().flatten().collect();
+    blocks.sort_by(|a, b| a.0.cmp(b.0));
+    let sources = std::iter::once(("rules".to_owned(), raw.rules.as_deref().unwrap_or_default()))
+        .chain(blocks.into_iter().map(|(name, lines)| {
+            (
+                format!(
+                    "sub-rules.{:?}",
+                    rule_parser::diagnostic_source_component(name)
+                ),
+                lines.as_slice(),
+            )
+        }));
+    for (source, lines) in sources {
+        for (index, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Ok(rule) = rule_parser::parse_one_rule_or_subrule(line, rulesets, ctx, sub_rules)
+            else {
+                continue;
+            };
+            let fallback;
+            let target = if rule.rule_type() == meow_common::RuleType::SubRule {
+                fallback = sub_rules_parser::parse_sub_rule_reference(line)
+                    .ok()
+                    .flatten()
+                    .and_then(|reference| reference.fallback);
+                fallback.as_deref().unwrap_or_default()
+            } else {
+                rule.adapter()
+            };
+            if let Some(group) = unavailable.get(target) {
+                let target = rule_parser::input_excerpt(target);
+                let missing_provider = if group.include_all.unwrap_or(false)
+                    || group.include_all_providers.unwrap_or(false)
+                {
+                    absent_provider
+                } else {
+                    group
+                        .use_providers
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .find(|name| !providers.contains_key(*name))
+                };
+                let provider_detail = missing_provider.map_or_else(String::new, |name| {
+                    let name = rule_parser::input_excerpt(name);
+                    format!(" (proxy-provider {name:?} did not load)")
+                });
+                return Err(rule_admission_err(&anyhow::anyhow!(
+                    "{source}[{index}]: declared proxy group {target:?} is unavailable{provider_detail}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `ntp.enable + dialer-proxy` reference gate every prospective
