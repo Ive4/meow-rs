@@ -5,6 +5,7 @@ use crate::udp::{self, NatTable};
 use meow_common::conn_note;
 use meow_common::conn_notes::ConnNotes;
 use meow_common::http_action::HttpActionRule;
+use meow_common::sniffer::SniffDecision;
 use meow_common::{
     is_valid_host, metadata_ip_literal, AdapterType, Metadata, Network, ProcessInfo,
     ProcessLookupPolicy, Proxy, ProxyAdapter, Rule, TargetCheck, TargetProbe, TunnelMode,
@@ -461,6 +462,19 @@ impl TunnelInner {
     }
 
     fn pre_handle_with(metadata: &mut Metadata, resolver: &Resolver) -> PreHandleVerdict {
+        let sniff_override =
+            std::mem::take(&mut metadata.sniff_decision) == SniffDecision::OverrideDestination;
+        // Let a fake-IP allocation supply the authoritative hostname. On
+        // ordinary destinations the sniffed authority replaces the old IP,
+        // and a sniffed IP literal goes through the normal literal checks.
+        if sniff_override
+            && !metadata
+                .dst_ip
+                .is_some_and(|ip| resolver.in_fake_ip_range(ip.to_canonical()))
+        {
+            metadata.dst_ip = None;
+            metadata.dns_mode = meow_common::DnsMode::Normal;
+        }
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
@@ -605,7 +619,8 @@ impl TunnelInner {
     /// yet. Every other flow already has a name, or is a real address that
     /// dials as-is. Gates the sniff in [`crate::tcp::handle_tcp`].
     pub(crate) fn needs_sniffed_name(&self, metadata: &Metadata) -> bool {
-        if is_sniffed_name(metadata)
+        if metadata.sniff_decision == SniffDecision::Skip
+            || is_sniffed_name(metadata)
             || (!metadata.host.is_empty() && metadata_ip_literal(&metadata.host).is_none())
         {
             return false;

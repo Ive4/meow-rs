@@ -8,6 +8,14 @@ use ipnet::IpNet;
 use smol_str::SmolStr;
 use std::time::Duration;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SniffDecision {
+    #[default]
+    Default,
+    Skip,
+    OverrideDestination,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnifferAddressFilter {
     pub cidrs: Vec<IpNet>,
@@ -23,6 +31,9 @@ pub struct SnifferConfig {
     pub timeout: Duration,
     pub parse_pure_ip: bool,
     pub override_destination: bool,
+    pub tls_override_destination: Option<bool>,
+    pub http_override_destination: Option<bool>,
+    pub quic_override_destination: Option<bool>,
     /// Destination ports on which to try TLS SNI extraction.
     pub tls_ports: Vec<u16>,
     /// Destination ports on which to try HTTP Host extraction.
@@ -44,6 +55,9 @@ impl Default for SnifferConfig {
             timeout: Duration::from_millis(100),
             parse_pure_ip: true,
             override_destination: false,
+            tls_override_destination: None,
+            http_override_destination: None,
+            quic_override_destination: None,
             tls_ports: vec![443, 8443],
             http_ports: vec![80, 8080, 8880],
             quic_ports: Vec::new(),

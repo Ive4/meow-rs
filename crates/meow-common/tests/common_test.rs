@@ -304,6 +304,7 @@ fn test_metadata_pure_clears_extra_fields() {
         src_geo_ip: vec!["US".into()],
         dst_geo_ip: vec!["DE".into()],
         sniff_host: "sniffed.com".into(),
+        sniff_decision: sniffer::SniffDecision::OverrideDestination,
         in_name: "mixed-in".into(),
         in_port: 7890,
         special_route: InboundRouteOverride::new(Some("special"), None).map(std::sync::Arc::new),
@@ -320,6 +321,7 @@ fn test_metadata_pure_clears_extra_fields() {
     assert_eq!(pure.src_port, 1234);
     assert_eq!(pure.dst_port, 443);
     assert_eq!(pure.host, "example.com");
+    assert_eq!(pure.sniff_host, "sniffed.com");
     // The flow's owner is part of what `/connections` reports.
     assert_eq!(pure.process, "curl");
     assert_eq!(pure.process_path, "/usr/bin/curl");
@@ -330,7 +332,7 @@ fn test_metadata_pure_clears_extra_fields() {
     // Cleared fields
     assert!(pure.src_geo_ip.is_empty());
     assert!(pure.dst_geo_ip.is_empty());
-    assert!(pure.sniff_host.is_empty());
+    assert_eq!(pure.sniff_decision, sniffer::SniffDecision::Default);
     assert!(pure.in_name.is_empty());
     assert_eq!(pure.in_port, 0);
     assert!(pure.special_route.is_none());

@@ -5816,21 +5816,31 @@ fn parse_sniffer_config(
             }
 
             // Parse per-protocol port lists.
+            let override_destination = rs.override_destination.unwrap_or(false);
             let mut tls_ports: Vec<u16> = Vec::new();
             let mut http_ports: Vec<u16> = Vec::new();
             let mut quic_ports: Vec<u16> = Vec::new();
+            let mut tls_override_destination = None;
+            let mut http_override_destination = None;
+            let mut quic_override_destination = None;
             if let Some(sniff_map) = rs.sniff.as_ref() {
                 for (key, proto) in sniff_map {
+                    let local_override = proto
+                        .override_destination
+                        .filter(|value| *value != override_destination);
                     match key.to_uppercase().as_str() {
                         "TLS" => {
                             tls_ports = proto.ports.clone().unwrap_or_default();
+                            tls_override_destination = local_override;
                         }
                         "HTTP" => {
                             http_ports = proto.ports.clone().unwrap_or_default();
+                            http_override_destination = local_override;
                         }
                         "QUIC" => {
                             // Upstream's default port for QUIC.
                             quic_ports = proto.ports.clone().unwrap_or_else(|| vec![443]);
+                            quic_override_destination = local_override;
                         }
                         // An unrecognized key is a typo'd/dead declaration —
                         // a defect under strict (issue #533 review).
@@ -5895,7 +5905,10 @@ fn parse_sniffer_config(
                 enable,
                 timeout: std::time::Duration::from_millis(timeout_ms),
                 parse_pure_ip: rs.parse_pure_ip.unwrap_or(true),
-                override_destination: rs.override_destination.unwrap_or(false),
+                override_destination,
+                tls_override_destination,
+                http_override_destination,
+                quic_override_destination,
                 tls_ports,
                 http_ports,
                 quic_ports,

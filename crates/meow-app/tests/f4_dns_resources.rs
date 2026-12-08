@@ -506,6 +506,13 @@ async fn sniffed_connection(
     let mut echoed = [0; 4];
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"ping");
+    active_connection(controller, source_port).await["chains"][0]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn active_connection(controller: u16, source_port: u16) -> Value {
     let (status, body) = controller_request(controller, "GET", "/connections", "").await;
     assert_eq!(status, 200, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
@@ -519,7 +526,7 @@ async fn sniffed_connection(
             candidate == &port || candidate == source_port
         })
         .unwrap_or_else(|| panic!("flow from port {port} was missing: {body}"));
-    connection["chains"][0].as_str().unwrap().to_string()
+    connection.clone()
 }
 
 #[tokio::test]
@@ -659,4 +666,173 @@ async fn sniffer_skips_addresses_before_tcp_and_quic_classification() {
     })
     .await
     .expect("address sniffer verification timed out");
+}
+
+const SNIFF_ORIGIN_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+
+fn sniff_destination_origin(listener: TcpListener, tls: meow_transport::tls::server::TlsServer) {
+    let IpAddr::V4(ip) = listener.local_addr().unwrap().ip() else {
+        panic!("fixture origin needs an IPv4 address");
+    };
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let mut first = [0];
+                if stream.peek(&mut first).await.unwrap() == 0 {
+                    return;
+                }
+                if first == [0x16] {
+                    let mut stream = tls.accept(Box::new(stream)).await.unwrap();
+                    let mut probe = [0; 4];
+                    stream.read_exact(&mut probe).await.unwrap();
+                    stream.write_all(&ip.octets()).await.unwrap();
+                    let _ = stream.read(&mut probe).await;
+                } else {
+                    let mut request = [0; 512];
+                    if stream.read(&mut request).await.unwrap() > 0 {
+                        stream.write_all(SNIFF_ORIGIN_RESPONSE).await.unwrap();
+                        stream.write_all(&ip.octets()).await.unwrap();
+                        let _ = stream.read(&mut request).await;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn sniffer_protocol_override_preserves_original_when_disabled() {
+    use meow_transport::tls::server::{TlsServer, TlsServerConfig};
+    use meow_transport::tls::{TlsConfig, TlsLayer};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    timeout(Duration::from_secs(30), async {
+        let original = Ipv4Addr::new(127, 0, 0, 3);
+        let redirected = Ipv4Addr::new(127, 0, 0, 2);
+        let listener = TcpListener::bind((original, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let second = TcpListener::bind((redirected, address.port())).await.unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["sni.example.test".into()]).unwrap();
+        let server = TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: cert.cert.pem().into_bytes(),
+            private_key_pem: cert.key_pair.serialize_pem().into_bytes(),
+            alpn: Vec::new(),
+        })
+        .unwrap();
+        let client = TlsLayer::new(&TlsConfig {
+            additional_roots: vec![cert.cert.der().to_vec()],
+            ..TlsConfig::new("sni.example.test")
+        })
+        .unwrap();
+        sniff_destination_origin(listener, server.clone());
+        sniff_destination_origin(second, server);
+
+        for (global, tls_override, http_override, tls_ip, http_ip) in [
+            (true, Some(false), None, original, None),
+            (false, None, Some(true), original, Some(redirected)),
+            (true, None, Some(false), redirected, Some(original)),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let controller = loopback::tcp_port();
+            let mixed = loopback::tcp_port();
+            let mut protocols = json!({ "TLS": {"ports": [address.port()]} });
+            if let Some(value) = tls_override {
+                protocols["TLS"]["override-destination"] = json!(value);
+            }
+            if let Some(value) = http_override {
+                protocols["HTTP"] = json!({"ports": [address.port()], "override-destination": value});
+            }
+            let mut config = json!({
+                "external-controller": format!("127.0.0.1:{controller}"),
+                "mixed-port": mixed,
+                "sniffer": {
+                    "enable": true,
+                    "timeout": 1500,
+                    "override-destination": global,
+                    "sniff": protocols,
+                },
+                "hosts": {"sni.example.test": redirected, "host.example.test": redirected},
+                "dns": {
+                    "enable": true,
+                    "nameserver": ["rcode://refused"],
+                    "use-system-hosts": false,
+                },
+                "proxy-groups": [
+                    {"name": "TLS-HOST", "type": "select", "proxies": ["DIRECT"]},
+                    {"name": "HTTP-HOST", "type": "select", "proxies": ["DIRECT"]},
+                ],
+                "rules": ["DOMAIN,sni.example.test,TLS-HOST", "DOMAIN,host.example.test,HTTP-HOST", "MATCH,DIRECT"],
+            });
+            if tls_override == Some(false) {
+                config["dns"]["direct-nameserver"] = json!(["rcode://refused"]);
+            }
+            let path = home.path().join("config.yaml");
+            std::fs::write(&path, config.to_string()).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command
+                .arg("-d")
+                .arg(home.path())
+                .arg("-f")
+                .arg(&path)
+                .env("MEOW_RUNTIME_DIR", home.path().join("runtime"));
+            let mut core = loopback::spawn_command(command, home.path(), controller).await;
+
+            let (stream, reply) = loopback::socks_request(mixed, 1, address).await;
+            assert_eq!(reply[1], 0, "{reply:?}");
+            let source_port = stream.local_addr().unwrap().port();
+            let mut stream = client.connect(Box::new(stream)).await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut destination = [0; 4];
+            stream.read_exact(&mut destination).await.unwrap();
+            assert_eq!(Ipv4Addr::from(destination), tls_ip, "TLS global={global} local={tls_override:?}");
+            let entry = active_connection(controller, source_port).await;
+            assert_eq!(entry["chains"], json!(["DIRECT", "TLS-HOST"]), "{entry}");
+            if tls_ip == original {
+                assert_eq!(entry["metadata"]["destinationIP"], original.to_string(), "{entry}");
+                assert_eq!(entry["metadata"]["sniffHost"], "sni.example.test", "{entry}");
+            }
+            drop(stream);
+
+            if let Some(expected) = http_ip {
+                for (request, expected_ip, route) in [
+                    (&b"GET / HTTP/1.1\r\nHost: host.example.test\r\n\r\n"[..], expected, "HTTP-HOST"),
+                    (&b"GET / HTTP/1.1\r\nHost: 127.0.0.2\r\n\r\n"[..], expected, "DIRECT"),
+                    (&b"not an HTTP request"[..], original, "DIRECT"),
+                ] {
+                    let (mut stream, reply) = loopback::socks_request(mixed, 1, address).await;
+                    assert_eq!(reply[1], 0, "{reply:?}");
+                    let source_port = stream.local_addr().unwrap().port();
+                    stream.write_all(request).await.unwrap();
+                    let mut head = vec![0; SNIFF_ORIGIN_RESPONSE.len()];
+                    stream.read_exact(&mut head).await.unwrap();
+                    assert_eq!(head, SNIFF_ORIGIN_RESPONSE);
+                    stream.read_exact(&mut destination).await.unwrap_or_else(|error| {
+                        let log = std::fs::read_to_string(home.path().join("process.log")).unwrap_or_default();
+                        panic!("HTTP over SOCKS5 global={global} local={http_override:?} route={route}: {error}\n{log}");
+                    });
+                    assert_eq!(Ipv4Addr::from(destination), expected_ip, "HTTP global={global} local={http_override:?}");
+                    let entry = active_connection(controller, source_port).await;
+                    assert_eq!(entry["chains"].as_array().unwrap().last().unwrap(), route, "{entry}");
+                }
+
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed)).await.unwrap();
+                let request = format!("GET http://{address}/ HTTP/1.1\r\nHost: host.example.test\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                }
+                stream.read_exact(&mut destination).await.unwrap();
+                assert_eq!(Ipv4Addr::from(destination), expected, "plain HTTP proxy destination");
+            }
+            core.kill().await.unwrap();
+        }
+    })
+    .await
+    .expect("per-protocol sniffer verification timed out");
 }

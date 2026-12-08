@@ -664,7 +664,11 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             held.push(data);
             match step {
                 crate::sniffer_quic::QuicSniffStep::Name(name) => {
-                    rt.maybe_apply_sniff(&name, &mut metadata);
+                    rt.maybe_apply_sniff_for(
+                        crate::sniffer::SniffProtocol::Quic,
+                        &name,
+                        &mut metadata,
+                    );
                     break;
                 }
                 crate::sniffer_quic::QuicSniffStep::More => {}
@@ -1217,6 +1221,68 @@ mod tests {
         assert_no_dns_query(&dns);
         drop(tx);
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_protocol_override_controls_the_dial_destination() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            assert_no_dns_query, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
+        };
+        use meow_proxy::dialer::UdpTarget;
+        use std::fmt::Write as _;
+        use std::sync::Arc;
+
+        let claimed = SocketAddr::from(([127, 0, 0, 3], PORT));
+        let overridden = SocketAddr::from(([127, 0, 0, 2], PORT));
+        for (global, local, destination) in [
+            (true, Some(false), claimed),
+            (false, Some(true), overridden),
+            (true, None, overridden),
+            (false, None, claimed),
+        ] {
+            let mut yaml = format!(
+                "sniffer:\n  enable: true\n  override-destination: {global}\n  sniff:\n    QUIC:\n      ports: [{PORT}]\n"
+            );
+            if let Some(local) = local {
+                writeln!(yaml, "      override-destination: {local}").unwrap();
+            }
+            let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+            let sniffer = Arc::new(crate::sniffer::SnifferRuntime::new(
+                meow_config::sniffer_config_from_raw(&raw).unwrap(),
+            ));
+            let (tunnel, dns, mut writes) =
+                route_fixture_with(false, EchoMode::Named, "hosts: {lazy.example: 127.0.0.2}\n")
+                    .await;
+            let client = "192.0.2.10:40000".parse().unwrap();
+            let (tx, incoming) = tokio::sync::mpsc::channel(1);
+            let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+            let task = tokio::spawn(run_udp(
+                tunnel,
+                UdpIo::Direct { incoming, replies },
+                false,
+                TIMEOUT * 3,
+                "tun".into(),
+                net(),
+                Arc::new(AtomicUsize::new(0)),
+                Some(sniffer),
+                None,
+            ));
+            let initial = crate::sniffer_quic::client_initial(HOST);
+            tx.send((initial.clone(), client, claimed)).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+                Some(("first", UdpTarget::Addr(destination))),
+                "QUIC global={global} local={local:?}"
+            );
+            assert_eq!(
+                tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
+                Some((initial, claimed, client))
+            );
+            assert_no_dns_query(&dns);
+            drop(tx);
+            tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+        }
     }
 
     /// TUN uses the same hosts-override path as the socket listeners: a

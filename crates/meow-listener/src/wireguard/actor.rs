@@ -1835,7 +1835,10 @@ impl WgActor {
             if sniffer.is_some() {
                 crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);
             }
-            if let Some(rt) = sniffer.as_deref().filter(|rt| !rt.skips_address(&metadata)) {
+            if let Some(rt) = sniffer
+                .as_deref()
+                .filter(|rt| !rt.mark_address_exclusion(&mut metadata))
+            {
                 let deadline = TokioInstant::now() + rt.timeout();
                 let mut chunk = [0u8; 2048];
                 while prefix.len() < STREAM_SNIFF_GATHER_MAX
