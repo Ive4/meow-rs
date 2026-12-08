@@ -70,13 +70,14 @@ impl Mux {
         retiring: &CancellationToken,
     ) -> Arc<Self> {
         let (send, mut queue) = mpsc::channel::<Outbound>(32);
+        let can_settle_writes = stream.supports_write_quiescence();
         let mux = Arc::new(Self {
             cancel: parent.child_token(),
             retiring: retiring.clone(),
             send,
             peers: Mutex::new(HashMap::new()),
             next_port: AtomicU16::new(1024),
-            can_settle_writes: stream.supports_write_quiescence(),
+            can_settle_writes,
             budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
             dropped_budget: AtomicUsize::new(0),
             dropped_unmatched: AtomicUsize::new(0),
@@ -110,18 +111,22 @@ impl Mux {
                 let Some(_active) = frame.writes.start_frame() else {
                     continue;
                 };
-                // A pending first write has not emitted a prefix. Dropping
-                // it on close leaves the shared stream usable.
+                // A pending first write can be dropped without leaving a
+                // partial frame on the shared stream.
                 let first = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    () = frame.writes.cancel.cancelled() => continue,
-                    result = writer.write(&frame.bytes) => result,
+                    () = frame.writes.cancel.cancelled() => None,
+                    result = writer.write(&frame.bytes) => Some(result),
                 };
                 let result = match first {
-                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-                    Err(error) => Err(error),
-                    Ok(written) => {
+                    // H2 flush releases the canceled write's reservation
+                    // synchronously, before the association can settle.
+                    None if can_settle_writes => writer.flush().await,
+                    None => continue,
+                    Some(Ok(0)) => Err(io::ErrorKind::WriteZero.into()),
+                    Some(Err(error)) => Err(error),
+                    Some(Ok(written)) => {
                         // After a prefix, keep the same write alive through
                         // close. A failed drain invalidates the shared mux.
                         let mut write = std::pin::pin!(writer.write_all(&frame.bytes[written..]));

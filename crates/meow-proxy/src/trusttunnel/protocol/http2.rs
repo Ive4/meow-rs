@@ -226,8 +226,10 @@ impl AsyncWrite for H2Stream {
         )
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Drop speculative capacity retained by an abandoned poll_write.
         // DATA is owned by the h2 driver after send_data; flushing another
         // logical stream must never wait for an unrelated stream's traffic.
+        self.get_mut().send.reserve_capacity(0);
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
