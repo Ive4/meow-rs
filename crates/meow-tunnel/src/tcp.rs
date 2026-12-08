@@ -466,15 +466,12 @@ pub(crate) async fn route_application_tcp<C>(
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    ConnNotes::scope(
-        inner.connection_notes(),
-        route_inbound_tcp_scoped(
-            inner,
-            conn,
-            metadata,
-            &[],
-            RoutingIngress::Application(image),
-        ),
+    route_inbound_tcp_scoped(
+        inner,
+        conn,
+        metadata,
+        &[],
+        RoutingIngress::Application(image),
     )
     .await;
 }

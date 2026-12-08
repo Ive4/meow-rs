@@ -171,7 +171,9 @@ async fn check_mixed_isolation() {
         });
         assert_eq!(subscription.count(), 2);
         assert!(rows.iter().all(|row| row.metadata.process_path.is_empty()));
-        drop((socks, http, managed));
+        drop(ingress);
+        assert_eq!(managed.read(&mut [0]).await.unwrap(), 0);
+        drop((socks, http));
     };
     let unauthorized = TcpStream::connect(native_addr).await.unwrap();
     let (foreign, _) = native_socket.accept().await.unwrap();
@@ -181,7 +183,7 @@ async fn check_mixed_isolation() {
     );
     drop(unauthorized);
     let (_, routed) = tokio::join!(conversation, native.serve(core));
-    routed.unwrap();
+    assert_eq!(routed.unwrap_err().kind(), ErrorKind::PermissionDenied);
     mixed_task.abort();
     outbound_task.await.unwrap();
     subscription_task.await.unwrap();
@@ -249,4 +251,62 @@ async fn managed_application_ingress_rejects_bad_native_headers() {
         ErrorKind::UnexpectedEof
     );
     assert!(tunnel.inner().stats.active_connections().is_empty());
+}
+
+#[tokio::test]
+async fn managed_application_ingress_unknown_all_uses_subscription_and_revoke_stops_pending_dial() {
+    timeout(Duration::from_secs(5), async {
+        let subscription = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tunnel = fixture(subscription.local_addr().unwrap().port());
+        let generation = Uuid::new_v4();
+        let (mut owner, transport) = ManagedApplicationIngress::prepare(
+            &tunnel,
+            generation,
+            Instant::now() + Duration::from_secs(30),
+            false,
+        );
+        owner.activate().unwrap();
+        let native =
+            ManagedApplicationListener::new(transport, |_: &tokio::io::DuplexStream| Ok(()));
+        let flow = CapturedFlow {
+            generation,
+            source: "127.0.0.1:36012".parse().unwrap(),
+            destination: "127.0.0.2:443".parse().unwrap(),
+            image_path: None,
+        };
+        let (mut established, established_core) = tokio::io::duplex(128);
+        write_flow_header(&mut established, Network::Tcp, &flow)
+            .await
+            .unwrap();
+        let (mut pending, pending_core) = tokio::io::duplex(128);
+
+        let conversation = async {
+            let (peer, _) = subscription.accept().await.unwrap();
+            let peer = tokio::spawn(subscription_peer(peer, flow.destination));
+            assert_eq!(established.read_u8().await.unwrap(), 37);
+            write_flow_header(&mut pending, Network::Tcp, &flow)
+                .await
+                .unwrap();
+            let (mut stalled, _) = subscription.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stalled.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            // This SOCKS dial has started, but the peer never replies.
+            owner.revoke();
+            assert_eq!(established.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(pending.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(stalled.read(&mut [0]).await.unwrap(), 0);
+            peer.await.unwrap();
+        };
+        let (_, established, pending) = tokio::join!(
+            conversation,
+            native.serve(established_core),
+            native.serve(pending_core)
+        );
+        assert_eq!(established.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(pending.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(tunnel.statistics().active_connections().is_empty());
+    })
+    .await
+    .unwrap();
 }

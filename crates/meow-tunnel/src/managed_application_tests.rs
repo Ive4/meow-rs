@@ -1,15 +1,21 @@
 use crate::managed_application::{CapturedFlow, ManagedApplicationIngress};
 use crate::{ProcessLookupMode, Tunnel};
-use meow_common::DnsMode;
+use meow_common::{
+    AdapterType, DelayHistory, DnsMode, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+    ProxyPacketConn, TunnelMode,
+};
 use meow_dns::{HostEntry, Resolver};
 use meow_trie::DomainTrie;
-use std::io::ErrorKind;
+use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::Notify;
 use tokio::time::{timeout, Instant};
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
 const IMAGE: &str = "/fixture/应用, Suite/owner";
@@ -91,19 +97,23 @@ async fn managed_application_ingress_routes_tcp_privately() {
         assert!(current[0].rule_payload.is_empty());
         peer.write_u8(8).await.unwrap();
         assert_eq!(client.read_u8().await.unwrap(), 8);
-        drop(client);
+        drop(ingress);
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     };
     let (_, result) = timeout(Duration::from_secs(3), async {
         tokio::join!(conversation, adapter.relay_tcp(inbound, core))
     })
     .await
     .unwrap();
-    result.unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert!(tunnel.statistics().active_connections().is_empty());
 }
 
 #[tokio::test]
 async fn managed_application_ingress_rejects_stale_session() {
     let outbound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = outbound.local_addr().unwrap();
     let mut hosts = DomainTrie::new();
     hosts.insert("managed.test", HostEntry::Addresses(vec![destination.ip()]));
@@ -118,6 +128,7 @@ async fn managed_application_ingress_rejects_stale_session() {
     let fake = pool.lookup("managed.test");
     resolver.set_fakeip_v4(pool);
     let tunnel = fixture(resolver);
+    tunnel.set_connection_notes(true);
     let generation = Uuid::new_v4();
     let expiry = Instant::now() + Duration::from_secs(30);
     let (mut first, old_adapter) =
@@ -196,35 +207,288 @@ async fn managed_application_ingress_rejects_stale_session() {
         ErrorKind::PermissionDenied
     );
 
-    let (mut adapter_io, core) = tokio::io::duplex(128);
-    let conversation = async {
-        adapter_io.write_u16(1).await.unwrap();
-        adapter_io.write_u8(9).await.unwrap();
-        let mut buffer = [0; 1];
-        let (len, peer) = outbound.recv_from(&mut buffer).await.unwrap();
-        assert_eq!(len, 1);
-        assert_eq!(buffer[0], 9);
-        outbound.send_to(&[10], peer).await.unwrap();
-        assert_eq!(adapter_io.read_u16().await.unwrap(), 1);
-        assert_eq!(adapter_io.read_u8().await.unwrap(), 10);
-        let rows = tunnel.inner().stats.active_connections();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].metadata.host, "managed.test");
-        assert_eq!(rows[0].metadata.src_port, 45678);
-        assert!(rows[0].metadata.process_path.is_empty());
-        drop(second);
-        assert_eq!(adapter_io.read(&mut buffer).await.unwrap(), 0);
-    };
-    let (_, result) = timeout(Duration::from_secs(3), async {
-        tokio::join!(
-            conversation,
-            new_adapter.relay_udp(flow(new_generation, fake_destination), core)
+    for captured in [destination, fake_destination] {
+        let mapped = captured == fake_destination;
+        let (mut adapter_io, core) = tokio::io::duplex(128);
+        let conversation = async {
+            adapter_io.write_u16(1).await.unwrap();
+            adapter_io.write_u8(9).await.unwrap();
+            let mut buffer = [0; 1];
+            let (len, peer) = outbound.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(len, 1);
+            assert_eq!(buffer[0], 9);
+            foreign.send_to(&[11], peer).await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), adapter_io.read_u16())
+                    .await
+                    .is_err(),
+                "a foreign sender reached the capture stream"
+            );
+            outbound.send_to(&[10], peer).await.unwrap();
+            assert_eq!(adapter_io.read_u16().await.unwrap(), 1);
+            assert_eq!(adapter_io.read_u8().await.unwrap(), 10);
+            let rows = tunnel.statistics().active_connections();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].metadata.src_port, 45678);
+            assert!(rows[0].metadata.process_path.is_empty());
+            assert!(rows[0].counters.notes().is_none());
+            if mapped {
+                assert_eq!(rows[0].metadata.host, "managed.test");
+                second.revoke();
+                assert_eq!(adapter_io.read(&mut buffer).await.unwrap(), 0);
+            }
+            drop(adapter_io);
+        };
+        let (_, result) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                conversation,
+                new_adapter.relay_udp(flow(new_generation, captured), core)
+            )
+        })
+        .await
+        .unwrap();
+        if mapped {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        } else {
+            result.unwrap();
+        }
+        assert!(tunnel.statistics().active_connections().is_empty());
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut *self.0.lock(), bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn managed_application_ingress_keeps_tcp_endpoints_out_of_diagnostics() {
+    let mut resolver = Resolver::new(
+        vec![],
+        vec![],
+        DnsMode::FakeIp,
+        DomainTrie::new(),
+        true,
+        true,
+    );
+    let pool = Arc::new(
+        meow_dns::fakeip::Pool::new(
+            "198.18.0.1/16".parse().unwrap(),
+            Arc::new(meow_dns::fakeip::MemoryStore::new(32)),
         )
-    })
-    .await
-    .unwrap();
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
-    assert!(tunnel.inner().stats.active_connections().is_empty());
+        .unwrap(),
+    );
+    let fake = pool.lookup("private.fixture.test");
+    resolver.set_fakeip_v4(pool);
+    let tunnel = fixture(resolver);
+    tunnel.set_connection_notes(true);
+    let generation = Uuid::new_v4();
+    let (mut owner, transport) = ManagedApplicationIngress::prepare(
+        &tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        false,
+    );
+    owner.activate().unwrap();
+    let mut captured = flow(generation, SocketAddr::new(fake, 443));
+    // The subscription's immediate REJECT exercises the TCP route and close logs.
+    captured.image_path = None;
+    let private_source = captured.source.to_string();
+    let notes = meow_common::conn_notes::ConnNotes::new();
+    let buffer = LogBuffer::default();
+    let output = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || output.clone())
+        .finish();
+    async {
+        let (client, managed) = tokio::io::duplex(128);
+        drop(client);
+        meow_common::conn_notes::ConnNotes::scope(
+            Some(notes.clone()),
+            transport.relay_tcp(captured, managed),
+        )
+        .await
+        .unwrap();
+        let (client, mut ordinary) = tokio::io::duplex(128);
+        drop(client);
+        crate::tcp::route_inbound_tcp(
+            tunnel.inner(),
+            &mut ordinary,
+            Metadata {
+                src_ip: Some("127.0.0.3".parse().unwrap()),
+                src_port: 45679,
+                dst_ip: Some("127.0.0.4".parse().unwrap()),
+                dst_port: 443,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+
+    let logs = String::from_utf8(buffer.0.lock().clone()).unwrap();
+    assert!(logs.contains("127.0.0.3:45679"), "{logs}");
+    assert!(logs.contains("127.0.0.4:443"), "{logs}");
+    assert!(!logs.contains(&private_source), "{logs}");
+    assert!(!logs.contains(&fake.to_string()), "{logs}");
+    assert!(!logs.contains("private.fixture.test"), "{logs}");
+    assert!(notes.is_empty());
+}
+
+#[derive(Default)]
+struct HeldWrite {
+    accepted: Notify,
+    closed: Notify,
+    released: Notify,
+    health: ProxyHealth,
+}
+
+struct HeldPacket(Arc<HeldWrite>);
+
+#[async_trait::async_trait]
+impl ProxyPacketConn for HeldPacket {
+    async fn read_packet(&self, _buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+        std::future::pending().await
+    }
+
+    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meow_common::Result<usize> {
+        self.0.accepted.notify_one();
+        Ok(buf.len())
+    }
+
+    fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+        Ok("127.0.0.1:1234".parse().unwrap())
+    }
+
+    fn close(&self) -> meow_common::Result<()> {
+        self.0.closed.notify_one();
+        Ok(())
+    }
+
+    async fn writes_quiesced(&self) {
+        self.0.released.notified().await;
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxyAdapter for HeldPacket {
+    fn name(&self) -> &str {
+        "GLOBAL"
+    }
+
+    fn adapter_type(&self) -> AdapterType {
+        AdapterType::Socks5
+    }
+
+    fn addr(&self) -> &str {
+        "127.0.0.1:1234"
+    }
+
+    fn support_udp(&self) -> bool {
+        true
+    }
+
+    async fn dial_tcp(&self, _metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+        unreachable!("UDP-only fixture")
+    }
+
+    async fn dial_udp(
+        &self,
+        _metadata: &Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        Ok(Box::new(Self(Arc::clone(&self.0))))
+    }
+
+    fn health(&self) -> &ProxyHealth {
+        &self.0.health
+    }
+}
+
+impl Proxy for HeldPacket {
+    fn alive(&self) -> bool {
+        true
+    }
+
+    fn alive_for_url(&self, _url: &str) -> bool {
+        true
+    }
+
+    fn last_delay(&self) -> u16 {
+        0
+    }
+
+    fn last_delay_for_url(&self, _url: &str) -> u16 {
+        0
+    }
+
+    fn delay_history(&self) -> Vec<DelayHistory> {
+        vec![]
+    }
+}
+
+#[tokio::test]
+async fn managed_application_ingress_waits_for_accepted_udp_writes_on_revoke() {
+    let tunnel = fixture(Resolver::new(
+        vec![],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    tunnel.set_mode(TunnelMode::Global);
+    let held = Arc::new(HeldWrite::default());
+    tunnel.update_proxies(
+        [(
+            "GLOBAL".into(),
+            Arc::new(HeldPacket(Arc::clone(&held))) as Arc<dyn Proxy>,
+        )]
+        .into(),
+        Default::default(),
+    );
+    let generation = Uuid::new_v4();
+    let (mut owner, transport) = ManagedApplicationIngress::prepare(
+        &tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        false,
+    );
+    owner.activate().unwrap();
+    let (mut peer, core) = tokio::io::duplex(128);
+    let mut relay = std::pin::pin!(
+        transport.relay_udp(flow(generation, "127.0.0.1:443".parse().unwrap()), core)
+    );
+    peer.write_all(&[0, 1, 9]).await.unwrap();
+    tokio::select! {
+        accepted = timeout(Duration::from_secs(1), held.accepted.notified()) => accepted.unwrap(),
+        result = &mut relay => panic!("relay exited before accepting a write: {result:?}"),
+    }
+    owner.revoke();
+    let pending =
+        std::future::poll_fn(|ctx| std::task::Poll::Ready(relay.as_mut().poll(ctx).is_pending()))
+            .await;
+    assert!(
+        pending,
+        "revoked flow returned before its accepted write quiesced"
+    );
+    timeout(Duration::from_secs(1), held.closed.notified())
+        .await
+        .unwrap();
+    held.released.notify_one();
+    assert_eq!(relay.await.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
 }
 
 #[tokio::test(start_paused = true)]

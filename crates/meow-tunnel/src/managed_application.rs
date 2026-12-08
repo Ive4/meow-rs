@@ -1,16 +1,24 @@
 //! Routing entry for a native, authenticated desktop capture adapter.
 
 use crate::{PreHandleVerdict, Tunnel, TunnelInner};
-use meow_common::{ConnType, Metadata, Network, ProxyPacketConn};
+use meow_common::conn_notes::ConnNotes;
+use meow_common::{canonical_socket_addr, ConnType, Metadata, Network, ProxyPacketConn};
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PUBLICATION_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Original endpoints and image attested by the native adapter before Fake-IP
 /// processing. Missing ownership is allowed only for an all-apps lease.
@@ -31,6 +39,12 @@ pub(crate) struct Lease {
 impl Lease {
     fn live(&self) -> bool {
         !self.closed.is_cancelled() && Instant::now() < self.deadline
+    }
+
+    fn revoke(&self, tunnel: &Tunnel) {
+        // Serialize transport shutdown and explicit revocation with activation.
+        let _publication = tunnel.inner().managed_application.lock();
+        self.closed.cancel();
     }
 
     async fn closed(&self) {
@@ -59,7 +73,7 @@ pub struct AuthorizedApplicationTransport {
 
 impl Drop for AuthorizedApplicationTransport {
     fn drop(&mut self) {
-        self.lease.closed.cancel();
+        self.lease.revoke(&self.tunnel);
     }
 }
 
@@ -103,14 +117,15 @@ impl ManagedApplicationIngress {
 
     /// Admit the prepared transport once, with one live owner per tunnel.
     pub fn activate(&mut self) -> io::Result<()> {
-        if std::mem::replace(&mut self.attempted, true)
-            || self.lease.generation.is_nil()
-            || !self.lease.live()
-        {
+        if std::mem::replace(&mut self.attempted, true) || self.lease.generation.is_nil() {
             return Err(denied());
         }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_PUBLICATION_LOCK.with_borrow_mut(Option::take) {
+            hook();
+        }
         let mut active = self.tunnel.inner().managed_application.lock();
-        if active.upgrade().is_some_and(|owner| owner.live()) {
+        if active.upgrade().is_some_and(|owner| owner.live()) || !self.lease.live() {
             self.lease.closed.cancel();
             return Err(denied());
         }
@@ -120,7 +135,7 @@ impl ManagedApplicationIngress {
 
     /// Fence this adapter and cancel its pending dials and admitted relays.
     pub fn revoke(&self) {
-        self.lease.closed.cancel();
+        self.lease.revoke(&self.tunnel);
     }
 }
 
@@ -133,11 +148,8 @@ impl Drop for ManagedApplicationIngress {
 impl AuthorizedApplicationTransport {
     /// Check whether this adapter's transport may accept a new captured flow.
     pub fn is_live(&self) -> bool {
-        self.lease.live()
-            && std::ptr::eq(
-                self.tunnel.inner().managed_application.lock().as_ptr(),
-                Arc::as_ptr(&self.lease),
-            )
+        let active = self.tunnel.inner().managed_application.lock();
+        std::ptr::eq(active.as_ptr(), Arc::as_ptr(&self.lease)) && self.lease.live()
     }
 
     /// Wait for the native owner, adapter shutdown, or lease expiry.
@@ -152,10 +164,10 @@ impl AuthorizedApplicationTransport {
         let (metadata, image) = self.admit(flow, Network::Tcp)?;
         let inner = self.tunnel.inner();
         self.lease
-            .run(async {
+            .run(private_routing(async {
                 crate::tcp::route_application_tcp(inner, &mut stream, metadata, image).await;
                 Ok(())
-            })
+            }))
             .await
     }
 
@@ -171,15 +183,25 @@ impl AuthorizedApplicationTransport {
         let (metadata, image) = self.admit(flow, Network::Udp)?;
         let inner = self.tunnel.inner();
         let mut flush = inner.udp_flush_watch();
-        self.lease
-            .run(async {
-                tokio::select! {
-                    biased;
-                    () = flush.flushed() => Err(io::Error::new(ErrorKind::ConnectionAborted, "UDP routes flushed")),
-                    result = relay_udp(inner, metadata, image, original_destination, stream) => result,
-                }
-            })
-            .await
+        private_routing(async {
+            // Keep ownership beyond the cancellable packet pumps. Once they
+            // are gone, close the outbound and settle any writes it accepted.
+            let mut relay = UdpRelay::default();
+            let result = self
+                .lease
+                .run(async {
+                    tokio::select! {
+                        biased;
+                        () = flush.flushed() => Err(io::Error::from(ErrorKind::ConnectionAborted)),
+                        result = relay_udp(inner, metadata, image, original_destination, stream, &mut relay) => result,
+                    }
+                })
+                .await;
+            relay.finish().await;
+            // Adapter errors may embed the private original address or name.
+            result.map_err(|error| io::Error::from(error.kind()))
+        })
+        .await
     }
 
     fn admit(
@@ -231,6 +253,18 @@ fn denied() -> io::Error {
     )
 }
 
+// Shared routing, resolver, and adapter diagnostics may format endpoints.
+// Suppress them while polling this flow, including inherited connection notes.
+async fn private_routing<F: Future>(flow: F) -> F::Output {
+    // Register the no-op dispatcher so a callsite first reached by a
+    // managed flow keeps the ordinary dispatcher's interest too.
+    static PRIVATE: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+    ConnNotes::without(flow)
+        .with_subscriber(PRIVATE.clone())
+        .await
+}
+
 fn valid_endpoint(endpoint: SocketAddr) -> bool {
     endpoint.port() != 0
         && !endpoint.ip().to_canonical().is_unspecified()
@@ -256,11 +290,23 @@ fn valid_image_path(path: &str) -> bool {
             if drive.is_ascii_alphabetic() && !rest.is_empty() && !path.ends_with(['\\', '/']))
 }
 
-struct UdpRelay(Box<dyn ProxyPacketConn>);
+#[derive(Default)]
+struct UdpRelay(Option<Box<dyn ProxyPacketConn>>);
+
+impl UdpRelay {
+    async fn finish(mut self) {
+        if let Some(conn) = self.0.take() {
+            let _ = conn.close();
+            conn.writes_quiesced().await;
+        }
+    }
+}
 
 impl Drop for UdpRelay {
     fn drop(&mut self) {
-        let _ = self.0.close();
+        if let Some(conn) = &self.0 {
+            let _ = conn.close();
+        }
     }
 }
 
@@ -270,6 +316,7 @@ async fn relay_udp<S>(
     image: Option<String>,
     original_destination: SocketAddr,
     stream: S,
+    relay: &mut UdpRelay,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -311,7 +358,11 @@ where
     )
     .await
     .map_err(io::Error::other)?;
-    let relay = UdpRelay(conn);
+    let conn = relay.0.insert(conn);
+    let local_source = conn
+        .local_udp_reply_source(destination)
+        .map(canonical_socket_addr);
+    let expected_source = canonical_socket_addr(destination);
     drop(target);
     drop(routing);
 
@@ -319,7 +370,7 @@ where
     let upstream = async {
         let mut len = first;
         loop {
-            match relay.0.write_packet(&outgoing[..len], &destination).await {
+            match conn.write_packet(&outgoing[..len], &destination).await {
                 Ok(written) if written == len => {
                     activity.send_replace(Instant::now());
                 }
@@ -336,11 +387,25 @@ where
     let downstream = async {
         let mut incoming = vec![0; usize::from(u16::MAX)];
         loop {
-            let (n, _) = relay
-                .0
+            let (n, source) = conn
                 .read_packet(&mut incoming)
                 .await
                 .map_err(io::Error::other)?;
+            let source = canonical_socket_addr(source);
+            // Local evidence includes DIRECT's bound peer or inbound alias.
+            // A proxy can omit source evidence on a bound association, and a
+            // remotely resolved name leaves only its port comparable.
+            let matches = match local_source {
+                Some(expected) => source == expected,
+                None if source.ip().is_unspecified() => true,
+                None if expected_source.ip().is_unspecified() => {
+                    source.port() == expected_source.port()
+                }
+                None => source == expected_source,
+            };
+            if !matches {
+                continue;
+            }
             replies.write_u16(n as u16).await?;
             replies.write_all(&incoming[..n]).await?;
             replies.flush().await?;
@@ -376,4 +441,57 @@ async fn read_packet(
     let len = usize::from(u16::from_be_bytes(header));
     stream.read_exact(&mut buffer[..len]).await?;
     Ok(Some(len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_application_ingress_rechecks_candidate_at_publication() {
+        let tunnel = Tunnel::new(Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        )));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (mut owner, _adapter) =
+            ManagedApplicationIngress::prepare(&tunnel, Uuid::new_v4(), deadline, false);
+        owner.activate().unwrap();
+        owner.revoke();
+        let prior = tunnel.inner().managed_application.lock().clone();
+
+        let (mut candidate, transport) =
+            ManagedApplicationIngress::prepare(&tunnel, Uuid::new_v4(), deadline, false);
+        BEFORE_PUBLICATION_LOCK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || drop(transport)));
+        });
+        let close_result = candidate.activate();
+
+        let (mut candidate, _transport) =
+            ManagedApplicationIngress::prepare(&tunnel, Uuid::new_v4(), deadline, false);
+        BEFORE_PUBLICATION_LOCK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(|| {
+                // advance() moves the paused clock before yielding.
+                let mut advance = std::pin::pin!(tokio::time::advance(Duration::from_secs(1)));
+                let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+                let _ = advance.as_mut().poll(&mut ctx);
+            }));
+        });
+        let expiry_result = candidate.activate();
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(
+            close_result.unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            expiry_result.unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(prior.ptr_eq(&tunnel.inner().managed_application.lock()));
+    }
 }

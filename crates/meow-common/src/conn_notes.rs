@@ -115,7 +115,7 @@ struct NoteLog {
 pub struct ConnNotes(Arc<Mutex<NoteLog>>);
 
 tokio::task_local! {
-    static CURRENT: ConnNotes;
+    static CURRENT: Option<ConnNotes>;
 }
 
 impl ConnNotes {
@@ -264,16 +264,26 @@ impl ConnNotes {
     /// the tunnel opens the scope itself; the tunnel then keeps appending to
     /// that log instead of starting a new one.
     pub fn current() -> Option<Self> {
-        CURRENT.try_with(Clone::clone).ok()
+        CURRENT.try_with(Clone::clone).ok().flatten()
+    }
+
+    /// Reuse the current log, or let the inbound open one outside a scope.
+    pub fn current_or_else(open: impl FnOnce() -> Option<Self>) -> Option<Self> {
+        CURRENT.try_with(Clone::clone).unwrap_or_else(|_| open())
     }
 
     /// Run `fut` with `notes` as the current connection's notes. `None` runs
     /// it unchanged, so a disabled connection pays nothing per poll.
     pub async fn scope<F: Future>(notes: Option<Self>, fut: F) -> F::Output {
         match notes {
-            Some(notes) => CURRENT.scope(notes, fut).await,
+            Some(notes) => CURRENT.scope(Some(notes), fut).await,
             None => fut.await,
         }
+    }
+
+    /// Suspend both inherited notes and automatic note creation for this flow.
+    pub async fn without<F: Future>(fut: F) -> F::Output {
+        CURRENT.scope(None, fut).await
     }
 }
 
@@ -343,13 +353,13 @@ impl Serialize for NoteJson<'_> {
 /// Whether this task is recording notes. Check it before computing an
 /// expensive argument; [`conn_note!`](crate::conn_note) needs no guard.
 pub fn recording() -> bool {
-    CURRENT.try_with(|_| ()).is_ok()
+    CURRENT.try_with(Option::is_some).unwrap_or(false)
 }
 
 /// Run `f` on the current connection's notes, if this task records any.
 /// Prefer [`conn_note!`](crate::conn_note), which formats lazily.
 pub fn with_current(f: impl FnOnce(&ConnNotes)) {
-    let _ = CURRENT.try_with(f);
+    let _ = CURRENT.try_with(|notes| notes.as_ref().map(f));
 }
 
 /// Add a note to the connection running on this task; a no-op when the task
