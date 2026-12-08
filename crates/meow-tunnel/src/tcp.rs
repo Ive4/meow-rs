@@ -2,7 +2,7 @@ use crate::relay::{
     copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
     RELAY_BUF_SIZE,
 };
-use crate::statistics::Statistics;
+use crate::statistics::{chrono_now, ConnCounters, ConnectionInfo, Statistics};
 use crate::tunnel::{MatchedRule, ResolvedTarget, RoutingView, TunnelInner, UsingProxy};
 use meow_common::conn_note;
 use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
@@ -686,13 +686,14 @@ pub fn prepare_tcp_route_on(
 pub fn remember_tcp_route_failure(inner: &TunnelInner, metadata: &Metadata) {
     conn_notes::with_current(|notes| {
         notes.record_outcome(ConnectionOutcome::RouteFailed, None);
-        let _record = ConnectionGuard::track(
-            &inner.stats,
+        inner.stats.remember_closed(ConnectionInfo::new(
             metadata.pure(),
             SmolStr::default(),
             SmolStr::default(),
             SmallVec::new(),
-        );
+            ConnCounters::with_notes(Some(notes.clone())),
+            chrono_now(),
+        ));
     });
 }
 
@@ -774,6 +775,48 @@ mod tests {
             false,
             false,
         )))
+    }
+
+    #[tokio::test]
+    async fn recent_history_clears_between_epochs() {
+        let tunnel = test_tunnel();
+        let stats = tunnel.statistics();
+        let track = || {
+            let notes = tunnel.inner().connection_notes().unwrap();
+            notes.start_diagnostic("example.com");
+            stats
+                .track_connection_with_counters(
+                    metadata(),
+                    "MATCH".into(),
+                    "".into(),
+                    smallvec![],
+                    Some(notes),
+                    || None,
+                )
+                .0
+        };
+        assert!(tunnel.inner().connection_notes().is_none());
+        tunnel.set_connection_notes(true);
+        let closed = track();
+        stats.close_connection(closed);
+        let late = track();
+        assert_eq!(stats.recently_closed().len(), 1);
+        assert!(stats.connection_detail(late).unwrap().diagnostic.is_some());
+
+        tunnel.set_connection_notes(false);
+        assert!(stats.recently_closed().is_empty());
+        assert!(stats.connection_detail(closed).is_none());
+        let still_live = stats.connection_detail(late).unwrap();
+        assert!(still_live.diagnostic.is_none());
+        assert!(still_live.notes.get().is_none());
+
+        tunnel.set_connection_notes(true);
+        stats.close_connection(late);
+        assert!(stats.recently_closed().is_empty());
+        let new = track();
+        stats.close_connection(new);
+        tunnel.set_connection_notes(true);
+        assert_eq!(stats.recently_closed()[0].info.id, new);
     }
 
     #[tokio::test]

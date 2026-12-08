@@ -7429,6 +7429,159 @@ async fn connection_diagnostic_trace_group_dial_and_rejection() {
 }
 
 #[tokio::test]
+async fn history_records_pages_and_requires_local_api_auth() {
+    let mut state = test_state_ephemeral(RawConfig::default());
+    let no_secret = create_router(Arc::clone(&state));
+    let request = |uri, token| {
+        let mut builder = Request::get(uri);
+        if let Some(token) = token {
+            builder = builder.header("Authorization", token);
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    };
+    let uri = "/connections/history";
+    assert_eq!(
+        no_secret
+            .oneshot(request(uri, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Arc::get_mut(&mut state).unwrap().secret = Some("test-history-token".into());
+    let app = create_router(Arc::clone(&state));
+    assert_eq!(
+        app.clone()
+            .oneshot(request(uri, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let get = |uri| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request(uri, Some("Bearer test-history-token")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["Cache-Control"], "no-store");
+            body_json(response).await
+        }
+    };
+    let disabled = get(uri).await;
+    assert_eq!(disabled["entries"], serde_json::json!([]));
+    state.tunnel.set_connection_notes(true);
+    let active = get("/connections/history?before=1&limit=1000").await;
+    assert_ne!(active["epoch"], disabled["epoch"]);
+    assert_eq!(active["entries"], serde_json::json!([]));
+    assert!(active["next_before"].is_null());
+}
+
+#[tokio::test]
+async fn recent_history_has_failed_tcp_and_udp_before_relay() {
+    use meow_common::{ConnType, Metadata, Network};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let failed_peer = tokio::spawn(async move {
+        for _ in 0..2 {
+            drop(upstream.accept().await.unwrap());
+        }
+    });
+    let config = serde_saphyr::from_str(&format!(
+        "mode: rule\nproxies:\n  - {{name: Broken, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}\n\
+         proxy-groups:\n  - {{name: Selected, type: select, proxies: [Broken]}}\nrules: ['MATCH,Selected']\n",
+    ))
+    .unwrap();
+    let mut state = test_state_ephemeral(config);
+    Arc::get_mut(&mut state).unwrap().secret = Some("test-history-token".into());
+    state.tunnel.set_connection_notes(true);
+
+    let inner = state.tunnel.inner();
+    let src = "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap();
+    let metadata = Metadata {
+        network: Network::Tcp,
+        conn_type: ConnType::Socks5,
+        src_ip: Some(src.ip()),
+        src_port: src.port(),
+        dst_ip: Some(Ipv4Addr::LOCALHOST.into()),
+        dst_port: 40001,
+        ..Metadata::default()
+    };
+    let (_client, mut inbound) = tokio::io::duplex(128);
+    timeout(
+        Duration::from_secs(5),
+        meow_tunnel::route_inbound_tcp(inner, &mut inbound, metadata.clone(), &[]),
+    )
+    .await
+    .unwrap();
+    timeout(
+        Duration::from_secs(5),
+        meow_tunnel::udp::handle_udp(
+            inner,
+            b"ping",
+            src,
+            Metadata {
+                network: Network::Udp,
+                ..metadata.clone()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), failed_peer)
+        .await
+        .unwrap()
+        .unwrap();
+    meow_tunnel::udp::handle_udp(
+        inner,
+        b"ping",
+        src,
+        Metadata {
+            network: Network::Udp,
+            dst_ip: None,
+            ..metadata
+        },
+    )
+    .await;
+    assert!(inner.nat_table.is_empty());
+    assert_eq!(state.tunnel.statistics().active_connection_count(), 0);
+
+    let response = create_router(state)
+        .oneshot(
+            Request::get("/connections/history")
+                .header("Authorization", "Bearer test-history-token")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_json(response).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{page}");
+    assert_eq!(
+        entries[0]["connection"]["diagnostic"]["outcome"],
+        "routeFailed"
+    );
+    assert_eq!(entries[1]["connection"]["metadata"]["network"], "udp");
+    assert_eq!(entries[2]["connection"]["metadata"]["network"], "tcp");
+    for entry in &entries[1..] {
+        let detail = &entry["connection"];
+        assert_eq!(detail["closed"], true);
+        assert_eq!(detail["diagnostic"]["outcome"], "dialFailed");
+        assert_eq!(detail["diagnostic"]["policy"], "Selected");
+        assert_eq!(detail["diagnostic"]["outbound"], "Broken");
+        assert_eq!(detail["upload"], 0);
+        assert_eq!(detail["download"], 0);
+    }
+}
+
+#[tokio::test]
 async fn rule_preview_matches_live_routing() {
     use meow_common::{ConnType, Metadata, Network};
     use serde_json::{json, Value};

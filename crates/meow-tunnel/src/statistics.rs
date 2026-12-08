@@ -30,7 +30,8 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
@@ -495,11 +496,10 @@ pub struct Statistics {
     /// surviving a config swap, issue #974) can classify them exactly like
     /// API-tracked `chains[0]` entries.
     headless_connections: OnceLock<DashMap<usize, HeadlessConn>>,
-    /// Connections that recorded notes, kept after they close so a client
-    /// can still read why a short-lived or failed flow went where it did.
-    /// Newest last, at most [`RECENTLY_CLOSED_CAPACITY`]. Flows without
-    /// notes never enter it, so it stays empty unless notes are on.
-    recently_closed: Mutex<VecDeque<ClosedConnection>>,
+    /// Zero while recording is off. A flow keeps the generation it started
+    /// with, including while a dial or close completes on a different task.
+    notes_generation: AtomicU64,
+    recently_closed: Mutex<RecentHistory>,
     pub rule_match: Arc<RuleMatchCounters>,
     /// Per proxy, created on its first flow and kept for the tunnel's life,
     /// so a proxy a reload removed still shows what it carried. Empty while
@@ -522,12 +522,34 @@ pub struct Statistics {
 
 /// How many closed connections with notes [`Statistics`] keeps.
 pub const RECENTLY_CLOSED_CAPACITY: usize = 256;
+const MAX_HISTORY_PAGE: usize = 128;
+static NEXT_NOTES_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+struct RecentHistory {
+    epoch: Uuid,
+    sequence: u64,
+    entries: VecDeque<ClosedConnection>,
+}
 
 /// A connection that has left the live table, with the time it did.
 #[derive(Clone)]
 struct ClosedConnection {
+    seq: u64,
     info: ConnectionInfo,
     end: SmolStr,
+}
+
+#[derive(Serialize)]
+pub struct HistoryEntry {
+    pub seq: u64,
+    pub connection: ConnectionDetail,
+}
+
+#[derive(Serialize)]
+pub struct HistoryPage {
+    pub epoch: Uuid,
+    pub entries: Vec<HistoryEntry>,
+    pub next_before: Option<u64>,
 }
 
 /// One connection as `GET /connections/{id}` shows it: the `/connections`
@@ -547,8 +569,12 @@ pub struct ConnectionDetail {
 }
 
 impl ConnectionDetail {
-    fn new(info: ConnectionInfo, end: Option<SmolStr>) -> Self {
-        let notes = NotesField(info.counters.notes.clone());
+    fn new(info: ConnectionInfo, end: Option<SmolStr>, show_notes: bool) -> Self {
+        let notes = NotesField(if show_notes {
+            info.counters.notes.clone()
+        } else {
+            None
+        });
         let diagnostic = notes.get().and_then(ConnNotes::diagnostic);
         Self {
             info,
@@ -588,7 +614,12 @@ impl Statistics {
             traffic: Mutex::new(TrafficSnapshot::default()),
             connections: DashMap::new(),
             headless_connections: OnceLock::new(),
-            recently_closed: Mutex::new(VecDeque::new()),
+            notes_generation: AtomicU64::new(0),
+            recently_closed: Mutex::new(RecentHistory {
+                epoch: Uuid::new_v4(),
+                sequence: 0,
+                entries: VecDeque::new(),
+            }),
             rule_match: Arc::new(RuleMatchCounters::new()),
             proxy_traffic: DashMap::new(),
             udp_flows: DashMap::new(),
@@ -890,32 +921,92 @@ impl Statistics {
         true
     }
 
+    pub(crate) fn notes_generation(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.notes_generation.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_connection_notes(&self, enabled: bool) {
+        let mut history = self.recently_closed.lock();
+        if enabled == self.notes_generation().is_some() {
+            return;
+        }
+        history.epoch = Uuid::new_v4();
+        history.entries = VecDeque::new();
+        let generation = if enabled {
+            NEXT_NOTES_GENERATION.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        self.notes_generation.store(generation, Ordering::Release);
+    }
+
     /// File a finished connection into the recently-closed ring if it
     /// recorded notes. Notes added by the owner after an API close or reload
     /// still show up because they are shared with its connection task.
     pub(crate) fn remember_closed(&self, info: ConnectionInfo) {
-        if info.counters.notes.is_none() {
+        let Some(generation) = info.counters.notes().and_then(ConnNotes::generation) else {
+            return;
+        };
+        let mut history = self.recently_closed.lock();
+        if self.notes_generation() != Some(generation) {
             return;
         }
-        let closed = ClosedConnection {
+        if history.entries.len() == RECENTLY_CLOSED_CAPACITY {
+            history.entries.pop_front();
+        }
+        history.sequence += 1;
+        let seq = history.sequence;
+        history.entries.push_back(ClosedConnection {
+            seq,
             info,
             end: chrono_now(),
-        };
-        let mut ring = self.recently_closed.lock();
-        if ring.len() == RECENTLY_CLOSED_CAPACITY {
-            ring.pop_front();
-        }
-        ring.push_back(closed);
+        });
     }
 
     /// Closed connections that recorded notes, newest first.
     pub fn recently_closed(&self) -> Vec<ConnectionDetail> {
-        self.recently_closed
+        let entries = self
+            .recently_closed
             .lock()
+            .entries
             .iter()
             .rev()
-            .map(|closed| ConnectionDetail::new(closed.info.clone(), Some(closed.end.clone())))
+            .cloned()
+            .collect::<Vec<_>>();
+        entries
+            .into_iter()
+            .map(|closed| ConnectionDetail::new(closed.info, Some(closed.end), true))
             .collect()
+    }
+
+    /// Read a page from one generation and sequence cursor. The cursor is
+    /// exclusive and sequence numbers are never reused within this process.
+    pub fn history_page(&self, before: Option<u64>, limit: usize) -> HistoryPage {
+        let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+        let (epoch, entries, next_before) = {
+            let history = self.recently_closed.lock();
+            let mut eligible = history
+                .entries
+                .iter()
+                .rev()
+                .filter(|entry| before.is_none_or(|before| entry.seq < before));
+            let entries = eligible.by_ref().take(limit).cloned().collect::<Vec<_>>();
+            let next_before = eligible
+                .next()
+                .and_then(|_| entries.last().map(|row| row.seq));
+            (history.epoch, entries, next_before)
+        };
+        HistoryPage {
+            epoch,
+            entries: entries
+                .into_iter()
+                .map(|row| HistoryEntry {
+                    seq: row.seq,
+                    connection: ConnectionDetail::new(row.info, Some(row.end), true),
+                })
+                .collect(),
+            next_before,
+        }
     }
 
     /// A live or recently closed connection by id, with its notes.
@@ -925,14 +1016,20 @@ impl Statistics {
         if let Some(entry) = self.connections.get(&id) {
             let info = entry.value().clone();
             drop(entry);
-            return Some(ConnectionDetail::new(info, None));
+            let show_notes = self.notes_generation().is_some_and(|generation| {
+                info.counters.notes().and_then(ConnNotes::generation) == Some(generation)
+            });
+            return Some(ConnectionDetail::new(info, None, show_notes));
         }
-        let ring = self.recently_closed.lock();
-        let closed = ring.iter().rev().find(|closed| closed.info.id == id)?;
-        Some(ConnectionDetail::new(
-            closed.info.clone(),
-            Some(closed.end.clone()),
-        ))
+        let closed = self
+            .recently_closed
+            .lock()
+            .entries
+            .iter()
+            .rev()
+            .find(|closed| closed.info.id == id)?
+            .clone();
+        Some(ConnectionDetail::new(closed.info, Some(closed.end), true))
     }
 
     /// Live cumulative `(upload, download)` totals, read straight from the
@@ -1133,6 +1230,63 @@ impl std::io::Write for TimestampBuffer {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn recent_history_pages_by_sequence_when_timestamps_match() {
+        let stats = Statistics::new();
+        stats.set_connection_notes(true);
+        let generation = stats.notes_generation().unwrap();
+        let end = SmolStr::new_static("2026-12-07T00:00:00.000000Z");
+        let close = || {
+            stats.remember_closed(ConnectionInfo::new(
+                Metadata::default(),
+                SmolStr::default(),
+                SmolStr::default(),
+                SmallVec::new(),
+                ConnCounters::with_notes(Some(ConnNotes::for_generation(generation))),
+                end.clone(),
+            ));
+            stats.recently_closed.lock().entries.back_mut().unwrap().end = end.clone();
+        };
+        for _ in 0..=RECENTLY_CLOSED_CAPACITY {
+            close();
+        }
+
+        assert_eq!(stats.recently_closed().len(), RECENTLY_CLOSED_CAPACITY);
+        let first = stats.history_page(None, 500);
+        assert_eq!(first.entries.len(), 128);
+        assert_eq!(first.entries[0].seq, 257);
+        assert_eq!(first.next_before, Some(130));
+        assert!(first
+            .entries
+            .iter()
+            .all(|row| row.connection.end == Some(end.clone())));
+
+        close();
+        let second = stats.history_page(first.next_before, 128);
+        assert_eq!(second.epoch, first.epoch);
+        assert_eq!(
+            second.entries.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (3..=129).rev().collect::<Vec<_>>()
+        );
+        assert!(second.next_before.is_none());
+        assert!(stats.history_page(Some(3), 128).entries.is_empty());
+
+        stats.set_connection_notes(false);
+        let disabled = stats.history_page(None, 64);
+        assert_ne!(disabled.epoch, first.epoch);
+        assert!(disabled.entries.is_empty());
+        assert!(disabled.next_before.is_none());
+        assert_ne!(
+            Statistics::new().history_page(None, 64).epoch,
+            disabled.epoch
+        );
     }
 }
 

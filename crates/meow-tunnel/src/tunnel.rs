@@ -270,8 +270,6 @@ pub struct TunnelInner {
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
     udp_flush: tokio::sync::watch::Sender<u64>,
-    /// Record per-connection notes — see [`Tunnel::set_connection_notes`].
-    connection_notes: AtomicBool,
     /// Whole-connection relay idle timeout in seconds — see
     /// [`Tunnel::set_tcp_idle_timeout`]. `0` disables the bound. Read once
     /// per relay setup; relays already in flight keep the bound they
@@ -396,8 +394,10 @@ impl TunnelInner {
     /// (see [`Tunnel::set_connection_notes`]), else `None`.
     pub fn connection_notes(&self) -> Option<ConnNotes> {
         ConnNotes::current().or_else(|| {
-            (self.connection_notes.load(Ordering::Relaxed) && !self.stats.is_headless())
-                .then(ConnNotes::new)
+            if self.stats.is_headless() {
+                return None;
+            }
+            self.stats.notes_generation().map(ConnNotes::for_generation)
         })
     }
 
@@ -2095,7 +2095,6 @@ impl Tunnel {
                 dns_outbound_cell: std::sync::OnceLock::new(),
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
-                connection_notes: AtomicBool::new(false),
                 tcp_idle_timeout: AtomicU64::new(0),
             }),
         }
@@ -2113,12 +2112,11 @@ impl Tunnel {
     /// the fake-IP reversal, the DNS lookups rules needed, the matched rule,
     /// the dial and the close, served by `GET /connections/{id}` for live
     /// and recently closed connections. Off by default; each recording
-    /// connection allocates its note log. Headless statistics never record:
-    /// nothing could read the notes.
+    /// connection allocates its note log. Disabling notes clears history and
+    /// removes notes from active detail responses. Headless statistics never
+    /// record: nothing could read the notes.
     pub fn set_connection_notes(&self, enabled: bool) {
-        self.inner
-            .connection_notes
-            .store(enabled, Ordering::Relaxed);
+        self.inner.stats.set_connection_notes(enabled);
     }
 
     /// Bound how long an established TCP relay may stay silent in BOTH

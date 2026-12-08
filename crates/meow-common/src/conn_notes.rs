@@ -19,6 +19,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -109,10 +110,16 @@ struct NoteLog {
     diagnostic: Option<(Box<str>, ConnectionDiagnostic)>,
 }
 
+#[derive(Default)]
+struct NotesState {
+    generation: Option<NonZeroU64>,
+    log: Mutex<NoteLog>,
+}
+
 /// Shared, bounded note log of one connection. Clones share the log: the
 /// connection task appends while the API serializes it.
 #[derive(Clone, Default)]
-pub struct ConnNotes(Arc<Mutex<NoteLog>>);
+pub struct ConnNotes(Arc<NotesState>);
 
 tokio::task_local! {
     static CURRENT: ConnNotes;
@@ -121,6 +128,18 @@ tokio::task_local! {
 impl ConnNotes {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create notes owned by one period of connection diagnostics.
+    pub fn for_generation(generation: NonZeroU64) -> Self {
+        Self(Arc::new(NotesState {
+            generation: Some(generation),
+            ..NotesState::default()
+        }))
+    }
+
+    pub fn generation(&self) -> Option<NonZeroU64> {
+        self.0.generation
     }
 
     /// Append a note stamped with the current time.
@@ -135,7 +154,7 @@ impl ConnNotes {
             kind,
             text: text.into_boxed_str(),
         };
-        let mut log = self.0.lock();
+        let mut log = self.0.log.lock();
         if log.notes.len() < MAX_NOTES {
             log.notes.push(note);
         } else if let Some(last) = log.notes.last_mut() {
@@ -146,7 +165,7 @@ impl ConnNotes {
 
     /// Number of notes held, not counting omitted ones.
     pub fn len(&self) -> usize {
-        self.0.lock().notes.len()
+        self.0.log.lock().notes.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,7 +173,7 @@ impl ConnNotes {
     }
 
     pub fn start_diagnostic(&self, host: &str) {
-        self.0.lock().diagnostic = Some((
+        self.0.log.lock().diagnostic = Some((
             host.into(),
             ConnectionDiagnostic {
                 outcome: ConnectionOutcome::Routing,
@@ -167,6 +186,7 @@ impl ConnNotes {
 
     pub fn diagnostic(&self) -> Option<ConnectionDiagnostic> {
         self.0
+            .log
             .lock()
             .diagnostic
             .as_ref()
@@ -174,14 +194,14 @@ impl ConnNotes {
     }
 
     pub fn record_policy(&self, policy: &str) {
-        if let Some((_, diagnostic)) = &mut self.0.lock().diagnostic {
+        if let Some((_, diagnostic)) = &mut self.0.log.lock().diagnostic {
             diagnostic.policy = Some(policy.into());
             diagnostic.outcome = ConnectionOutcome::Dialing;
         }
     }
 
     pub fn record_outcome(&self, outcome: ConnectionOutcome, outbound: Option<&str>) {
-        if let Some((_, diagnostic)) = &mut self.0.lock().diagnostic {
+        if let Some((_, diagnostic)) = &mut self.0.log.lock().diagnostic {
             // Relay errors on a rejection's EOF stream do not change the decision.
             if matches!(diagnostic.outcome, ConnectionOutcome::Rejected) {
                 return;
@@ -229,7 +249,7 @@ impl ConnNotes {
         host: &str,
         result: &std::io::Result<Option<Vec<IpAddr>>>,
     ) {
-        let mut log = self.0.lock();
+        let mut log = self.0.log.lock();
         let Some((destination, diagnostic)) = &mut log.diagnostic else {
             return;
         };
@@ -252,6 +272,7 @@ impl ConnNotes {
     /// The note texts in order, for tests and plain-text dumps.
     pub fn texts(&self) -> Vec<String> {
         self.0
+            .log
             .lock()
             .notes
             .iter()
@@ -279,7 +300,7 @@ impl ConnNotes {
 
 impl fmt::Debug for ConnNotes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let log = self.0.lock();
+        let log = self.0.log.lock();
         f.debug_struct("ConnNotes")
             .field("notes", &log.notes.len())
             .field("omitted", &log.omitted)
@@ -292,7 +313,7 @@ impl fmt::Debug for ConnNotes {
 /// before the last, which is the one that overwrote them.
 impl Serialize for ConnNotes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let log = self.0.lock();
+        let log = self.0.log.lock();
         let total = log.notes.len() + usize::from(log.omitted > 0);
         let mut seq = serializer.serialize_seq(Some(total))?;
         let last = log.notes.len().saturating_sub(1);

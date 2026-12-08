@@ -254,26 +254,23 @@ impl TunnelInner {
         resolver: &Resolver,
         tracking: Option<&ResolvedTarget>,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        let notes = tracking.and_then(|_| self.udp_notes(metadata));
         if metadata.domain_udp_target().is_none() {
             return self
-                .dial_udp_counted(proxy, metadata, tracking, false)
+                .dial_udp_counted(proxy, metadata, tracking, notes, false)
                 .await;
         }
         let mut lease = meow_proxy::group::UdpSelectionLease::default();
         match lease
-            .dial(self.dial_udp_counted(proxy, metadata, tracking, true))
+            .dial(self.dial_udp_counted(proxy, metadata, tracking, notes.clone(), true))
             .await
         {
             Err(err) if err.is_capability_error() => {
-                metadata.dst_ip = resolver.resolve_ip_real(&metadata.host).await;
+                metadata.dst_ip =
+                    ConnNotes::scope(notes.clone(), resolver.resolve_ip_real(&metadata.host)).await;
                 if metadata.dst_ip.is_none() {
                     let error = MeowError::Dns(format!("failed to resolve {}", metadata.host));
-                    if let Some((target, notes)) = tracking
-                        .and_then(|target| self.connection_notes().map(|notes| (target, notes)))
-                    {
-                        notes.start_diagnostic(&metadata.host);
-                        notes.record_policy(proxy.name());
-                        notes.record_destination_dns(&metadata.host, &Ok(None));
+                    if let Some((target, notes)) = tracking.zip(notes) {
                         notes.push(NoteKind::Dns, format_args!("{error}"));
                         notes.record_dial_outcome(proxy, false);
                         self.stats.remember_closed(ConnectionInfo::new(
@@ -288,7 +285,7 @@ impl TunnelInner {
                     return Err(error);
                 }
                 lease
-                    .dial(self.dial_udp_counted(proxy, metadata, tracking, false))
+                    .dial(self.dial_udp_counted(proxy, metadata, tracking, notes, false))
                     .await
             }
             result => result,
@@ -306,7 +303,8 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        self.dial_udp_counted(proxy, metadata, None, false).await
+        self.dial_udp_counted(proxy, metadata, None, None, false)
+            .await
     }
 
     /// Dial a routed inbound UDP flow with API tracking when enabled.
@@ -316,8 +314,15 @@ impl TunnelInner {
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let tracking = (!self.stats.is_headless()).then_some(target);
-        self.dial_udp_counted(target.adapter.as_ref(), metadata, tracking, false)
+        let notes = tracking.and_then(|_| self.udp_notes(metadata));
+        self.dial_udp_counted(target.adapter.as_ref(), metadata, tracking, notes, false)
             .await
+    }
+
+    fn udp_notes(&self, metadata: &Metadata) -> Option<ConnNotes> {
+        let notes = self.connection_notes()?;
+        notes.start_diagnostic(&metadata.host);
+        Some(notes)
     }
 
     async fn dial_udp_counted(
@@ -325,6 +330,7 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
         tracking: Option<&ResolvedTarget>,
+        notes: Option<ConnNotes>,
         retry_capability_error: bool,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let bound = proxy.prepare_connection(metadata);
@@ -332,9 +338,7 @@ impl TunnelInner {
         let counted = udp_leaf(proxy, metadata);
         let start = tracking.map(|_| chrono_now());
         let mut chain = tracking.map(|_| connection_chain(proxy, metadata));
-        let notes = tracking.and_then(|_| self.connection_notes());
         if let Some(notes) = &notes {
-            notes.start_diagnostic(&metadata.host);
             notes.record_policy(proxy.name());
         }
         let make_info = |counters, chain| {
@@ -593,6 +597,34 @@ pub fn spawn_nat_sweeper(
     })
 }
 
+fn remember_udp_route_failure(
+    tunnel: &TunnelInner,
+    metadata: &Metadata,
+    notes: Option<ConnNotes>,
+    target: Option<&ResolvedTarget>,
+) {
+    let Some(notes) = notes else { return };
+    let (rule, rule_payload, chains) = target
+        .map(|target| {
+            notes.record_policy(target.adapter.name());
+            (
+                target.rule_name.clone(),
+                target.rule_payload.clone(),
+                connection_chain(target.adapter.as_ref(), metadata),
+            )
+        })
+        .unwrap_or_default();
+    notes.record_outcome(ConnectionOutcome::RouteFailed, None);
+    tunnel.stats.remember_closed(ConnectionInfo::new(
+        metadata.pure(),
+        rule,
+        rule_payload,
+        chains,
+        ConnCounters::with_notes(Some(notes)),
+        chrono_now(),
+    ));
+}
+
 /// Handle a UDP packet: look up or create a NAT session.
 pub async fn handle_udp(
     tunnel: &TunnelInner,
@@ -609,6 +641,7 @@ pub async fn handle_udp(
         tunnel.pre_handle_metadata_on(&routing, &mut metadata),
         crate::tunnel::PreHandleVerdict::Drop
     ) {
+        remember_udp_route_failure(tunnel, &metadata, tunnel.udp_notes(&metadata), None);
         return;
     }
 
@@ -645,7 +678,12 @@ pub async fn handle_udp(
     // When the direct-nameserver probe ran it already produced the flow's
     // committed decision — use it verbatim; re-scanning after its dst_ip
     // fill could match a slot the probe legitimately skipped (issue #974).
-    let probed = tunnel.prepare_udp_route(&routing, &mut metadata).await;
+    let notes = tunnel.udp_notes(&metadata);
+    let probed = ConnNotes::scope(
+        notes.clone(),
+        tunnel.prepare_udp_route(&routing, &mut metadata),
+    )
+    .await;
 
     // Build destination SocketAddr for the NAT key.
     // pre_resolve() populates dst_ip for any hostname; if it is still None
@@ -656,6 +694,7 @@ pub async fn handle_udp(
             "UDP {}: dst_ip not resolved after pre_resolve — dropping",
             metadata.remote_address()
         );
+        remember_udp_route_failure(tunnel, &metadata, notes, probed.as_ref());
         return;
     };
     let dst_addr = SocketAddr::new(dst_ip, metadata.dst_port);
@@ -678,6 +717,7 @@ pub async fn handle_udp(
     drop(routing);
     let Some(target) = resolved else {
         warn!("no matching rule for UDP {}", metadata.remote_address());
+        remember_udp_route_failure(tunnel, &metadata, notes, None);
         return;
     };
     let proxy = &target.adapter;
@@ -693,7 +733,11 @@ pub async fn handle_udp(
     // Bounded like mihomo's `C.DefaultUDPTimeout`. An unbounded dial here is
     // worse than on TCP: the key is still unclaimed (see below), so every
     // datagram of the flow starts its own stalled dial.
-    match tunnel.dial_routed_udp(&target, &metadata).await {
+    let tracking = (!tunnel.stats.is_headless()).then_some(&target);
+    match tunnel
+        .dial_udp_counted(proxy.as_ref(), &metadata, tracking, notes, false)
+        .await
+    {
         Ok(conn) if flush.is_flushed() => {
             debug!(
                 "UDP {} -> {}: sessions flushed during the dial; dropping datagram",

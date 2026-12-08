@@ -561,6 +561,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/connections",
             get(get_connections).on(MethodFilter::CONNECT, get_connections),
         )
+        .route("/connections/history", get(get_connection_history))
         .route(
             "/connections/{id}",
             get(get_connection).delete(close_connection),
@@ -1217,6 +1218,28 @@ async fn get_connections(
 
     let body = connections_json(&state).await;
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConnectionHistoryQuery {
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn get_connection_history(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ConnectionHistoryQuery>,
+) -> Response {
+    // The API middleware verifies the Bearer token when a secret is set.
+    // History always requires authentication, including in no-secret mode.
+    if !state.auth_required() {
+        return msg_err(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let page = state
+        .tunnel
+        .statistics()
+        .history_page(query.before, query.limit.unwrap_or(64));
+    ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response()
 }
 
 /// One live or recently closed connection with its notes (a meow
