@@ -98,6 +98,43 @@ async fn forwarded_payload(mixed: u16) -> Vec<u8> {
     response
 }
 
+async fn http_connect(port: u16, target: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap_or_else(|err| panic!("HTTP listener on {port} is unreachable: {err}"));
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    stream.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+    while line != "\r\n" {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+    }
+    stream.into_inner()
+}
+
+async fn echo<const N: usize>(stream: &mut TcpStream, payload: &[u8; N]) -> [u8; N] {
+    stream.write_all(payload).await.unwrap();
+    let mut reply = [0; N];
+    stream.read_exact(&mut reply).await.unwrap();
+    reply
+}
+
+async fn assert_ports_closed([http, socks, mixed]: [u16; 3]) {
+    let connect = |port| TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let (http_result, socks_result, mixed_result) =
+        tokio::join!(connect(http), connect(socks), connect(mixed));
+    for (port, result) in [
+        (http, http_result),
+        (socks, socks_result),
+        (mixed, mixed_result),
+    ] {
+        assert!(result.is_err(), "port {port} still accepts new connections");
+    }
+}
+
 #[tokio::test]
 async fn group_include_all_keeps_static_and_dynamic_members() {
     timeout(loopback::DEADLINE, async {
@@ -830,4 +867,143 @@ rules: ['MATCH,UPDATED']
     })
     .await
     .expect("empty config reload validation timed out");
+}
+
+#[tokio::test]
+async fn patch_tcp_ports_prebinds_and_rolls_back_on_conflict() {
+    let home = tempfile::tempdir().unwrap();
+    timeout(loopback::DEADLINE, async {
+        let reserved =
+            std::array::from_fn(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let [controller, old_http, old_socks, old_mixed, http, socks, mixed] =
+            reserved.map(|listener| listener.local_addr().unwrap().port());
+        let (target, _, _, _) = loopback::echo_origins().await;
+        let yaml = format!(
+            "external-controller: 127.0.0.1:{controller}\nport: {old_http}\n\
+             socks-port: {old_socks}\nmixed-port: {old_mixed}\n\
+             allow-lan: true\nbind-address: 127.0.0.1\nmode: rule\n\
+             tun: {{enable: false, mtu: 1400}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        let mut meow = spawn_meow(home.path(), &yaml, controller).await;
+        let (mut old_stream, reply) = loopback::socks_request(old_mixed, 1, target).await;
+        assert_eq!(reply[1], 0);
+        assert_eq!(&echo(&mut old_stream, b"BEFORE").await, b"BEFORE");
+
+        let patch =
+            async |body: Value| api(controller, "PATCH", "/configs", &body.to_string()).await;
+        let (patch_status, reply) = patch(serde_json::json!({
+            "port": http,
+            "socks-port": socks,
+            "mixed-port": mixed,
+            "mode": "direct",
+            "tun": {"enable": false, "mtu": 1420}
+        }))
+        .await;
+        assert_eq!(patch_status, 204, "{reply}");
+        let mut http_stream = http_connect(http, target).await;
+        let (mut socks_stream, reply) = loopback::socks_request(socks, 1, target).await;
+        assert_eq!(reply[1], 0);
+        let (mut mixed_stream, reply) = loopback::socks_request(mixed, 1, target).await;
+        assert_eq!(reply[1], 0);
+        let new_port_replies = [
+            echo(&mut http_stream, b"H").await,
+            echo(&mut socks_stream, b"S").await,
+            echo(&mut mixed_stream, b"M").await,
+        ];
+        assert_eq!(new_port_replies, [*b"H", *b"S", *b"M"]);
+        assert_eq!(&echo(&mut old_stream, b"REBOUND").await, b"REBOUND");
+        assert_ports_closed([old_http, old_socks, old_mixed]).await;
+
+        let (_, config_before_conflict) = api(controller, "GET", "/configs", "").await;
+        for (key, value) in [("port", http), ("socks-port", socks), ("mixed-port", mixed)] {
+            assert_eq!(config_before_conflict[key], value);
+        }
+        assert_eq!(config_before_conflict["allow-lan"], true);
+        assert_eq!(config_before_conflict["bind-address"], "127.0.0.1");
+        assert_eq!(config_before_conflict["mode"], "direct");
+        assert_eq!(config_before_conflict["tun"]["enable"], false);
+        assert_eq!(config_before_conflict["tun"]["mtu"], 1420);
+        let (_, listeners_before_conflict) = api(controller, "GET", "/listeners", "").await;
+        assert_eq!(listeners_before_conflict.as_array().unwrap().len(), 3);
+        for port in [http, socks, mixed] {
+            assert!(listeners_before_conflict
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|listener| listener["port"] == port));
+        }
+
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let busy = held.local_addr().unwrap().port();
+        let vacant = loopback::tcp_port();
+        let (conflict_status, rejected) = patch(serde_json::json!({
+            "mixed-port": vacant,
+            "port": busy,
+            "mode": "global",
+            "tun": {"enable": false, "mtu": 1460}
+        }))
+        .await;
+        assert_eq!(conflict_status, 409, "{rejected}");
+        assert!(rejected["message"]
+            .as_str()
+            .unwrap()
+            .contains(&busy.to_string()));
+        let (_, config_after_conflict) = api(controller, "GET", "/configs", "").await;
+        assert_eq!(config_after_conflict, config_before_conflict);
+        let (_, listeners_after_conflict) = api(controller, "GET", "/listeners", "").await;
+        assert_eq!(listeners_after_conflict, listeners_before_conflict);
+        drop(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, vacant))
+                .await
+                .unwrap(),
+        );
+        let old_stream_reply = echo(&mut old_stream, b"STILL-OPEN").await;
+        assert_eq!(&old_stream_reply, b"STILL-OPEN");
+        let mut after_conflict = http_connect(mixed, target).await;
+        assert_eq!(&echo(&mut after_conflict, b"MIXED").await, b"MIXED");
+
+        let (status, rejected) = patch(serde_json::json!({
+            "mixed-port": vacant,
+            "skip-auth-prefixes": ["127.0.0.0/8"],
+            "mode": "global"
+        }))
+        .await;
+        assert_eq!(status, 409, "{rejected}");
+        let message = rejected["message"].as_str().unwrap();
+        assert!(
+            message.contains("skip-auth-prefixes") && message.contains("restart"),
+            "{message}"
+        );
+        let (_, config_after_rejection) = api(controller, "GET", "/configs", "").await;
+        assert_eq!(config_after_rejection, config_before_conflict);
+
+        let (status, reply) = patch(serde_json::json!({
+            "socks-port": 0,
+            "mixed-port": null,
+            "skip-auth-prefixes": [],
+            "sniffing": false
+        }))
+        .await;
+        assert_eq!(status, 204, "{reply}");
+        let (_, after_partial_disable) = api(controller, "GET", "/configs", "").await;
+        assert_eq!(after_partial_disable["port"], http);
+        assert_eq!(after_partial_disable["socks-port"], 0);
+        assert_eq!(after_partial_disable["mixed-port"], mixed);
+        let (status, reply) = patch(serde_json::json!({"port": 0, "mixed-port": 0})).await;
+        assert_eq!(status, 204, "{reply}");
+        let (_, after_disable) = api(controller, "GET", "/listeners", "").await;
+        assert_eq!(after_disable, serde_json::json!([]));
+        assert_ports_closed([http, socks, mixed]).await;
+        assert_eq!(&echo(&mut http_stream, b"DRAINING").await, b"DRAINING");
+        assert_eq!(&echo(&mut socks_stream, b"DRAINING").await, b"DRAINING");
+        assert_eq!(&echo(&mut mixed_stream, b"DRAINING").await, b"DRAINING");
+        meow.kill().await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|err| {
+        panic!(
+            "TCP listeners must rebind, roll back and drain promptly: {err}\n{}",
+            std::fs::read_to_string(home.path().join("process.log")).unwrap_or_default()
+        )
+    });
 }

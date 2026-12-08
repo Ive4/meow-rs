@@ -1567,6 +1567,32 @@ fn reported_inet4(raw: Option<serde_json::Value>) -> Option<serde_json::Value> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct TcpPortPatch {
+    port: Option<u16>,
+    socks_port: Option<u16>,
+    mixed_port: Option<u16>,
+}
+
+impl TcpPortPatch {
+    fn changes(&self, raw: &RawConfig) -> bool {
+        self.port.is_some_and(|port| port != raw.port.unwrap_or(0))
+            || self
+                .socks_port
+                .is_some_and(|port| port != raw.socks_port.unwrap_or(0))
+            || self
+                .mixed_port
+                .is_some_and(|port| port != raw.mixed_port.unwrap_or(0))
+    }
+
+    fn merge_into(&self, raw: &mut RawConfig) {
+        raw.port = self.port.or(raw.port);
+        raw.socks_port = self.socks_port.or(raw.socks_port);
+        raw.mixed_port = self.mixed_port.or(raw.mixed_port);
+    }
+}
+
+#[derive(Deserialize)]
 struct UpdateConfigRequest {
     mode: Option<String>,
     #[serde(rename = "log-level")]
@@ -1602,10 +1628,55 @@ struct UpdateConfigRequest {
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: Option<bool>,
     tun: Option<TunFields>,
+    #[serde(flatten)]
+    tcp_ports: TcpPortPatch,
+    #[serde(flatten)]
+    startup_fields: HashMap<String, serde_json::Value>,
+}
+
+fn changed_startup_patch_field<'a>(
+    raw: &RawConfig,
+    fields: &'a HashMap<String, serde_json::Value>,
+) -> Option<&'a str> {
+    use serde_json::to_value;
+
+    fields.iter().find_map(|(field, requested)| {
+        if requested.is_null() {
+            return None;
+        }
+        let current = match field.as_str() {
+            "authentication" => to_value(raw.authentication.as_deref().unwrap_or_default()),
+            "skip-auth-prefixes" => to_value(raw.skip_auth_prefixes.as_deref().unwrap_or_default()),
+            "lan-allowed-ips" => to_value(&raw.lan_allowed_ips),
+            "lan-disallowed-ips" => to_value(&raw.lan_disallowed_ips),
+            "sniffer" => to_value(&raw.sniffer),
+            "sniffing" => to_value(raw.sniffer.as_ref().map_or_else(
+                || raw.tproxy_sni.unwrap_or(false),
+                |sniffer| sniffer.enable.unwrap_or(false),
+            )),
+            "tproxy-sni" => to_value(raw.tproxy_sni.unwrap_or(false)),
+            "tcp-keepalive" => to_value(raw.tcp_keepalive),
+            "tcp-keepalive-idle" => to_value(raw.tcp_keepalive_idle),
+            "tcp-keepalive-interval" => to_value(raw.tcp_keepalive_interval),
+            "tcp-keepalive-probes" => to_value(raw.tcp_keepalive_probes),
+            "tproxy-port" => to_value(raw.tproxy_port.unwrap_or(0)),
+            "redir-port" => to_value(raw.redir_port.unwrap_or(0)),
+            "external-controller" => to_value(&raw.external_controller),
+            "external-controller-tls" => to_value(&raw.external_controller_tls),
+            "external-controller-unix" => to_value(&raw.external_controller_unix),
+            "external-controller-pipe" => to_value(&raw.external_controller_pipe),
+            "external-controller-cors" => to_value(&raw.external_controller_cors),
+            "secret" => to_value(raw.secret.as_deref().unwrap_or_default()),
+            "tls" => to_value(&raw.tls),
+            _ => return None,
+        };
+        (current.as_ref().ok() != Some(requested)).then_some(field.as_str())
+    })
 }
 
 async fn update_configs(
     State(state): State<Arc<AppState>>,
+    #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
     Json(mut body): Json<UpdateConfigRequest>,
 ) -> Response {
     // Validate every field first so we never partially apply on error.
@@ -1630,6 +1701,16 @@ async fn update_configs(
     // `raw_config.write()` here would race a concurrent PUT /configs,
     // whose candidate swap would clobber the patched fields (issue #514).
     let mutation = CONFIG_MUTATION.lock().await;
+    let ports_changed = {
+        let raw = state.raw_config.read();
+        if let Some(field) = changed_startup_patch_field(&raw, &body.startup_fields) {
+            return msg_err(
+                StatusCode::CONFLICT,
+                &format!("changing '{field}' requires a restart"),
+            );
+        }
+        body.tcp_ports.changes(&raw)
+    };
     // The routing-mark refusal gate runs before ANY mutation below —
     // under pinned managed tproxy rules a change rejects the whole PATCH
     // rather than partially apply it (same refusal `PUT /configs`
@@ -1755,6 +1836,42 @@ async fn update_configs(
             (raw.tun.as_ref() != Some(&tun)).then_some(tun)
         }
     };
+    // Hold replacements before reconciling TUN or publishing any fields.
+    // A failed admission drops the candidate sockets and leaves the live
+    // listeners and all other PATCH fields alone.
+    let unavailable = || {
+        msg_err(
+            StatusCode::CONFLICT,
+            "controller does not manage TCP listener ports",
+        )
+    };
+    #[cfg(not(feature = "listener-mixed"))]
+    if ports_changed {
+        return unavailable();
+    }
+    #[cfg(feature = "listener-mixed")]
+    let tcp_listeners = if ports_changed {
+        let Some(axum::Extension(listeners)) = tcp else {
+            return unavailable();
+        };
+        let mut candidate = state.raw_config.read().clone();
+        body.tcp_ports.merge_into(&mut candidate);
+        let desired = match meow_config::resolve_named_listeners(&candidate) {
+            Ok(desired) => desired,
+            Err(err) => {
+                return msg_err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("listeners config error: {err}"),
+                );
+            }
+        };
+        match prepare_tcp_listener_update(&state, &listeners, &candidate, &desired).await {
+            Ok(update) => update,
+            Err((status, message)) => return msg_err(status, &message),
+        }
+    } else {
+        None
+    };
     // The remaining writes share one commit shape — packaged so the TUN
     // arm can carry the identical tail inside the owned task.
     let tail = PatchTail {
@@ -1766,6 +1883,9 @@ async fn update_configs(
         tcp_concurrent: body.tcp_concurrent,
         find_process_mode: body.find_process_mode,
         keepalive,
+        tcp_ports: ports_changed.then_some(body.tcp_ports),
+        #[cfg(feature = "listener-mixed")]
+        tcp_listeners,
     };
     // Apply the fallible sides first — committing mode before a failed
     // step would partially apply the PATCH (issue #514). TUN goes first:
@@ -1820,13 +1940,20 @@ async fn update_configs(
                 )
                     .into_response();
             }
-            finish_patch_writes(&state, tail)
+            finish_patch_writes(&state, tail).await
         })
         .await;
         let _mutation = lane;
         return response;
     }
-    finish_patch_writes(&state, tail)
+    if ports_changed {
+        let (_lane, response) = run_owned_mutation(&state, mutation, |state| async move {
+            finish_patch_writes(&state, tail).await
+        })
+        .await;
+        return response;
+    }
+    finish_patch_writes(&state, tail).await
 }
 
 /// The PATCH fields `finish_patch_writes` installs and writes into the
@@ -1842,12 +1969,15 @@ struct PatchTail {
     tcp_concurrent: Option<bool>,
     find_process_mode: Option<meow_common::ProcessLookupMode>,
     keepalive: Option<(RawConfig, meow_common::OutboundTcpKeepalive)>,
+    tcp_ports: Option<TcpPortPatch>,
+    #[cfg(feature = "listener-mixed")]
+    tcp_listeners: Option<TcpListenerUpdate>,
 }
 
 /// Write `tail`'s fields into the committed document and the live
 /// process-globals — the PATCH's own commit point, run after every
 /// fallible step (the TUN reconcile, when present, already landed).
-fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
+async fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
     if let Some(level) = tail.log_level.as_deref() {
         if let Err(e) = crate::log_stream::reload_log_level(level) {
             return (
@@ -1856,6 +1986,10 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
             )
                 .into_response();
         }
+    }
+    #[cfg(feature = "listener-mixed")]
+    if let Some(update) = &tail.tcp_listeners {
+        update.stop_replaced().await;
     }
     let mut raw = state.raw_config.write();
     if let Some(parsed_mode) = tail.mode {
@@ -1912,6 +2046,13 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
         raw.keep_alive_idle = merged.keep_alive_idle;
         raw.keep_alive_interval = merged.keep_alive_interval;
         raw.disable_keep_alive = merged.disable_keep_alive;
+    }
+    if let Some(ports) = tail.tcp_ports {
+        ports.merge_into(&mut raw);
+    }
+    #[cfg(feature = "listener-mixed")]
+    if let Some(update) = tail.tcp_listeners {
+        update.publish();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -5507,6 +5648,36 @@ fn startup_listener_change(
 }
 
 #[cfg(feature = "listener-mixed")]
+async fn prepare_tcp_listener_update(
+    state: &AppState,
+    listeners: &Arc<TcpListeners>,
+    candidate: &RawConfig,
+    desired: &[NamedListener],
+) -> Result<Option<TcpListenerUpdate>, (StatusCode, String)> {
+    let before = {
+        let current = state.raw_config.read();
+        let before = meow_config::resolve_named_listeners(&current).map_err(|err| {
+            (
+                StatusCode::CONFLICT,
+                format!("resolving the running listener configuration failed: {err}"),
+            )
+        })?;
+        if let Some(setting) = startup_listener_change(&current, candidate, &before, desired) {
+            return Err((StatusCode::CONFLICT, format!("{setting} require a restart")));
+        }
+        before
+    };
+    listeners.prepare(&before, desired).await.map_err(|err| {
+        let status = match err.kind() {
+            std::io::ErrorKind::AddrInUse => StatusCode::CONFLICT,
+            std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (status, err.to_string())
+    })
+}
+
+#[cfg(feature = "listener-mixed")]
 fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
     // Raw DNS/Hosts maps retain an order that JSON object equality ignores.
     if !dns_inputs_equal(old, candidate) {
@@ -5798,37 +5969,9 @@ async fn put_configs(
     }
     #[cfg(feature = "listener-mixed")]
     let mut tcp_listeners = if let Some(axum::Extension(listeners)) = tcp {
-        let before = {
-            let current = state.raw_config.read();
-            let before = match meow_config::resolve_named_listeners(&current) {
-                Ok(before) => before,
-                Err(err) => {
-                    return reload_rejected(
-                        StatusCode::CONFLICT,
-                        &format!("resolving the running listener configuration failed: {err}"),
-                    )
-                }
-            };
-            if let Some(setting) =
-                startup_listener_change(&current, &raw_config, &before, &named_listeners)
-            {
-                return reload_rejected(
-                    StatusCode::CONFLICT,
-                    &format!("{setting} require a restart"),
-                );
-            }
-            before
-        };
-        match listeners.prepare(&before, &named_listeners).await {
+        match prepare_tcp_listener_update(&state, &listeners, &raw_config, &named_listeners).await {
             Ok(update) => update,
-            Err(err) => {
-                let status = match err.kind() {
-                    std::io::ErrorKind::AddrInUse => StatusCode::CONFLICT,
-                    std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-                    _ => StatusCode::BAD_REQUEST,
-                };
-                return reload_rejected(status, &err.to_string());
-            }
+            Err((status, message)) => return reload_rejected(status, &message),
         }
     } else {
         None
