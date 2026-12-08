@@ -1209,10 +1209,13 @@ impl TunnelInner {
             live_pass: Some(&live_pass),
             ..Self::target_probe(&view.route, &app, None, true, &rematch)
         };
-        let result = table.compiled.match_rules(&app, &table.rules, &probe)?;
+        let mut result = table.compiled.match_rules(&app, &table.rules, &probe)?;
         if live_pass.get() {
             return None;
         }
+        // Keep the executable regex inside the matcher. The route result
+        // feeds both connection notes and public per-connection rule metadata.
+        result.rule_payload = "";
         Some((result, rematch.take()))
     }
 
@@ -5396,6 +5399,48 @@ rules: ['MATCH,PASS', 'MATCH,tcp-only', 'MATCH,DIRECT']
             .resolve_proxy_lazy_on(&view, flow)
             .await
             .unwrap()
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[tokio::test]
+    async fn managed_application_match_keeps_path_out_of_route_metadata() {
+        let source = r#"
+local-application-rules:
+  - 'AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:\A/usr/bin/stub\-owner\z))),REJECT'
+rules: ['DOMAIN,ordinary.example,DIRECT', 'MATCH,DIRECT']
+"#;
+        let config = meow_config::load_config_from_str(source).await.unwrap();
+        let tunnel = test_tunnel();
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel.update_routing_with_local_applications(
+            config.proxies,
+            config.rules,
+            config.sub_rules,
+            config.dialer_registry,
+            config.local_application_rules,
+        );
+        for network in [Network::Tcp, Network::Udp] {
+            let mut flow = Metadata {
+                network,
+                host: "ordinary.example".into(),
+                ..flow_meta()
+            };
+            let ordinary = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+            assert_eq!(ordinary.adapter.name(), "DIRECT");
+            assert_eq!(ordinary.rule_payload, "ordinary.example");
+
+            let managed = resolve_managed_tun_fixture(&tunnel, &mut flow).await;
+            assert_eq!(managed.adapter.name(), "REJECT");
+            assert_eq!(managed.rule_name, "AND");
+            assert!(
+                managed.rule_payload.is_empty(),
+                "managed path leaked for {network:?}"
+            );
+        }
     }
 
     #[cfg(all(
