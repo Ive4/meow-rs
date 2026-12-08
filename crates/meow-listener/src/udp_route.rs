@@ -5,7 +5,7 @@ use meow_common::{AdapterType, Metadata, ProxyPacketConn};
 #[cfg(test)]
 use meow_tunnel::ResolvedTarget;
 #[cfg(test)]
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 
 #[cfg(test)]
 pub(crate) mod test_support {
