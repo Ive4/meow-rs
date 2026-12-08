@@ -262,7 +262,9 @@ async fn dashboard_probe_leaves_an_unmeasured_cold_pick() {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
-            stream.read(&mut request).await.unwrap();
+            if stream.read(&mut request).await.unwrap() == 0 {
+                continue;
+            }
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n203.0.113.1")
                 .await
@@ -345,11 +347,12 @@ async fn side_loaded_provider_rebuilds_groups_without_replacing_mobile_tunnel() 
     .await;
     assert_eq!(result["result"], "", "{result}");
     assert!(Arc::ptr_eq(&prior, &core.active().unwrap()));
+    let saved = core.document().await;
     assert!(
         prior.state.proxy_providers.contains_key("feed"),
         "missing provider after reload; raw={:?}; saved={}",
         prior.state.raw_config.read().proxy_providers,
-        core.document().await
+        saved
     );
     let proxies = invoke(&core, "getProxies", Value::Null).await;
     assert!(

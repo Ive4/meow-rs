@@ -457,11 +457,17 @@ unsafe fn input<'a>(value: *const c_char) -> Result<&'a str> {
     Ok(CStr::from_ptr(value).to_str()?)
 }
 
+/// # Safety
+/// A non-null `settings` pointer must name a NUL-terminated C string that
+/// remains readable and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashRun(settings: *const c_char) -> *mut c_char {
     ffi_result(|| crate::runtime().block_on(run(input(settings)?)))
 }
 
+/// # Safety
+/// The caller must own any non-null `value` returned by this library for
+/// release here. The string must have its original length.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashFree(value: *mut c_char) {
     if !value.is_null() {
@@ -469,6 +475,9 @@ pub unsafe extern "C" fn FlClashFree(value: *mut c_char) {
     }
 }
 
+/// # Safety
+/// For a non-null `request` and an accepted `length`, the buffer must hold
+/// at least `length` readable bytes and remain immutable during the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashBackupCodec(request: *const c_char, length: c_int) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
@@ -484,6 +493,9 @@ pub unsafe extern "C" fn FlClashBackupCodec(request: *const c_char, length: c_in
     string_result(String::from_utf8_lossy(&result))
 }
 
+/// # Safety
+/// A non-null `settings` pointer must name a NUL-terminated C string that
+/// remains readable and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashStartTun(fd: c_int, settings: *const c_char) -> *mut c_char {
     ffi_result(|| crate::runtime().block_on(start_tun(fd, input(settings)?)))
@@ -520,6 +532,9 @@ pub extern "C" fn FlClashTrimMemory() {
     });
 }
 
+/// # Safety
+/// A non-null `settings` pointer must name a NUL-terminated C string that
+/// remains readable and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashEnterLightweight(settings: *const c_char) -> *mut c_char {
     ffi_result(|| {
@@ -539,6 +554,9 @@ pub extern "C" fn FlClashTakeOwners() -> *mut c_char {
     .unwrap_or_else(|_| string_result("[]"))
 }
 
+/// # Safety
+/// A non-null `bundle` pointer must name a NUL-terminated C string that
+/// remains readable and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashResolveOwner(id: c_uint, uid: c_int, bundle: *const c_char) {
     let _ = std::panic::catch_unwind(|| OWNERS.answer(id, uid, input(bundle).unwrap_or("").into()));

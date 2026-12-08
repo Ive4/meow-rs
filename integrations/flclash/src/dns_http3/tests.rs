@@ -470,11 +470,13 @@ async fn http3_uses_selected_proxy_with_remote_hostname_and_internal_metadata() 
         .await
         .unwrap();
     assert_eq!(Message::from_bytes(&response).unwrap().answers.len(), 1);
-    let metadata = recorded.metadata.lock();
-    assert_eq!(metadata.len(), 1);
-    assert_eq!(metadata[0].host, "unresolvable.invalid");
-    assert_eq!(metadata[0].dst_ip, None);
-    assert!(metadata[0].internal);
+    {
+        let metadata = recorded.metadata.lock();
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0].host, "unresolvable.invalid");
+        assert_eq!(metadata[0].dst_ip, None);
+        assert!(metadata[0].internal);
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
     let _ = server.await;

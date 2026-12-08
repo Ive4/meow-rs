@@ -1,5 +1,5 @@
 use crate::protocol::{self, MethodError};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use boring::{
     ssl::{SslContextBuilder, SslMethod, SslVerifyMode},
     x509::{

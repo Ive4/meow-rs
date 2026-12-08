@@ -32,9 +32,10 @@ fn ipv4(protocol: u8, target: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&[0, 0, 0, 0, 64, protocol, 0, 0]);
     frame.extend_from_slice(&[10, 0, 0, 2]);
     frame.extend_from_slice(&target.octets());
-    let mut sum: u32 = frame
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]) as u32)
+    let (words, _) = frame.as_chunks::<2>();
+    let mut sum: u32 = words
+        .iter()
+        .map(|word| u32::from(u16::from_be_bytes(*word)))
         .sum();
     while sum > 65535 {
         sum = (sum & 65535) + (sum >> 16);

@@ -92,7 +92,9 @@ async fn origin(bind: &str) -> Server {
             counted.fetch_add(1, Ordering::SeqCst);
             let destination = socket.local_addr().unwrap().ip().to_string();
             let mut request = [0; 4096];
-            socket.read(&mut request).await.unwrap();
+            if socket.read(&mut request).await.unwrap() == 0 {
+                continue;
+            }
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{destination}", destination.len()).as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         }

@@ -463,7 +463,7 @@ impl Engine {
                     ntp_reconcile: None,
                     ui_storage: state.ui_storage.clone(),
                     cors: state.cors.clone(),
-                    listener_gate: state.listener_gate.clone(),
+                    listener_gate: state.listener_gate,
                 });
                 let secret = external.secret.clone().unwrap_or_default();
                 let router = meow_api::routes::create_router(external).layer(
