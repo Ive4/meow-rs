@@ -165,7 +165,53 @@ pub fn parse_geodata(raw: &RawConfig) -> Result<GeoDataConfig, anyhow::Error> {
         warn!("{key} {interval}h exceeds the {MAX_AUTO_UPDATE_INTERVAL_HOURS}h ceiling; clamped");
     }
 
-    Ok(resolve_fields(raw))
+    let mut config = resolve_fields(raw);
+    if crate::managed_desktop() {
+        for (path, key, default) in [
+            (
+                &mut config.mmdb_path,
+                "mmdb-path",
+                crate::default_geoip_path as fn() -> PathBuf,
+            ),
+            (&mut config.asn_path, "asn-path", crate::default_asn_path),
+            (
+                &mut config.geosite_path,
+                "geosite-path",
+                managed_default_geosite,
+            ),
+        ] {
+            let requested = path
+                .take()
+                .map_or_else(|| std::path::absolute(default()), Ok)?;
+            *path = Some(
+                resolve_managed_target(&requested)
+                    .map_err(|err| anyhow!("geodata.{key}: {err}"))?,
+            );
+        }
+    }
+    Ok(config)
+}
+
+fn managed_default_geosite() -> PathBuf {
+    let dat = crate::default_geosite_path();
+    let mrs = dat.with_extension("mrs");
+    if mrs.symlink_metadata().is_ok() {
+        mrs
+    } else {
+        dat
+    }
+}
+
+fn resolve_managed_target(path: &Path) -> anyhow::Result<PathBuf> {
+    crate::safe_path::resolve_managed_resource(&crate::meow_config_dir(), path)
+        .map_err(anyhow::Error::msg)
+}
+
+fn check_managed_target(path: &Path) -> anyhow::Result<()> {
+    if crate::managed_desktop() && resolve_managed_target(path)? != path {
+        anyhow::bail!("managed GeoData target changed: {}", path.display());
+    }
+    Ok(())
 }
 
 /// Emit the geo-selector compatibility warnings for one validation pass.
@@ -307,6 +353,12 @@ pub async fn download_and_replace(
             "not fetching {url}: the config routes geodata downloads to {name}"
         ));
     }
+    // Scheduled refreshes can reuse a target from an earlier config
+    // generation. Check that it still belongs to the host's directory.
+    let managed_target = crate::managed_desktop()
+        .then(|| resolve_managed_target(dest))
+        .transpose()?;
+    let dest = managed_target.as_deref().unwrap_or(dest);
     // Unique scratch, not `with_extension("tmp")` — same-stem targets
     // (`Country.mmdb`/`Country.yaml` → `Country.tmp`) and concurrent
     // downloaders (auto-update vs rebuild-time `ensure_geodata`) must not
@@ -367,6 +419,7 @@ pub async fn download_and_replace(
     };
     let bytes = fetched.map_err(|e| anyhow!("fetching {url}: {e}"))?;
 
+    check_managed_target(dest)?;
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -637,6 +690,7 @@ impl GeoDataFiles {
                 continue;
             }
             let target = path.clone().unwrap_or_else(default);
+            check_managed_target(&target)?;
             let parent = target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -653,6 +707,7 @@ impl GeoDataFiles {
                 }
                 Err(err) => return Err(err.into()),
             };
+            check_managed_target(&target)?;
             if staged.iter().any(|file| same_target(&file.target, &target)) {
                 return Err(anyhow!(
                     "GeoData databases share target {}",
@@ -679,6 +734,10 @@ impl GeoDataFiles {
     fn install(mut self) -> anyhow::Result<()> {
         use anyhow::Context as _;
 
+        for db in &self.staged {
+            check_managed_target(&db.target)?;
+            check_managed_target(&db.candidate())?;
+        }
         for db in &mut self.staged {
             db.backup_existing()
                 .with_context(|| format!("backing up {}", db.target.display()))?;

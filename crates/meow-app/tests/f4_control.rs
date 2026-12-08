@@ -1007,3 +1007,191 @@ async fn patch_tcp_ports_prebinds_and_rolls_back_on_conflict() {
         )
     });
 }
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn managed_geodata_keeps_resources_in_owned_root() {
+    use meow_rules::mrs_parser::{write_geosite_mrs, GeositePayload};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as link_file;
+
+    timeout(loopback::DEADLINE, async {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = workspace.path().join("owned");
+        let other = workspace.path().join("other");
+        let relative = Path::new("resources/sites.mrs");
+        let owned = home.join(relative);
+        let outside = other.join("sites.mrs");
+        std::fs::create_dir_all(owned.parent().unwrap()).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let geosite = |domain: &str| {
+            write_geosite_mrs(&GeositePayload {
+                categories: vec![("f4-test".into(), vec![domain.into()])],
+            })
+            .unwrap()
+        };
+        let original = geosite("original.example");
+        let updated = geosite("updated.example");
+        std::fs::write(&owned, &original).unwrap();
+        std::fs::write(&outside, &original).unwrap();
+        let source = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let source_addr = source.local_addr().unwrap();
+        let controller = loopback::tcp_port();
+        let document = |path: &Path| {
+            serde_json::json!({
+                "external-controller": format!("127.0.0.1:{controller}"),
+                "geodata": {
+                    "geosite-path": path,
+                    "proxy": "DIRECT",
+                    "url": {"geosite": format!("http://{source_addr}/geosite")}
+                },
+                "rules": ["GEOSITE,f4-test,REJECT", "MATCH,DIRECT"]
+            })
+        };
+        let command = |config: &Value, managed: bool| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command
+                .arg("-d")
+                .arg(&home)
+                .arg("--config-string")
+                .arg(BASE64_STANDARD.encode(config.to_string()))
+                .current_dir(&other)
+                .env("MEOW_RUNTIME_DIR", home.join("runtime"))
+                .env("SAFE_PATHS", &other)
+                .env("SKIP_SAFE_PATH_CHECK", "1")
+                .kill_on_drop(true);
+            if managed {
+                command.arg("--managed-desktop");
+            }
+            command
+        };
+        let validate = async |config: &Value, managed| {
+            command(config, managed).arg("-t").output().await.unwrap()
+        };
+        let outside_doc = document(&outside);
+        let unmanaged = validate(&outside_doc, false).await;
+        assert!(unmanaged.status.success(), "{unmanaged:?}");
+        let escaped = validate(&outside_doc, true).await;
+        assert!(
+            !escaped.status.success(),
+            "managed startup accepted an external GeoSite resource"
+        );
+        assert!(
+            String::from_utf8_lossy(&escaped.stderr).contains("geosite-path"),
+            "{escaped:?}"
+        );
+        let relative_doc = document(relative);
+        for config in [&relative_doc, &document(&owned.canonicalize().unwrap())] {
+            let output = validate(config, true).await;
+            assert!(output.status.success(), "{output:?}");
+        }
+        for key in ["mmdb-path", "asn-path"] {
+            let mut config = relative_doc.clone();
+            config["geodata"][key] = serde_json::json!(&outside);
+            let output = validate(&config, true).await;
+            assert!(!output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains(key));
+        }
+
+        let mut meow =
+            loopback::spawn_command(command(&relative_doc, true), &home, controller).await;
+        let preview = async || {
+            let (status, reply) = api(
+                controller,
+                "POST",
+                "/rules/preview",
+                r#"{"host":"updated.example","port":443,"network":"tcp"}"#,
+            )
+            .await;
+            assert_eq!(status, 200, "{reply}");
+            reply["policy"].clone()
+        };
+        assert_eq!(preview().await, "DIRECT");
+
+        let request_db = async || {
+            let (socket, _) = source.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /geosite "));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            }
+            socket
+        };
+        let send_db = async |mut socket: BufReader<TcpStream>, bytes: &[u8]| {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(bytes).await.unwrap();
+        };
+        let serve = async { send_db(request_db().await, &updated).await };
+        let ((), (status, reply)) =
+            tokio::join!(serve, api(controller, "POST", "/configs/geo", ""));
+        assert_eq!(status, 204, "{reply}");
+        assert_eq!(std::fs::read(&owned).unwrap(), updated);
+        assert_eq!(preview().await, "REJECT");
+
+        let change = async |candidate: &Value| {
+            let payload = serde_json::json!({"payload": candidate.to_string()});
+            let (status, reply) = api(
+                controller,
+                "PUT",
+                "/configs?force=true",
+                &payload.to_string(),
+            )
+            .await;
+            assert_eq!(status, 400, "{reply}");
+            assert!(reply["message"].as_str().unwrap().contains("geosite-path"));
+        };
+        change(&outside_doc).await;
+        change(&document(Path::new("../other/sites.mrs"))).await;
+
+        let link = home.join("geosite.mrs");
+        match link_file(&outside, &link) {
+            Ok(()) => {
+                change(&document(&link)).await;
+                let mut defaults = relative_doc.clone();
+                defaults["geodata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("geosite-path");
+                change(&defaults).await;
+
+                let change_during_refresh = async {
+                    let socket = request_db().await;
+                    std::fs::rename(&owned, owned.with_extension("previous")).unwrap();
+                    link_file(&outside, &owned).unwrap();
+                    send_db(socket, &geosite("denied.example")).await;
+                };
+                let ((), (status, reply)) = tokio::join!(
+                    change_during_refresh,
+                    api(controller, "POST", "/configs/geo", "")
+                );
+                assert_eq!(status, 500, "{reply}");
+                assert!(reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("managed resource directory"));
+                let (status, reply) = api(controller, "POST", "/configs/geo", "").await;
+                assert_eq!(status, 500, "{reply}");
+                assert!(reply["message"].as_str().unwrap().contains("geosite-path"));
+            }
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                eprintln!("creating a symlink requires a Windows token with symlink privileges");
+            }
+            Err(error) => panic!("failed to create GeoData symlink fixture: {error}"),
+        }
+        assert_eq!(preview().await, "REJECT");
+        assert_eq!(std::fs::read(&outside).unwrap(), original);
+        meow.kill().await.unwrap();
+    })
+    .await
+    .expect("managed GeoData verification timed out");
+}

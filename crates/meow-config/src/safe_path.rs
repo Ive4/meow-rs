@@ -185,6 +185,35 @@ pub fn resolve_home_contained(requested: &Path) -> Result<PathBuf, String> {
     )
 }
 
+/// Resolve a file under the desktop host's resource directory. Accept the
+/// host's original absolute spelling and the canonical spelling of its root.
+pub(crate) fn resolve_managed_resource(base: &Path, requested: &Path) -> Result<PathBuf, String> {
+    let base = normalize_absolute(base)?;
+    let joined = normalize_absolute(&base.join(requested))?;
+    let canonical_base = canonicalize_prefix(&base, true)
+        .map_err(|err| format!("cannot resolve the managed resource directory: {err}"))?;
+    let outside = || {
+        format!(
+            "path '{}' is outside the managed resource directory '{}'",
+            requested.display(),
+            base.display()
+        )
+    };
+    if !joined.starts_with(&base) && !joined.starts_with(&canonical_base) {
+        return Err(outside());
+    }
+    let canonical = canonicalize_prefix(&joined, true).map_err(|err| {
+        format!(
+            "cannot resolve managed resource '{}': {err}",
+            requested.display()
+        )
+    })?;
+    if canonical == canonical_base || !canonical.starts_with(&canonical_base) {
+        return Err(outside());
+    }
+    Ok(canonical)
+}
+
 /// Map Local publishes the file to HTTP clients. Keep its root at the
 /// Core home independently of the provider path exceptions.
 pub(crate) fn resolve_map_local_file(requested: &Path) -> Result<PathBuf, String> {
@@ -247,6 +276,12 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
 /// Canonicalize the deepest existing ancestor of `path` (resolving symlinks)
 /// and re-append the — already lexically normalized — non-existing remainder.
 pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    canonicalize_prefix(path, false).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn canonicalize_prefix(path: &Path, require_resolved_prefix: bool) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+
     let mut existing = path;
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -256,17 +291,27 @@ pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
                 for c in suffix.iter().rev() {
                     out.push(c);
                 }
-                return out;
+                return Ok(out);
             }
-            Err(_) => match existing.parent() {
-                Some(parent) => {
-                    if let Some(name) = existing.file_name() {
-                        suffix.push(name.to_os_string());
-                    }
-                    existing = parent;
+            Err(err) => {
+                // An existing entry with an unresolved target cannot be
+                // treated as an ordinary missing suffix.
+                if require_resolved_prefix
+                    && (err.kind() != ErrorKind::NotFound
+                        || !existing
+                            .symlink_metadata()
+                            .is_err_and(|err| err.kind() == ErrorKind::NotFound))
+                {
+                    return Err(err);
                 }
-                None => return path.to_path_buf(),
-            },
+                let Some(parent) = existing.parent() else {
+                    return Err(err);
+                };
+                if let Some(name) = existing.file_name() {
+                    suffix.push(name.to_os_string());
+                }
+                existing = parent;
+            }
         }
     }
 }

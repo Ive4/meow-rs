@@ -2018,14 +2018,13 @@ async fn run(
         });
     }
 
-    // Rebuild context mirrors startup: a `--config-string` run had no
-    // backing file, so provider `path:`/fakeip resolution must see the
-    // same `cache_dir: None` here (issue #717). Geodata download targets
-    // resolve under the `-d`/XDG home independently.
-    let geodata_cache_dir = config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+    // Keep the same provider and fake-IP resource root as the startup build.
+    let geodata_cache_dir = meow_config::managed_desktop_resource_root().or_else(|| {
+        config_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(meow_config::resource_cache_dir_for_config_path)
+    });
 
     // A referenced geosite DB that `build_config` failed to download is
     // tolerated absent (its rules no-match); keep retrying it in the
