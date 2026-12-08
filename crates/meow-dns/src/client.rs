@@ -753,15 +753,6 @@ pub(crate) struct IpLookupResult {
     pub(crate) v6: Option<FamilyAnswer>,
 }
 
-pub(crate) enum FamilyLookupResult {
-    Response(IpLookupResult),
-    /// Authoritative "name does not exist". Carries the RFC 2308 negative
-    /// cache TTL — `min(SOA.TTL, SOA.MINIMUM)` from the authority section, or
-    /// `0` when the upstream omitted the SOA (the resolver's clamp floor
-    /// still gives it a short cache lifetime).
-    NxDomain(Duration),
-}
-
 /// One family's answer within a [`FamilySet`]. The resolver/cache consume this
 /// unified shape so the per-family and "all enabled families" lookup paths
 /// share one pipeline (review issue J). TTLs are the raw upstream values; the
@@ -791,6 +782,9 @@ pub(crate) struct FamilySet {
     pub(crate) v4: Option<FamilyAnswer>,
     pub(crate) v6: Option<FamilyAnswer>,
     pub(crate) source: String,
+    /// The selected packet for a controller query. Address-only callers
+    /// need only the projections above.
+    pub(crate) wire: Option<Box<Message>>,
 }
 
 enum Transport {
@@ -1474,49 +1468,6 @@ impl DnsClient {
         .await
     }
 
-    pub(crate) async fn lookup_family(
-        &self,
-        name: &str,
-        record_type: RecordType,
-    ) -> Result<FamilyLookupResult, ClientError> {
-        let queried = QueryFamilies::from_record_type(record_type);
-        if queried.is_empty() {
-            return Err(ClientError::Protocol(
-                "address family query must be A or AAAA",
-            ));
-        }
-        let message = self.query(name, record_type).await?;
-        match message.metadata.response_code {
-            ResponseCode::NoError => {}
-            ResponseCode::NXDomain => {
-                // RFC 2308: a negative response's cache lifetime is
-                // `min(SOA.TTL, SOA.MINIMUM)` from the authority section. Cache
-                // it so repeat queries for a bogus name don't re-query upstream
-                // on every attempt (DGA / retry loops). `0` when no SOA is
-                // present; the resolver clamp floor still yields a short life.
-                let ttl = negative_ttl(&message);
-                return Ok(FamilyLookupResult::NxDomain(ttl));
-            }
-            _ => {
-                return Err(ClientError::UpstreamErrorResponse(Arc::new(message)));
-            }
-        }
-        let (ips, answer_ttl) = relevant_ip_answers(&message);
-        let ttl = if ips.is_empty() {
-            // RFC 2308: NODATA uses the SOA negative TTL, not a CNAME or
-            // address-answer TTL accidentally found in the response.
-            negative_ttl(&message)
-        } else {
-            Duration::from_secs(u64::from(answer_ttl.unwrap_or(0)))
-        };
-        Ok(FamilyLookupResult::Response(IpLookupResult {
-            ips,
-            ttl,
-            v4: None,
-            v6: None,
-        }))
-    }
-
     /// Unified entry point for the resolver pipeline (review issue J). For a
     /// single family (`IPV4`/`IPV6`) this is a per-family query that preserves
     /// the NXDOMAIN/NODATA distinction the DNS server needs; for `BOTH` it
@@ -1530,6 +1481,7 @@ impl DnsClient {
         name: &str,
         want: QueryFamilies,
         ipv6_enabled: bool,
+        wire_name: Option<&Name>,
     ) -> Result<FamilySet, ClientError> {
         let source = self.upstream_label();
         if want == QueryFamilies::BOTH {
@@ -1549,27 +1501,39 @@ impl DnsClient {
             QueryFamilies::IPV4 => RecordType::A,
             _ => RecordType::AAAA,
         };
-        let answer = match self.lookup_family(name, record_type).await {
-            Ok(FamilyLookupResult::Response(r)) => {
-                let ttl = r.ttl;
-                if r.ips.is_empty() {
-                    FamilyAnswer::NoData(ttl)
+        let message = match wire_name {
+            Some(name) => self.query_name(name, record_type).await?,
+            None => self.query(name, record_type).await?,
+        };
+        let answer = match message.metadata.response_code {
+            ResponseCode::NoError => {
+                let (ips, ttl) = relevant_ip_answers(&message);
+                if ips.is_empty() {
+                    FamilyAnswer::NoData(negative_ttl(&message))
                 } else {
-                    FamilyAnswer::Answer { ips: r.ips, ttl }
+                    FamilyAnswer::Answer {
+                        ips,
+                        ttl: Duration::from_secs(u64::from(ttl.unwrap_or(0))),
+                    }
                 }
             }
-            Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
+            ResponseCode::NXDomain => FamilyAnswer::NxDomain(negative_ttl(&message)),
             // A failure must propagate: folding it into `FamilyAnswer::Failed`
             // would erase either the transport errno (#682) or the validated
             // upstream error message the DNS server can relay.
-            Err(e) => return Err(e),
+            _ => return Err(ClientError::UpstreamErrorResponse(Arc::new(message))),
         };
         let (v4, v6) = if family == QueryFamilies::IPV4 {
             (Some(answer), None)
         } else {
             (None, Some(answer))
         };
-        Ok(FamilySet { v4, v6, source })
+        Ok(FamilySet {
+            v4,
+            v6,
+            source,
+            wire: wire_name.map(|_| Box::new(message)),
+        })
     }
 
     async fn lookup_ip_with_ipv6_inner(
@@ -2908,6 +2872,7 @@ fn family_set_from_ip_lookup(result: &IpLookupResult, source: String) -> FamilyS
         v4: result.v4.clone(),
         v6: result.v6.clone(),
         source,
+        wire: None,
     }
 }
 
@@ -5484,7 +5449,7 @@ mod tests {
     #[tokio::test]
     async fn lookup_set_propagates_errno_backed_failure() {
         let err = emfile_client()
-            .lookup_set("probe.example", QueryFamilies::IPV4, false)
+            .lookup_set("probe.example", QueryFamilies::IPV4, false, None)
             .await
             .unwrap_err();
         assert!(
@@ -5493,7 +5458,7 @@ mod tests {
         );
 
         let err = emfile_client()
-            .lookup_set("probe.example", QueryFamilies::BOTH, true)
+            .lookup_set("probe.example", QueryFamilies::BOTH, true, None)
             .await
             .unwrap_err();
         assert!(

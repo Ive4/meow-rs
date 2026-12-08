@@ -2291,75 +2291,33 @@ async fn dns_query_get(
     } else {
         format!("{}.", params.name)
     };
-    let question = serde_json::json!({
+    let Ok(query_name) = fqdn.parse::<hickory_proto::rr::Name>() else {
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "DNS query failed");
+    };
+    let Some(message) = resolver
+        .forward_generic(&params.name, &query_name, record_type)
+        .await
+    else {
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "DNS query failed");
+    };
+    let question = serde_json::json!([{
         "Name": fqdn,
         "Qtype": u16::from(record_type),
         "Qclass": 1,
-    });
-
-    let mut response = serde_json::Map::new();
-    response.insert("Status".into(), 0.into());
-    response.insert("Question".into(), serde_json::Value::Array(vec![question]));
-    response.insert("TC".into(), false.into());
-    response.insert("RD".into(), true.into());
-    response.insert("RA".into(), true.into());
-    response.insert("AD".into(), false.into());
-    response.insert("CD".into(), false.into());
-
-    if matches!(record_type, RecordType::A | RecordType::AAAA) {
-        let ips = resolver
-            .resolve_ips(&params.name)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let answers: Vec<_> = ips
-            .into_iter()
-            .filter(|ip| {
-                matches!(record_type, RecordType::A) && ip.is_ipv4()
-                    || matches!(record_type, RecordType::AAAA) && ip.is_ipv6()
-            })
-            .map(|ip| {
-                serde_json::json!({
-                    "name": fqdn,
-                    "type": u16::from(record_type),
-                    "TTL": 60,
-                    "data": ip.to_string(),
-                })
-            })
-            .collect();
-        if !answers.is_empty() {
-            response.insert("Answer".into(), serde_json::Value::Array(answers));
-        }
-    } else if let Some(message) = {
-        let Ok(query_name) = fqdn.parse::<hickory_proto::rr::Name>() else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"message": "DNS query failed"})),
-            )
-                .into_response();
-        };
-        resolver
-            .forward_generic(&params.name, &query_name, record_type)
-            .await
-    } {
-        let metadata = &message.metadata;
-        response.insert("Status".into(), u16::from(metadata.response_code).into());
-        response.insert("TC".into(), metadata.truncation.into());
-        response.insert("RD".into(), metadata.recursion_desired.into());
-        response.insert("RA".into(), metadata.recursion_available.into());
-        response.insert("AD".into(), metadata.authentic_data.into());
-        response.insert("CD".into(), metadata.checking_disabled.into());
-        insert_dns_records(&mut response, "Answer", &message.answers);
-        insert_dns_records(&mut response, "Authority", &message.authorities);
-        insert_dns_records(&mut response, "Additional", &message.additionals);
-    } else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": "DNS query failed"})),
-        )
-            .into_response();
-    }
+    }]);
+    let metadata = &message.metadata;
+    let mut response = serde_json::Map::from_iter([
+        ("Status".into(), u16::from(metadata.response_code).into()),
+        ("Question".into(), question),
+        ("TC".into(), metadata.truncation.into()),
+        ("RD".into(), metadata.recursion_desired.into()),
+        ("RA".into(), metadata.recursion_available.into()),
+        ("AD".into(), metadata.authentic_data.into()),
+        ("CD".into(), metadata.checking_disabled.into()),
+    ]);
+    insert_dns_records(&mut response, "Answer", &message.answers);
+    insert_dns_records(&mut response, "Authority", &message.authorities);
+    insert_dns_records(&mut response, "Additional", &message.additionals);
 
     Json(serde_json::Value::Object(response)).into_response()
 }

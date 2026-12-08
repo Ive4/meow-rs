@@ -8,8 +8,8 @@ use crate::response_policy::{ResponseAction, ResponseRule};
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
 use dashmap::DashMap;
 use futures::stream::{FuturesUnordered, StreamExt};
-use hickory_proto::op::Message;
-use hickory_proto::rr::{Name, RecordType};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use ipnet::IpNet;
 use meow_common::conn_note;
 use meow_common::DnsMode;
@@ -702,6 +702,7 @@ async fn query_pool_set(
     want: QueryFamilies,
     ipv6_enabled: bool,
     routing: UpstreamRouting,
+    wire_name: Option<&Name>,
 ) -> (Option<FamilySet>, Option<ClientError>) {
     if clients.is_empty() {
         return (None, None);
@@ -713,7 +714,7 @@ async fn query_pool_set(
             continue;
         }
         pending.push(async move {
-            let result = client.lookup_set(host, want, ipv6_enabled).await;
+            let result = client.lookup_set(host, want, ipv6_enabled, wire_name).await;
             (client, result)
         });
     }
@@ -813,8 +814,9 @@ async fn query_pool_maybe_bounded(
     ipv6_enabled: bool,
     routing: UpstreamRouting,
     tier_budget: Option<Duration>,
+    wire_name: Option<&Name>,
 ) -> (Option<FamilySet>, Option<ClientError>) {
-    let query = query_pool_set(clients, host, want, ipv6_enabled, routing);
+    let query = query_pool_set(clients, host, want, ipv6_enabled, routing, wire_name);
     let Some(budget) = tier_budget else {
         return query.await;
     };
@@ -884,6 +886,27 @@ fn collapse_outcome(
         Some(e) => Err(e),
         None => Ok(set),
     }
+}
+
+fn local_address_message(
+    name: &Name,
+    record_type: RecordType,
+    ips: impl IntoIterator<Item = IpAddr>,
+    ttl: Duration,
+) -> Message {
+    let mut response = Message::new(0, MessageType::Response, OpCode::Query);
+    response.metadata.recursion_desired = true;
+    response.metadata.recursion_available = true;
+    response.add_query(Query::query(name.clone(), record_type));
+    let ttl = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
+    for ip in ips {
+        let data = match ip {
+            IpAddr::V4(ip) => RData::A(ip.into()),
+            IpAddr::V6(ip) => RData::AAAA(ip.into()),
+        };
+        response.add_answer(Record::from_rdata(name.clone(), ttl, data));
+    }
+    response
 }
 
 fn encrypted_upstream_label(url: &NameServerUrl) -> Option<String> {
@@ -1282,6 +1305,7 @@ impl Resolver {
                     QueryFamilies::BOTH,
                     true,
                     UpstreamRouting::All,
+                    None,
                 )
                 .await;
                 let first = set.and_then(|set| set.positive_ips().into_iter().next());
@@ -1612,6 +1636,7 @@ impl Resolver {
                         budget,
                         self.bootstrap_tier_count(lookup_host),
                     )),
+                    None,
                 ),
             ),
         );
@@ -1908,18 +1933,8 @@ impl Resolver {
                 None => {}
             }
         }
-        // Fake-IP mode: synthesise from the v4 pool unless the skipper says
-        // bypass. The hosts trie above still wins — explicit user mappings
-        // never get rewritten to a fake address.
-        if self.mode == DnsMode::FakeIp {
-            if let Some(pool) = &self.fakeip_v4 {
-                if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
-                        pool.lookup(host),
-                        self.fakeip_ttl,
-                    ));
-                }
-            }
+        if let Some(answer) = self.fake_ip_local(host, QueryFamilies::IPV4) {
+            return LocalLookup::Decided(answer);
         }
         if let Some(hit) = self.fresh_family_hit(host, QueryFamilies::IPV4) {
             return LocalLookup::Decided(hit);
@@ -1975,22 +1990,8 @@ impl Resolver {
                 None => {}
             }
         }
-        // Fake-IP mode for AAAA: synthesise from the v6 pool if configured.
-        // If only a v4 pool is configured (the common case — upstream
-        // default is `198.18.0.1/16` only), report NODATA so the server emits
-        // a NOERROR with zero answers and clients fall back to IPv4.
-        if self.mode == DnsMode::FakeIp {
-            if let Some(pool) = &self.fakeip_v6 {
-                if !self.skipper_bypasses(host) {
-                    return LocalLookup::Decided(AddressLookupResult::Answer(
-                        pool.lookup(host),
-                        self.fakeip_ttl,
-                    ));
-                }
-            } else if self.fakeip_v4.is_some() && !self.skipper_bypasses(host) {
-                // v4-only fake-ip config: suppress AAAA so clients fall back.
-                return LocalLookup::Decided(AddressLookupResult::NoData);
-            }
+        if let Some(answer) = self.fake_ip_local(host, QueryFamilies::IPV6) {
+            return LocalLookup::Decided(answer);
         }
         if let Some(hit) = self.fresh_family_hit(host, QueryFamilies::IPV6) {
             return LocalLookup::Decided(hit);
@@ -2094,6 +2095,30 @@ impl Resolver {
         self.fakeip_skipper
             .as_ref()
             .is_some_and(|s| s.should_skip(host))
+    }
+
+    fn fake_ip_local(&self, host: &str, family: QueryFamilies) -> Option<AddressLookupResult> {
+        if self.mode != DnsMode::FakeIp {
+            return None;
+        }
+        let ipv6 = family == QueryFamilies::IPV6;
+        let pool = if ipv6 {
+            self.fakeip_v6.as_ref()
+        } else {
+            self.fakeip_v4.as_ref()
+        };
+        // A v4-only pool answers AAAA with NODATA, allowing clients to
+        // fall back to IPv4 without leaking the origin's IPv6 address.
+        let suppress_aaaa = ipv6 && self.fakeip_v4.is_some();
+        if pool.is_none() && !suppress_aaaa {
+            return None;
+        }
+        if self.skipper_bypasses(host) {
+            return None;
+        }
+        Some(pool.map_or(AddressLookupResult::NoData, |pool| {
+            AddressLookupResult::Answer(pool.lookup(host), self.fakeip_ttl)
+        }))
     }
 
     /// Keep only addresses a dial can actually use: the enabled address
@@ -2316,7 +2341,7 @@ impl Resolver {
         want: QueryFamilies,
         routing: UpstreamRouting,
     ) -> (Option<FamilySet>, Option<ClientError>) {
-        self.pipeline_inner_tier_bounded(host, want, routing, None)
+        self.pipeline_inner_tier_bounded(host, want, routing, None, None)
             .await
     }
 
@@ -2326,6 +2351,7 @@ impl Resolver {
         want: QueryFamilies,
         routing: UpstreamRouting,
         tier_budget: Option<Duration>,
+        wire_name: Option<&Name>,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         debug!(host, ?want, "DNS lookup");
 
@@ -2345,6 +2371,7 @@ impl Resolver {
                 self.ipv6,
                 routing,
                 tier_budget,
+                wire_name,
             )
             .await;
         }
@@ -2354,7 +2381,7 @@ impl Resolver {
             if ff.domain_gated(host) {
                 conn_note!(Dns, "fallback-filter sends {host} to the fallback servers");
                 return self
-                    .query_fallback_set(host, want, routing, tier_budget)
+                    .query_fallback_set(host, want, routing, tier_budget, wire_name)
                     .await;
             }
         }
@@ -2376,6 +2403,7 @@ impl Resolver {
                 self.ipv6,
                 routing,
                 tier_budget,
+                wire_name,
             )
             .await;
             upstream_err = prefer_errno(upstream_err, err);
@@ -2392,7 +2420,7 @@ impl Resolver {
                             IpList(&set.positive_ips())
                         );
                         let (set, err) = self
-                            .query_fallback_set(host, want, routing, tier_budget)
+                            .query_fallback_set(host, want, routing, tier_budget, wire_name)
                             .await;
                         return (set, prefer_errno(err, upstream_err));
                     }
@@ -2407,9 +2435,16 @@ impl Resolver {
 
         // Global nameservers (parallel, first-positive / first-definitive-negative).
         {
-            let (set, err) =
-                query_pool_maybe_bounded(&self.main, host, want, self.ipv6, routing, tier_budget)
-                    .await;
+            let (set, err) = query_pool_maybe_bounded(
+                &self.main,
+                host,
+                want,
+                self.ipv6,
+                routing,
+                tier_budget,
+                wire_name,
+            )
+            .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2424,7 +2459,7 @@ impl Resolver {
                             IpList(&set.positive_ips())
                         );
                         let (set, err) = self
-                            .query_fallback_set(host, want, routing, tier_budget)
+                            .query_fallback_set(host, want, routing, tier_budget, wire_name)
                             .await;
                         return (set, prefer_errno(err, upstream_err));
                     }
@@ -2438,7 +2473,7 @@ impl Resolver {
 
         {
             let (set, err) = self
-                .query_fallback_set(host, want, routing, tier_budget)
+                .query_fallback_set(host, want, routing, tier_budget, wire_name)
                 .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
@@ -2459,10 +2494,20 @@ impl Resolver {
         want: QueryFamilies,
         routing: UpstreamRouting,
         tier_budget: Option<Duration>,
+        wire_name: Option<&Name>,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         match self.fallback.as_deref() {
             Some(clients) => {
-                query_pool_maybe_bounded(clients, host, want, self.ipv6, routing, tier_budget).await
+                query_pool_maybe_bounded(
+                    clients,
+                    host,
+                    want,
+                    self.ipv6,
+                    routing,
+                    tier_budget,
+                    wire_name,
+                )
+                .await
             }
             None => (None, None),
         }
@@ -2521,29 +2566,30 @@ impl Resolver {
         }
     }
 
-    /// Forward a non-A/AAAA query (TXT, MX, SRV, HTTPS, SOA, PTR, …) through
-    /// the nameserver tiers — domain-gate → policy → main → fallback — and
-    /// return the upstream `Message` so callers can relay all of its
-    /// sections — answer, authority and additional — to their own client
-    /// with per-hop identity rewritten.
+    /// Return the selected DNS response with its record sections intact.
+    /// A/AAAA use the address pipeline, including local answers and
+    /// address-based fallback. Other types use the generic nameserver tiers.
     ///
     /// `domain` keys the text-based gates (`domain_gated`, `policy.lookup`)
     /// in the same form the A/AAAA arm feeds them; `query_name` is the
-    /// wire-faithful `Name` sent upstream. Unlike the address pipeline the
-    /// first pool answer wins outright — a negative rcode from a gated
-    /// tier does not escalate to the next tier.
+    /// wire-faithful `Name` sent upstream. For non-address types the first
+    /// pool answer wins outright, including a negative rcode.
     ///
     /// An `exclusive` policy match short-circuits all of it — domain gate
     /// included — exactly like the address pipeline.
     ///
-    /// Skips the `ip_gated` fallback hop — the fallback-filter's IP-CIDR /
-    /// GeoIP gates only apply to address records.
     pub async fn forward_generic(
         &self,
         domain: &str,
         query_name: &Name,
         record_type: RecordType,
     ) -> Option<Message> {
+        let family = QueryFamilies::from_record_type(record_type);
+        if !family.is_empty() {
+            return self
+                .forward_address_message(domain, query_name, record_type, family)
+                .await;
+        }
         let matched = self.policy_match(domain);
         if let Some((entry, true)) = matched {
             if entry.nameservers.is_empty() {
@@ -2565,6 +2611,86 @@ impl Resolver {
             return Some(l);
         }
         self.try_fallback_generic(query_name, record_type).await
+    }
+
+    async fn forward_address_message(
+        &self,
+        host: &str,
+        name: &Name,
+        record_type: RecordType,
+        family: QueryFamilies,
+    ) -> Option<Message> {
+        if family == QueryFamilies::IPV6 && !self.ipv6 {
+            return Some(local_address_message(
+                name,
+                record_type,
+                [],
+                HOSTS_ANSWER_TTL,
+            ));
+        }
+        let hosts = self
+            .use_hosts
+            .then(|| self.lookup_hosts_entry(host))
+            .flatten();
+        let synthesize = hosts.is_none();
+        let alias = match hosts {
+            Some(HostsLookup::Addresses(ips)) => {
+                if let Some(ips) = self.filter_enabled_ips(ips) {
+                    return Some(local_address_message(
+                        name,
+                        record_type,
+                        ips.into_iter().filter(|ip| family.contains_ip(*ip)),
+                        HOSTS_ANSWER_TTL,
+                    ));
+                }
+                None
+            }
+            Some(HostsLookup::Alias(alias)) => Some(alias),
+            None => None,
+        };
+        if synthesize {
+            match self.fake_ip_local(host, family) {
+                Some(AddressLookupResult::Answer(ip, ttl)) => {
+                    return Some(local_address_message(name, record_type, [ip], ttl));
+                }
+                Some(AddressLookupResult::NoData) => {
+                    return Some(local_address_message(
+                        name,
+                        record_type,
+                        [],
+                        HOSTS_ANSWER_TTL,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let target = alias.unwrap_or(host);
+        let alias_name = alias.map(str::parse).transpose().ok()?;
+        let wire_name = alias_name.as_ref().unwrap_or(name);
+        // The address cache has IPs and remaining lifetimes, which cannot
+        // reconstruct a complete DNS packet. Query the existing tier race
+        // for the wire response and publish its usual address projection.
+        let (set, err) = self
+            .pipeline_inner_tier_bounded(
+                target,
+                family,
+                UpstreamRouting::All,
+                None,
+                Some(wire_name),
+            )
+            .await;
+        if let Some(set) = &set {
+            self.merge_set_into_cache(target, set);
+        }
+        let set = collapse_outcome(set, err, family).ok().flatten()?;
+        let mut message = *set.wire?;
+        message.answers.retain(|record| match &record.data {
+            RData::A(ip) => record_type == RecordType::A && self.is_enabled_ip(ip.0.into()),
+            RData::AAAA(ip) => record_type == RecordType::AAAA && self.is_enabled_ip(ip.0.into()),
+            _ => true,
+        });
+        Some(message)
     }
 
     async fn try_fallback_generic(
@@ -3690,6 +3816,7 @@ mod tests {
             QueryFamilies::IPV4,
             true,
             UpstreamRouting::All,
+            None,
         )
         .await;
         let set = set.expect("the slow positive sibling must win the race");
