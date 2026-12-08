@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use meow_common::{ConnType, Metadata, Network};
+use meow_tunnel::udp::UdpDiagnostics;
 use meow_tunnel::TunnelInner;
 use meow_tunnel::{MatchedRule, UsingProxy};
 use tokio::sync::mpsc;
@@ -86,7 +87,11 @@ pub(super) struct FlowArgs {
 /// TProxy `udp_flow` shape — the differences are the ConnType, the
 /// hand-built reply packet, and the inject queue in place of a raw
 /// socket reply).
-pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> Result<(), String> {
+pub(super) async fn run_flow(
+    args: FlowArgs,
+    mut rx: mpsc::Receiver<Bytes>,
+    diagnostics: UdpDiagnostics,
+) -> Result<(), String> {
     let FlowArgs {
         inner,
         in_name,
@@ -120,23 +125,27 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
     metadata.special_route = route_override;
 
     let routing = inner.routing_view();
-    if matches!(
-        inner.pre_handle_metadata_on(&routing, &mut metadata),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
+    if !inner.prepare_udp_metadata(&routing, &mut metadata, &diagnostics) {
         return Err("unmapped fake-ip destination".into());
     }
-    let probed = inner.prepare_udp_route(&routing, &mut metadata).await;
+    let probed = diagnostics
+        .observe(inner.prepare_udp_route(&routing, &mut metadata))
+        .await;
 
     // A `resolve_udp_dst` probe already produced the committed decision —
     // use it so the direct-nameserver verdict and the route agree
     // (issue #974).
     let resolved = match probed {
         Some(target) => Some(target),
-        None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
+        None => {
+            diagnostics
+                .observe(inner.resolve_proxy_flow_on(&routing, &mut metadata))
+                .await
+        }
     };
     drop(routing);
     let Some(target) = resolved else {
+        inner.record_udp_route_failure(&metadata, None, &diagnostics);
         return Err(format!(
             "no matching rule for {}",
             metadata.remote_address()
@@ -152,6 +161,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
         metadata.dns_udp_dst(Some(orig_dst))
     } else {
         let Some(dst_ip) = metadata.dst_ip else {
+            inner.record_udp_route_failure(&metadata, Some(&target), &diagnostics);
             return Err(format!(
                 "dst_ip not resolved for {}",
                 metadata.remote_address()
@@ -170,7 +180,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
     let mut flush = inner.udp_flush_watch();
     let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
         inner
-            .dial_routed_udp(&target, &metadata)
+            .dial_observed_udp(&target, &metadata, &diagnostics)
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
     );

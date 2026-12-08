@@ -1212,6 +1212,7 @@ where
         inner.pre_handle_metadata(&mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
+        inner.record_udp_admission_failure(&metadata);
         return Err("unmapped fake-ip destination".into());
     }
 
@@ -1283,6 +1284,7 @@ where
         Arc::clone(sock),
         rx,
         metadata,
+        inner.udp_diagnostics(),
         claimed,
         peer,
         reply_control,
@@ -1323,6 +1325,7 @@ async fn run_ss_udp_flow<S>(
     sock: Arc<shadowsocks::ProxySocket<S>>,
     mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
     mut metadata: Metadata,
+    diagnostics: meow_tunnel::udp::UdpDiagnostics,
     claimed: Option<SocketAddr>,
     peer: SocketAddr,
     reply_control: UdpSocketControlData,
@@ -1346,15 +1349,14 @@ async fn run_ss_udp_flow<S>(
     // Re-run the fake-IP gate — idempotent, and it catches a fake-IP pool
     // state change in the loop→task gap (socks5_udp parity, #625 review).
     let routing = inner.routing_view();
-    if matches!(
-        inner.pre_handle_metadata_on(&routing, &mut metadata),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
+    if !inner.prepare_udp_metadata(&routing, &mut metadata, &diagnostics) {
         return;
     }
     // UDP keeps the eager pre_resolve (no lazy enrichment): transports
     // dial `dst_ip` regardless of what the rules demand.
-    let probed = inner.prepare_udp_route(&routing, &mut metadata).await;
+    let probed = diagnostics
+        .observe(inner.prepare_udp_route(&routing, &mut metadata))
+        .await;
 
     // Taken before the dial so a flush landing mid-dial still ends the flow
     // (issue #695): its socket may predate the new outbound binding.
@@ -1370,10 +1372,15 @@ async fn run_ss_udp_flow<S>(
         // route agree (issue #974).
         let resolved = match probed {
             Some(target) => Some(target),
-            None => inner.resolve_proxy_flow_on(&routing, &mut metadata).await,
+            None => {
+                diagnostics
+                    .observe(inner.resolve_proxy_flow_on(&routing, &mut metadata))
+                    .await
+            }
         };
         drop(routing);
         let Some(target) = resolved else {
+            inner.record_udp_route_failure(&metadata, None, &diagnostics);
             debug!(
                 "ss udp flow: no matching rule for {}",
                 metadata.remote_address()
@@ -1390,6 +1397,7 @@ async fn run_ss_udp_flow<S>(
             metadata.dns_udp_dst(claimed)
         } else {
             let Some(dst_ip) = metadata.dst_ip else {
+                inner.record_udp_route_failure(&metadata, Some(&target), &diagnostics);
                 debug!(
                     "ss udp flow: dst_ip not resolved for {}",
                     metadata.remote_address()
@@ -1404,7 +1412,10 @@ async fn run_ss_udp_flow<S>(
             MatchedRule::new(&target.rule_name, &target.rule_payload, proxy.name()),
             UsingProxy::new(proxy.as_ref(), &metadata)
         );
-        match inner.dial_routed_udp(&target, &metadata).await {
+        match inner
+            .dial_observed_udp(&target, &metadata, &diagnostics)
+            .await
+        {
             Ok(conn) => (Arc::from(conn), dst_addr),
             Err(e) => {
                 debug!(

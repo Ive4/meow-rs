@@ -1145,8 +1145,9 @@ impl WgActor {
         // racing an in-flight SYN, and the fallout is a loud "actor
         // panicked" line at `wait()`, not corrupt state — a deliberate
         // trade-off over silently dropping a routed flow.
+        let diagnostics = args.inner.udp_diagnostics();
         self.main_rt.spawn(async move {
-            if let Err(e) = inner_udp::run_flow(args, rx).await {
+            if let Err(e) = inner_udp::run_flow(args, rx, diagnostics).await {
                 debug!("wireguard UDP flow {client} -> {target}: {e}");
             }
         });

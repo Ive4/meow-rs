@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network};
+use meow_tunnel::udp::UdpDiagnostics;
 use meow_tunnel::{MatchedRule, Tunnel, TunnelInner, UsingProxy};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -317,6 +318,7 @@ fn handle_client_datagram(
         inner.pre_handle_metadata(&mut metadata),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
+        inner.record_udp_admission_failure(&metadata);
         debug!("socks5 udp: drop datagram to unmapped fake-ip {dst_ip:?}:{dst_port}");
         return Ok(());
     }
@@ -473,6 +475,7 @@ fn start_session(
         metadata,
         claimed,
         fake_ip,
+        inner.udp_diagnostics(),
         inner.udp_flush_watch(),
         client,
         rx,
@@ -531,6 +534,7 @@ async fn run_session(
     mut metadata: Metadata,
     claimed: Option<SocketAddr>,
     fake_ip: Option<IpAddr>,
+    diagnostics: UdpDiagnostics,
     mut flush: meow_tunnel::udp::UdpFlushWatch,
     client: SocketAddr,
     mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
@@ -550,19 +554,27 @@ async fn run_session(
     // when an outbound-interface change precedes the task's first poll.
     let establish = async {
         let routing = inner.routing_view();
-        if matches!(
-            inner.pre_handle_metadata_on(&routing, &mut metadata),
-            meow_tunnel::PreHandleVerdict::Drop
-        ) {
+        if !inner.prepare_udp_metadata(&routing, &mut metadata, &diagnostics) {
             return Err("unmapped fake-ip destination".into());
         }
         // Apply static hosts before scanning rules, using the same resolver
         // generation that recovered the FakeIP destination.
-        let hosts_override = crate::udp_route::resolve_hosts_override(&routing, &mut metadata)
+        let hosts_override = diagnostics
+            .observe(crate::udp_route::resolve_hosts_override(
+                &routing,
+                &mut metadata,
+            ))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| {
+                inner.record_udp_route_failure(&metadata, None, &diagnostics);
+                error.to_string()
+            })?;
         // Resolve lazily and keep the routing generation alive across the dial.
-        let Some(target) = inner.resolve_proxy_lazy_on(&routing, &mut metadata).await else {
+        let Some(target) = diagnostics
+            .observe(inner.resolve_proxy_lazy_on(&routing, &mut metadata))
+            .await
+        else {
+            inner.record_udp_route_failure(&metadata, None, &diagnostics);
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
@@ -584,6 +596,7 @@ async fn run_session(
             &mut metadata,
             claimed,
             hosts_override,
+            &diagnostics,
         )
         .await
         .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?;

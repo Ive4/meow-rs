@@ -26,7 +26,10 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::{ConnType, Metadata, Network};
 use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer, LocalResponse};
-use meow_tunnel::{udp::UdpFlushWatch, MatchedRule, Tunnel, UsingProxy};
+use meow_tunnel::{
+    udp::{UdpDiagnostics, UdpFlushWatch},
+    MatchedRule, Tunnel, UsingProxy,
+};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
@@ -439,6 +442,9 @@ pub(super) async fn run_udp(
         // hit path (issue #648).
         let mut probe = Metadata {
             network: Network::Udp,
+            conn_type: ConnType::Tun,
+            src_ip: Some(src.ip()),
+            src_port: src.port(),
             dst_ip: Some(dst.ip()),
             dst_port: dst.port(),
             ..Default::default()
@@ -447,6 +453,7 @@ pub(super) async fn run_udp(
             tunnel.inner().pre_handle_metadata(&mut probe),
             meow_tunnel::PreHandleVerdict::Drop
         ) {
+            tunnel.inner().record_udp_admission_failure(&probe);
             debug!("tun udp: drop datagram to unmapped fake-ip {dst}");
             continue;
         }
@@ -481,6 +488,7 @@ pub(super) async fn run_udp(
                 sniffer: sniffer.clone(),
                 route_override: route_override.clone(),
             },
+            tunnel.inner().udp_diagnostics(),
         ));
         let task_id = task.id();
         flows.insert(
@@ -565,9 +573,9 @@ fn evict_for_admission(flows: &mut FlowTable, owners: &mut FlowOwners) {
     }
 }
 
-async fn flow_task(tunnel: Tunnel, spec: FlowSpec) {
+async fn flow_task(tunnel: Tunnel, spec: FlowSpec, diagnostics: UdpDiagnostics) {
     let (src, dst) = spec.key;
-    if let Err(e) = relay_flow(&tunnel, spec).await {
+    if let Err(e) = relay_flow(&tunnel, spec, diagnostics).await {
         debug!("tun UDP {src} -> {dst}: {e}");
     }
 }
@@ -590,7 +598,11 @@ fn reply_reader_exit(done: Option<Result<Result<(), String>, tokio::task::JoinEr
 /// enqueues onto `reply_tx` refresh it so a reply-mostly flow is not
 /// mistaken for idle by LRU eviction (a reply dropped on a full queue does
 /// not stamp).
-async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
+async fn relay_flow(
+    tunnel: &Tunnel,
+    spec: FlowSpec,
+    diagnostics: UdpDiagnostics,
+) -> Result<(), String> {
     let FlowSpec {
         mut flush,
         mut rx,
@@ -672,10 +684,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
     }
 
-    if matches!(
-        inner.pre_handle_metadata_on(&routing, &mut metadata),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
+    if !inner.prepare_udp_metadata(&routing, &mut metadata, &diagnostics) {
         drop_held(&held);
         return Err("unmapped fake-ip destination".into());
     }
@@ -686,11 +695,12 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::resolve_hosts_override(&routing, &mut metadata) => result,
+        result = diagnostics.observe(crate::udp_route::resolve_hosts_override(&routing, &mut metadata)) => result,
     };
     let hosts_override = match hosts_override {
         Ok(overridden) => overridden,
         Err(e) => {
+            inner.record_udp_route_failure(&metadata, None, &diagnostics);
             drop_held(&held);
             return Err(e.to_string());
         }
@@ -702,9 +712,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        target = inner.resolve_proxy_lazy_on(&routing, &mut metadata) => target,
+        target = diagnostics.observe(inner.resolve_proxy_lazy_on(&routing, &mut metadata)) => target,
     };
     let Some(target) = target else {
+        inner.record_udp_route_failure(&metadata, None, &diagnostics);
         drop_held(&held);
         return Err(format!(
             "no matching rule for {}",
@@ -729,7 +740,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::dial(inner, &routing, &target, &mut metadata, Some(dst), hosts_override) => result,
+        result = crate::udp_route::dial(inner, &routing, &target, &mut metadata, Some(dst), hosts_override, &diagnostics) => result,
     };
     let (conn, dst_addr) = match dialed {
         Ok((conn, dst_addr)) => (
@@ -1374,6 +1385,7 @@ mod tests {
                     sniffer: None,
                     route_override: None,
                 },
+                tunnel.inner().udp_diagnostics(),
             )
             .await;
             assert!(result.unwrap_err().contains("rejected"));
@@ -1757,7 +1769,14 @@ mod cleanup_tests {
         let (tunnel, spec, _tx, probe) = fixture();
         probe.stall_dial.store(true, Ordering::SeqCst);
         let worker_tunnel = tunnel.clone();
-        let mut task = tokio::spawn(async move { relay_flow(&worker_tunnel, spec).await });
+        let mut task = tokio::spawn(async move {
+            relay_flow(
+                &worker_tunnel,
+                spec,
+                worker_tunnel.inner().udp_diagnostics(),
+            )
+            .await
+        });
         tokio::time::timeout(Duration::from_secs(2), probe.dialing.notified())
             .await
             .unwrap();
@@ -1784,7 +1803,7 @@ mod cleanup_tests {
                 ..Default::default()
             },
         )));
-        let relay = relay_flow(&tunnel, spec);
+        let relay = relay_flow(&tunnel, spec, tunnel.inner().udp_diagnostics());
         tokio::pin!(relay);
         // Feed one packet so the first poll lands inside the sniff-loop
         // select, not at the function entry — the flush arm under test is
@@ -1826,7 +1845,14 @@ mod cleanup_tests {
         ]);
         spec.key.1.set_ip(fake);
         let worker_tunnel = tunnel.clone();
-        let mut task = tokio::spawn(async move { relay_flow(&worker_tunnel, spec).await });
+        let mut task = tokio::spawn(async move {
+            relay_flow(
+                &worker_tunnel,
+                spec,
+                worker_tunnel.inner().udp_diagnostics(),
+            )
+            .await
+        });
         let mut packet = [0u8; 4096];
         tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut packet))
             .await
@@ -1975,7 +2001,10 @@ mod cleanup_tests {
         // Poll the real relay in this task: after it returns, the assertion
         // runs before a detached reader can incidentally get scheduled.
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(relay_flow(&tunnel, spec), stop)
+            tokio::join!(
+                relay_flow(&tunnel, spec, tunnel.inner().udp_diagnostics()),
+                stop
+            )
         })
         .await
         .unwrap();
@@ -1990,7 +2019,9 @@ mod cleanup_tests {
     #[tokio::test]
     async fn tun_udp_cancel_does_not_detach_reader() {
         let (tunnel, spec, _tx, probe) = fixture();
-        let flow = tokio::spawn(async move { relay_flow(&tunnel, spec).await });
+        let flow = tokio::spawn(async move {
+            relay_flow(&tunnel, spec, tunnel.inner().udp_diagnostics()).await
+        });
         tokio::time::timeout(Duration::from_secs(2), probe.reading.notified())
             .await
             .unwrap();
@@ -2017,7 +2048,10 @@ mod cleanup_tests {
             tunnel.close_all_udp_sessions();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(relay_flow(&tunnel, spec), flush)
+            tokio::join!(
+                relay_flow(&tunnel, spec, tunnel.inner().udp_diagnostics()),
+                flush
+            )
         })
         .await
         .unwrap();
@@ -2035,7 +2069,10 @@ mod cleanup_tests {
             probe.release_read.notify_one();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(relay_flow(&tunnel, spec), finish)
+            tokio::join!(
+                relay_flow(&tunnel, spec, tunnel.inner().udp_diagnostics()),
+                finish
+            )
         })
         .await
         .unwrap();

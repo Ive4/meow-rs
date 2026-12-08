@@ -965,17 +965,14 @@ impl Statistics {
 
     /// Closed connections that recorded notes, newest first.
     pub fn recently_closed(&self) -> Vec<ConnectionDetail> {
-        let entries = self
-            .recently_closed
+        self.recently_closed
             .lock()
             .entries
             .iter()
             .rev()
-            .cloned()
-            .collect::<Vec<_>>();
-        entries
-            .into_iter()
-            .map(|closed| ConnectionDetail::new(closed.info, Some(closed.end), true))
+            .map(|closed| {
+                ConnectionDetail::new(closed.info.clone(), Some(closed.end.clone()), true)
+            })
             .collect()
     }
 

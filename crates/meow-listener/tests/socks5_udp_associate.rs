@@ -10,8 +10,15 @@
 mod common;
 
 use common::direct_tunnel;
-use meow_common::Network;
-use std::net::SocketAddr;
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::{rdata::A, RData, Record};
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+use meow_common::conn_notes::{ConnectionDns, ConnectionOutcome};
+use meow_common::{DnsMode, Network};
+use meow_dns::{HostEntry, Resolver};
+use meow_trie::DomainTrie;
+use meow_tunnel::Tunnel;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -56,10 +63,7 @@ fn unwrap_reply(buf: &[u8]) -> (SocketAddr, &[u8]) {
     (SocketAddr::from((ip, port)), &buf[10..])
 }
 
-#[tokio::test]
-async fn socks5_udp_associate_relays_to_echo_server() {
-    let echo_addr = spawn_udp_echo().await;
-
+async fn start_association(tunnel: Tunnel) -> (TcpStream, tokio::task::JoinHandle<()>, SocketAddr) {
     // Loopback TCP pair feeding handle_socks5.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ctrl_addr = listener.local_addr().unwrap();
@@ -67,9 +71,6 @@ async fn socks5_udp_associate_relays_to_echo_server() {
     let (server_stream, client_peer) = accept_res.unwrap();
     let mut client = connect_res.unwrap();
 
-    let tunnel = direct_tunnel();
-    tunnel.set_connection_notes(true);
-    let stats = Arc::clone(tunnel.statistics());
     let association = tokio::spawn(async move {
         meow_listener::socks5::handle_socks5(
             &tunnel,
@@ -104,6 +105,16 @@ async fn socks5_udp_associate_relays_to_echo_server() {
         std::net::Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]),
         u16::from_be_bytes([reply[8], reply[9]]),
     ));
+    (client, association, relay)
+}
+
+#[tokio::test]
+async fn socks5_udp_associate_relays_to_echo_server() {
+    let echo_addr = spawn_udp_echo().await;
+    let tunnel = direct_tunnel();
+    tunnel.set_connection_notes(true);
+    let stats = Arc::clone(tunnel.statistics());
+    let (client, association, relay) = start_association(tunnel).await;
 
     // Send a wrapped datagram targeting the echo server.
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -152,4 +163,128 @@ async fn socks5_udp_associate_relays_to_echo_server() {
     assert_eq!(info.metadata.dst_port, echo_addr.port());
     assert_eq!(info.counters.upload_bytes(), 4);
     assert_eq!(info.counters.download_bytes(), 4);
+}
+
+const ALIAS: &str = "recorded.test";
+
+async fn send_udp_with_gated_dns(
+    port: u16,
+    recording: bool,
+) -> (
+    Tunnel,
+    TcpStream,
+    tokio::task::JoinHandle<()>,
+    UdpSocket,
+    UdpSocket,
+    Message,
+    SocketAddr,
+) {
+    let tunnel = direct_tunnel();
+    let nameserver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut hosts = DomainTrie::new();
+    hosts.insert(ALIAS, HostEntry::Alias("origin.test".into()));
+    tunnel.set_resolver(
+        Arc::new(Resolver::new(
+            vec![nameserver.local_addr().unwrap()],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            false,
+        )),
+        true,
+    );
+    tunnel.set_connection_notes(recording);
+    let (client, association, relay) = start_association(tunnel.clone()).await;
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut datagram = vec![0, 0, 0, 3, u8::try_from(ALIAS.len()).unwrap()];
+    datagram.extend_from_slice(ALIAS.as_bytes());
+    datagram.extend_from_slice(&port.to_be_bytes());
+    datagram.extend_from_slice(b"test");
+    udp.send_to(&datagram, relay).await.unwrap();
+    let mut buf = [0u8; 512];
+    let (len, peer) = timeout(Duration::from_secs(2), nameserver.recv_from(&mut buf))
+        .await
+        .expect("the SOCKS5 flow started its hosts lookup")
+        .unwrap();
+    let request = Message::from_bytes(&buf[..len]).unwrap();
+    assert_eq!(request.queries[0].name.to_string(), "origin.test.");
+    (tunnel, client, association, udp, nameserver, request, peer)
+}
+
+async fn reply_to_dns(
+    nameserver: &UdpSocket,
+    request: Message,
+    peer: SocketAddr,
+    answer: Option<Ipv4Addr>,
+) {
+    let query = request.queries.into_iter().next().unwrap();
+    let mut response = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+    response.add_query(query.clone());
+    if let Some(ip) = answer {
+        response.add_answer(Record::from_rdata(query.name, 60, RData::A(A(ip))));
+    } else {
+        response.metadata.response_code = ResponseCode::NXDomain;
+    }
+    nameserver
+        .send_to(&response.to_bytes().unwrap(), peer)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn socks5_udp_diagnostics_preserve_the_admitted_epoch() {
+    let echo = spawn_udp_echo().await;
+    for was_recording in [true, false] {
+        let (tunnel, client, association, udp, nameserver, request, peer) =
+            send_udp_with_gated_dns(echo.port(), was_recording).await;
+        tunnel.set_connection_notes(false);
+        tunnel.set_connection_notes(true);
+        reply_to_dns(&nameserver, request, peer, Some(Ipv4Addr::LOCALHOST)).await;
+
+        let mut buf = [0u8; 128];
+        let (n, _) = timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+            .await
+            .expect("the admitted flow still relays after policy changes")
+            .unwrap();
+        assert!(buf[..n].ends_with(b"test"));
+        let stats = tunnel.statistics();
+        let active = stats.active_connections();
+        assert_eq!(active.len(), 1);
+        let detail = stats.connection_detail(active[0].id).unwrap();
+        assert!(
+            detail.diagnostic.is_none(),
+            "old flow appeared in the new epoch"
+        );
+        drop(client);
+        timeout(Duration::from_secs(2), association)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stats.recently_closed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn socks5_udp_diagnostics_retain_pre_dial_dns_failure() {
+    let (tunnel, _client, _association, _udp, nameserver, request, peer) =
+        send_udp_with_gated_dns(40000, true).await;
+    reply_to_dns(&nameserver, request, peer, None).await;
+    let stats = tunnel.statistics();
+    let closed = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(detail) = stats.recently_closed().into_iter().next() {
+                break detail;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pre-dial DNS failure reached history");
+    let diagnostic = closed.diagnostic.unwrap();
+    assert!(matches!(diagnostic.outcome, ConnectionOutcome::RouteFailed));
+    assert!(matches!(diagnostic.dns, Some(ConnectionDns::NoAnswer)));
+    assert_eq!(closed.info.metadata.host.as_str(), ALIAS);
+    assert!(diagnostic.outbound.is_none());
+    assert_eq!(stats.active_connection_count(), 0);
 }

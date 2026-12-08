@@ -151,6 +151,7 @@ parking_lot.workspace = true
 anyhow = { workspace = true }
 
 [dev-dependencies]
+hickory-proto = { workspace = true }
 meow-config = { workspace = true }
 meow-rules = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

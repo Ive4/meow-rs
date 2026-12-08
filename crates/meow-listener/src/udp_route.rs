@@ -2,6 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use meow_common::{AdapterType, Metadata, ProxyPacketConn};
 use meow_tunnel::tunnel::RoutingView;
+use meow_tunnel::udp::UdpDiagnostics;
 use meow_tunnel::{ResolvedTarget, TunnelInner};
 
 /// Resolve an explicit `hosts:` override for a name-carrying flow before the
@@ -42,6 +43,7 @@ pub(crate) async fn dial(
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
     hosts_override: bool,
+    diagnostics: &UdpDiagnostics,
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
     let proxy = &target.adapter;
     // A static hosts result is the dial target, not merely rule-scan evidence.
@@ -67,7 +69,7 @@ pub(crate) async fn dial(
         }
     }
     let conn = inner
-        .dial_routed_udp_with_literal_retry(target, metadata, &routing.resolver)
+        .dial_udp_with_observed_retry(target, metadata, &routing.resolver, diagnostics)
         .await?;
 
     // The DNS outbound echoes the claimed destination as the reply source.
@@ -405,6 +407,7 @@ mod tests {
                 &mut metadata,
                 None,
                 hosts_override,
+                &tunnel.inner().udp_diagnostics(),
             )
             .await
             .unwrap();
@@ -447,6 +450,7 @@ mod tests {
             &mut metadata,
             None,
             true,
+            &tunnel.inner().udp_diagnostics(),
         )
         .await
         .unwrap();
@@ -530,10 +534,17 @@ mod tests {
             dst_ip: Some(ip),
             ..Default::default()
         };
-        let (conn, dst_addr) =
-            super::dial(tunnel.inner(), &view, &resolved, &mut metadata, None, true)
-                .await
-                .unwrap();
+        let (conn, dst_addr) = super::dial(
+            tunnel.inner(),
+            &view,
+            &resolved,
+            &mut metadata,
+            None,
+            true,
+            &tunnel.inner().udp_diagnostics(),
+        )
+        .await
+        .unwrap();
         assert!(
             metadata.host.is_empty(),
             "a remote pre-clearing shape must force clearing even when the \
