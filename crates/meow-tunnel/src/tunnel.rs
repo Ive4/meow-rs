@@ -486,7 +486,7 @@ impl TunnelInner {
     /// when it opened a [`ConnNotes`] scope, a fresh one when notes are on
     /// (see [`Tunnel::set_connection_notes`]), else `None`.
     pub fn connection_notes(&self) -> Option<ConnNotes> {
-        ConnNotes::current().or_else(|| {
+        ConnNotes::current_or_else(|| {
             if self.stats.is_headless() {
                 return None;
             }

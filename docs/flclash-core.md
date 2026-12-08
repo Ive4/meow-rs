@@ -190,6 +190,8 @@ scope requires an image, and all-apps scope may supply unknown ownership.
 The owner activates once after setup and revokes on failed activation,
 scope change, protection, transport loss, shutdown, or core transfer. The
 host bounds its accepts and drains its flow tasks during native teardown.
+UDP flow tasks close the outbound and wait for its accepted writes to
+quiesce before returning. Aborting a task still requests outbound close.
 
 The private, ordered flow stream starts with `MAF1`, the 16 raw UUID bytes,
 and a byte of protocol (`6` for TCP or `17` for UDP). The source endpoint
@@ -201,13 +203,16 @@ retain their zones and are rejected here. IPv4 and unscoped IPv6 are
 supported. After the header, TCP carries the original byte stream. UDP
 carries bidirectional big-endian `u16` lengths and payloads for this one
 tuple. The adapter restores the original destination as the source of UDP
-replies. A truncated header or datagram ends its stream.
+replies. The relay filters foreign senders using the outbound's known reply
+endpoint or the original literal route when possible. A truncated header
+or datagram ends its stream.
 
 The UUID fences activation attempts. The owner-authorized IPC peer and
 its matching in-process transport capability provide authentication.
 Neither YAML nor the controller API can create this listener. Only an
 admitted flow with a verified image can match the private managed table
 under `IN-TYPE,MANAGED-APPLICATION`. The image stays outside ordinary
-subscription metadata and public diagnostics. This is an embedding
+subscription metadata. Managed flows suppress routing logs and connection
+notes that could carry capture endpoints. This is an embedding
 contract for native hosts. The existing command-line and mixed listeners
 remain ordinary ingress.
