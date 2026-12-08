@@ -4,7 +4,10 @@ use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
     time::Duration,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+};
 
 fn error_string(value: *mut c_char) -> Option<String> {
     if value.is_null() {
@@ -50,6 +53,7 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
         json!({"address":listener.local_addr().unwrap().to_string(),"token":token}).to_string(),
     )
     .unwrap();
+    let reopen_settings = settings.clone();
     let cancelled_settings = settings.clone();
     ohos::FlClashStopCore();
     let early = tokio::task::spawn_blocking(move || {
@@ -147,4 +151,77 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
     );
     assert_eq!(flclash::shared_core().document().await, json!({}));
     ohos::FlClashStopCore();
+
+    let active_path = home.path().join("config.yaml");
+    let previous = std::fs::read(&active_path).unwrap();
+    for stop_by_eof in [false, true] {
+        let settings = reopen_settings.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            // SAFETY: The blocking call retains the settings and constant callback.
+            error_string(unsafe {
+                ohos::FlClashRunH1(settings.as_ptr(), Some(starting), std::ptr::null())
+            })
+        });
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ipc::read_frame(&mut peer).await.unwrap(), token.as_bytes());
+        assert_eq!(
+            invoke(
+                &mut peer,
+                "init",
+                "initClash",
+                json!({"home-dir":home.path()})
+            )
+            .await["result"],
+            true
+        );
+
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let overlay = json!({
+            "proxies": [], "mixed-port": 0, "tun": {"enable":false}, "dns": {"enable":false},
+            "rule-providers": {"slow": {
+                "type":"http", "behavior":"domain", "path":"slow.yaml",
+                "url":format!("http://{}/rules.yaml", provider.local_addr().unwrap()),
+            }},
+            "rules": ["RULE-SET,slow,DIRECT", "MATCH,REJECT"],
+        })
+        .to_string();
+        let request = json!({"id":"blocked","method":"setupConfig",
+            "arguments":{"base":{"sources":[],"overlay":overlay}}})
+        .to_string();
+        ipc::write_frame(&mut peer, request.as_bytes())
+            .await
+            .unwrap();
+        let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(5), provider.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut verb = [0; 4];
+        tokio::time::timeout(Duration::from_secs(5), upstream.read_exact(&mut verb))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&verb, b"GET ");
+
+        if stop_by_eof {
+            drop(peer);
+        } else {
+            ohos::FlClashStopCore();
+        }
+        let finished = tokio::time::timeout(Duration::from_secs(1), &mut worker).await;
+        drop(upstream);
+        let result = match finished {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                let _ = worker.await;
+                panic!("H1 waited for stalled provider on stop_by_eof={stop_by_eof}");
+            }
+        };
+        assert!(result.is_none() || stop_by_eof, "{result:?}");
+        assert_eq!(flclash::shared_core().document().await, json!({}));
+        assert_eq!(std::fs::read(&active_path).unwrap(), previous);
+        assert!(!home.path().join("slow.yaml").exists());
+    }
 }

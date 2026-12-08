@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{broadcast, Mutex};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::prelude::*;
 
 pub(crate) const REWRITE_REVISION: &str = "x-flclash-rewrite-revision";
@@ -483,7 +484,7 @@ impl Core {
 
     pub(crate) async fn reload_current_locked(&self, state: &mut State) -> protocol::Result<()> {
         let document = state.document.clone();
-        self.apply(state, document, None, ConfigPersistence::Commit)
+        self.apply(state, document, None, ConfigPersistence::Commit, None)
             .await
     }
 
@@ -582,6 +583,15 @@ impl Core {
     }
 
     pub async fn invoke(&self, input: &[u8], sequence: u64) -> Vec<u8> {
+        self.invoke_with_cancellation(input, sequence, None).await
+    }
+
+    pub(crate) async fn invoke_with_cancellation(
+        &self,
+        input: &[u8],
+        sequence: u64,
+        h1_stop: Option<&CancellationToken>,
+    ) -> Vec<u8> {
         self.sequence.fetch_max(sequence, Ordering::AcqRel);
         let call: Call = match serde_json::from_slice(input) {
             Ok(call) => call,
@@ -594,7 +604,7 @@ impl Core {
                 });
             }
         };
-        let result = match std::panic::AssertUnwindSafe(self.dispatch(&call, sequence))
+        let result = match std::panic::AssertUnwindSafe(self.dispatch(&call, sequence, h1_stop))
             .catch_unwind()
             .await
         {
@@ -669,7 +679,11 @@ impl Core {
         mut document: Value,
         fusion: Option<&crate::fusion::Base>,
         persistence: ConfigPersistence,
+        h1_stop: Option<&CancellationToken>,
     ) -> protocol::Result<()> {
+        if h1_stop.is_some_and(CancellationToken::is_cancelled) {
+            return Err(h1_setup_cancelled());
+        }
         if !state.initialized {
             return Err(MethodError::new("core_error", "not initialized"));
         }
@@ -700,9 +714,22 @@ impl Core {
             let effective = self.effective(&document, state.listening, mobile)?;
             Some(extras::stage_rewrite_providers(self, &mut document, effective).await?)
         } else {
-            extras::preflight_providers(self, &document).await?;
+            let preflight = extras::preflight_providers(self, &document);
+            if let Some(stop) = h1_stop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(h1_setup_cancelled()),
+                    result = preflight => result?,
+                }
+            } else {
+                preflight.await?;
+            }
             None
         };
+        if h1_stop.is_some_and(CancellationToken::is_cancelled) {
+            return Err(h1_setup_cancelled());
+        }
+        // Once candidate activation starts, finish publication or rollback.
         let effective = self.effective(&document, state.listening, mobile)?;
         let staged = match persistence {
             ConfigPersistence::Commit => self.stage_config(&home.join("config.yaml"), &document)?,
@@ -829,8 +856,14 @@ impl Core {
                             "Recover before starting listeners",
                         ));
                     }
-                    Box::pin(self.apply(&mut state, document, None, ConfigPersistence::Recover))
-                        .await?;
+                    Box::pin(self.apply(
+                        &mut state,
+                        document,
+                        None,
+                        ConfigPersistence::Recover,
+                        None,
+                    ))
+                    .await?;
                 }
             }
             return Ok(json!(true));
@@ -909,7 +942,7 @@ impl Core {
                 "liveUpdate"
             }
             None => {
-                Box::pin(self.apply(&mut state, candidate, None, ConfigPersistence::Commit))
+                Box::pin(self.apply(&mut state, candidate, None, ConfigPersistence::Commit, None))
                     .await?;
                 "reload"
             }
@@ -943,6 +976,7 @@ impl Core {
                 previous.document,
                 None,
                 ConfigPersistence::Recover,
+                None,
             ))
             .await?;
             let engine = self.active()?;
@@ -1168,7 +1202,12 @@ impl Core {
         Ok(effective)
     }
 
-    async fn dispatch(&self, call: &Call, sequence: u64) -> protocol::Result<Value> {
+    async fn dispatch(
+        &self,
+        call: &Call,
+        sequence: u64,
+        h1_stop: Option<&CancellationToken>,
+    ) -> protocol::Result<Value> {
         if self.mode == RunMode::RewriteValidation
             && !matches!(
                 call.method.as_str(),
@@ -1355,6 +1394,7 @@ impl Core {
                     document,
                     fusion.as_ref(),
                     ConfigPersistence::Commit,
+                    h1_stop,
                 ))
                 .await?;
                 self.skip_certificates.store(skip, Ordering::Release);
@@ -1401,7 +1441,8 @@ impl Core {
                 self.active()?;
                 let mut document = state.document.clone();
                 profile::patch(&mut document, a);
-                Box::pin(self.apply(&mut state, document, None, ConfigPersistence::Commit)).await?;
+                Box::pin(self.apply(&mut state, document, None, ConfigPersistence::Commit, None))
+                    .await?;
                 if let Some(skip) = a["skip-cert-verify"].as_bool() {
                     self.skip_certificates.store(skip, Ordering::Release);
                 }
@@ -1964,6 +2005,10 @@ impl Core {
         self.events.clear();
         *self.traffic.lock() = Traffic::default();
     }
+}
+
+fn h1_setup_cancelled() -> MethodError {
+    MethodError::new("cancelled", "H1 configuration preparation cancelled")
 }
 
 fn rewrite_revision(value: &Value) -> protocol::Result<&str> {

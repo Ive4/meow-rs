@@ -142,8 +142,10 @@ void FlClashFree(char *value);
 - The `FlClashRunH1` callback returns nonzero if startup has been cancelled.
   Keep its context alive for the blocking run call. On stop, set the flag before
   calling `FlClashStopCore`. The callback is checked after the controller becomes
-  visible to `FlClashStopCore` and before the first connection. Accepted H1 IPC
-  operations finish before the core shuts down. `FlClashTunActiveH1` returns
+  visible to `FlClashStopCore` and before the first connection. An H1 stop or
+  disconnect cancels configuration provider preparation. Configuration publication
+  or rollback already underway finishes before the core shuts down.
+  `FlClashTunActiveH1` returns
   nonzero while the H1 packet loop is active. The H1 exports use the same error
   ownership and descriptor borrowing rules as the original exports.
 

@@ -61,6 +61,7 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (responses, mut pending) = mpsc::channel::<Vec<u8>>(64);
     let permits = Arc::new(Semaphore::new(MAX_CALLS as usize));
+    let h1_stop = drain.then(|| cancel.child_token());
     core.events.enabled.store(true, Ordering::Release);
     let events = Arc::clone(&core.events);
     let writer_cancel = cancel.child_token();
@@ -89,10 +90,12 @@ where
         };
         let core = Arc::clone(&core);
         let responses = responses.clone();
-        // Accepted mutations finish even if a lightweight handoff closes this transport.
+        let call_stop = h1_stop.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let response = core.invoke(&input, sequence).await;
+            let response = core
+                .invoke_with_cancellation(&input, sequence, call_stop.as_ref())
+                .await;
             let _ = responses.send(response).await;
         });
     };
@@ -101,9 +104,10 @@ where
         delivery.abort();
         let _ = delivery.await;
     }
-    if drain {
-        // An embedded H1 session shares the core with the next generation. Accepted
-        // mutations must finish before shutdown so they cannot resurrect stale state.
+    if let Some(stop) = h1_stop {
+        // A disconnect also cancels preparation even if the host did not call StopCore.
+        // Drain requests that already reached publication or rollback before reusing the core.
+        stop.cancel();
         let _idle = permits.acquire_many(MAX_CALLS).await?;
     }
     result
