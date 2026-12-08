@@ -1,13 +1,16 @@
 use crate::raw::{RawConfig, RawHosts};
 use crate::rule_provider::RuleProvider;
 use crate::DnsConfig;
-use meow_common::DnsMode;
-use meow_dns::fakeip::{FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store};
+use meow_common::{DnsMode, Metadata, RuleMatchHelper, RuleType};
+use meow_dns::fakeip::{
+    FakeIpFilterRule, FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store,
+};
 use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
 use meow_dns::upstream::{NameServerEntry, NameServerUrl};
 use meow_dns::{DnsClient, HostOrIp, Resolver};
+use meow_rules::parser::{parse_rule_with_rule_sets, ParserContext, RuleSets};
 use meow_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
 use meow_trie::DomainTrie;
 use std::collections::HashMap;
@@ -599,11 +602,19 @@ pub async fn parse_dns(
     // silently fall back to the upstream resolver, which is a user-surprising
     // privacy regression.
     if mode == DnsMode::FakeIp {
+        let skipper = build_fakeip_skipper(dns, strict, geosite.as_ref(), rule_providers)?;
+        let range = dns
+            .fake_ip_range
+            .as_deref()
+            .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4);
+        let prefix = range
+            .parse::<ipnet::IpNet>()
+            .map_err(|e| anyhow::anyhow!("dns.fake-ip-range '{range}' is not a valid CIDR: {e}"))?;
         // `profile.store-fake-ip` > `dns.store-fake-ip` > false — resolved
         // once for both family pools so a spelling flip can't leave v4/v6
         // disagreeing about persistence (issue #974).
         let persist = crate::resolve_profile(raw).store_fake_ip;
-        install_fakeip(&mut resolver, dns, cache_dir, prior, strict, persist).await?;
+        install_fakeip_pool(&mut resolver, prefix, cache_dir, prior, persist).await?;
         if let Some(range) = &dns.fake_ip_range6 {
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
@@ -614,10 +625,9 @@ pub async fn parse_dns(
                      pool installs yet AAAA queries never consult it"
                 );
             }
-            let mut v6 = dns.clone();
-            v6.fake_ip_range = Some(prefix.to_string());
-            install_fakeip(&mut resolver, &v6, cache_dir, prior, strict, persist).await?;
+            install_fakeip_pool(&mut resolver, prefix.into(), cache_dir, prior, persist).await?;
         }
+        resolver.set_fakeip_skipper(skipper);
     } else {
         // Dead-key observability for the fake-IP ranges: a user who pairs
         // them with `enhanced-mode: redir-host` (or a typo) otherwise gets a
@@ -655,24 +665,15 @@ pub async fn parse_dns(
     })
 }
 
-async fn install_fakeip(
+async fn install_fakeip_pool(
     resolver: &mut Resolver,
-    dns: &crate::raw::RawDns,
+    prefix: ipnet::IpNet,
     cache_dir: Option<&std::path::Path>,
     prior: Option<&Resolver>,
-    strict: bool,
     // The profile-resolved persistence flag — `profile.store-fake-ip`
     // already folded over `dns.store-fake-ip` by the caller (issue #974).
     persist: bool,
 ) -> Result<(), anyhow::Error> {
-    let range_str = dns
-        .fake_ip_range
-        .as_deref()
-        .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4);
-    let prefix: ipnet::IpNet = range_str
-        .parse()
-        .map_err(|e| anyhow::anyhow!("dns.fake-ip-range '{range_str}' is not a valid CIDR: {e}"))?;
-
     // The file this generation would bind to, when persisting. Computed
     // before the reuse check so the check can compare store identity, not
     // just store kind. A `-t` validation run takes the memory path like
@@ -737,29 +738,91 @@ async fn install_fakeip(
         ipnet::IpNet::V4(_) => resolver.set_fakeip_v4(pool),
         ipnet::IpNet::V6(_) => resolver.set_fakeip_v6(pool),
     }
+    Ok(())
+}
 
-    // Skipper: fake-ip-filter patterns + optional fake-ip-filter-mode.
-    let patterns = dns.fake_ip_filter.clone().unwrap_or_default();
-    for p in &patterns {
+fn build_fakeip_skipper(
+    dns: &crate::raw::RawDns,
+    strict: bool,
+    geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
+    providers: &HashMap<String, Arc<RuleProvider>>,
+) -> anyhow::Result<Skipper> {
+    let mode = match dns.fake_ip_filter_mode.as_deref() {
+        Some("whitelist" | "white-list") => SkipperMode::WhiteList,
+        Some("blacklist" | "black-list") | None => SkipperMode::BlackList,
+        Some("rule") => return build_fakeip_rules(dns.fake_ip_rules(), geosite, providers),
+        Some(other) => anyhow::bail!("dns.fake-ip-filter-mode: unknown mode '{other}'"),
+    };
+    let patterns = dns.fake_ip_filter.as_deref().unwrap_or_default();
+    for p in patterns {
         // Dead trie keys by the same shape as `hosts:` — an empty label
         // strands an unreachable node, and an all-dots/prefix-only body is
         // refused by `Skipper`'s own insert (issue #822 shape). Surface
         // both rather than let the entry sit silently dead.
         check_domain_key("dns.fake-ip-filter", p, strict)?;
     }
-    let skipper_mode = match dns.fake_ip_filter_mode.as_deref() {
-        Some("whitelist") | Some("white-list") => SkipperMode::WhiteList,
-        Some("blacklist") | Some("black-list") | None => SkipperMode::BlackList,
-        Some(other) => {
-            warn!(
-                "dns.fake-ip-filter-mode '{}' unknown; using 'blacklist'",
-                other
-            );
-            SkipperMode::BlackList
-        }
+    Ok(Skipper::new(patterns, mode))
+}
+
+fn build_fakeip_rules(
+    lines: &[String],
+    geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
+    providers: &HashMap<String, Arc<RuleProvider>>,
+) -> anyhow::Result<Skipper> {
+    let context = ParserContext {
+        geosite: geosite.cloned(),
+        ..ParserContext::default()
     };
-    resolver.set_fakeip_skipper(Skipper::new(&patterns, skipper_mode));
-    Ok(())
+    let rule_sets: RuleSets = providers
+        .iter()
+        .map(|(name, provider)| (name.clone(), Arc::clone(provider) as Arc<dyn RuleSet>))
+        .collect();
+    let mut rules = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        let rule = parse_rule_with_rule_sets(line, &context, &rule_sets)
+            .map_err(|error| anyhow::anyhow!("dns.fake-ip-filter[{index}]: {error}"))?;
+        let action = rule.adapter().to_ascii_lowercase();
+        let use_real_ip = match action.as_str() {
+            "real-ip" => true,
+            "fake-ip" => false,
+            _ => anyhow::bail!(
+                "dns.fake-ip-filter[{index}]: invalid action '{action}', expected real-ip or fake-ip"
+            ),
+        };
+        let matcher: Box<dyn Fn(&Metadata) -> bool + Send + Sync> = match rule.rule_type() {
+            RuleType::Match => Box::new(|_| true),
+            RuleType::RuleSet => {
+                let name = rule.payload();
+                let provider = &rule_sets[name];
+                if provider.behavior() == RuleSetBehavior::IpCidr {
+                    anyhow::bail!(
+                        "dns.fake-ip-filter[{index}]: rule-set '{name}' must use domain or classical behavior"
+                    );
+                }
+                let provider = Arc::clone(provider);
+                Box::new(move |metadata| provider.matches_domain(&metadata.host))
+            }
+            RuleType::GeoSite if geosite.is_none() => {
+                anyhow::bail!("dns.fake-ip-filter[{index}]: GEOSITE requires a loaded database");
+            }
+            RuleType::Domain
+            | RuleType::DomainSuffix
+            | RuleType::DomainKeyword
+            | RuleType::DomainRegex
+            | RuleType::DomainWildcard
+            | RuleType::GeoSite => {
+                Box::new(move |metadata| rule.match_metadata(metadata, &RuleMatchHelper))
+            }
+            kind => anyhow::bail!(
+                "dns.fake-ip-filter[{index}]: unsupported rule type {kind}, expected a domain rule or MATCH"
+            ),
+        };
+        rules.push(FakeIpFilterRule {
+            matcher,
+            use_real_ip,
+        });
+    }
+    Ok(Skipper::with_rules(rules))
 }
 
 /// Do the existing pool's store and the store this generation would build
@@ -988,15 +1051,17 @@ fn parse_nameserver_urls(servers: &[String]) -> Result<Vec<NameServerUrl>, anyho
     parse_nameserver_entries(servers).map(|v| v.into_iter().map(|e| e.url).collect())
 }
 
-/// `true` when the raw `dns.nameserver-policy` section contains at least
-/// one `rule-set:` key (matching the case-insensitive + trimmed expansion
-/// the policy builder applies). Used by reload paths to decide
-/// whether the resolver build must load the candidate's rule-providers
-/// rather than a possibly-stale live registry (issue #514).
+/// Whether a DNS policy needs the candidate generation's rule-providers.
 pub fn dns_needs_rule_providers(raw: &crate::raw::RawConfig) -> bool {
     dns_policy_keys(raw)
         .flat_map(expand_policy_keys)
         .any(|key| key.to_ascii_lowercase().starts_with("rule-set:"))
+        || raw.dns.as_ref().is_some_and(|dns| {
+            dns.fake_ip_rules().iter().any(|line| {
+                line.split_once(',')
+                    .is_some_and(|(kind, _)| matches!(kind.trim(), "RULE-SET" | "RuleSet"))
+            })
+        })
 }
 
 /// Domain conditions that require candidate-generation provider/geosite state.

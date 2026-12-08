@@ -6649,12 +6649,21 @@ fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
     dns_parser::dns_policy_keys(raw)
         .flat_map(dns_parser::expand_policy_keys)
         .any(|key| key.to_ascii_lowercase().starts_with("geosite:"))
+        || raw.dns.as_ref().is_some_and(|dns| {
+            dns.fake_ip_rules()
+                .iter()
+                .any(|line| line_references_geosite(line))
+        })
 }
 
 fn collect_dns_policy_geosite_categories(
     raw: &raw::RawConfig,
 ) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
+    let mut out = raw
+        .dns
+        .as_ref()
+        .map(|dns| collect_geosite_categories(dns.fake_ip_rules()))
+        .unwrap_or_default();
     for expanded in dns_parser::dns_policy_keys(raw).flat_map(dns_parser::expand_policy_keys) {
         let lower = expanded.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("geosite:") else {
