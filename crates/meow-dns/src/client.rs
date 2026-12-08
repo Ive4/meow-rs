@@ -3499,7 +3499,14 @@ fn tls_layer(sni: &str, alpn: &[&str], extra_roots: &[Vec<u8>]) -> Result<TlsLay
         additional_roots: extra_roots.to_vec(),
         ..TlsConfig::new(sni)
     };
-    TlsLayer::new(&config).map_err(|e| ClientError::Tls(format!("invalid SNI '{sni}': {e}")))
+    let layer = if cfg!(all(target_os = "linux", not(target_env = "ohos")))
+        && meow_common::managed_desktop()
+    {
+        TlsLayer::with_system_roots(&config)
+    } else {
+        TlsLayer::new(&config)
+    };
+    layer.map_err(|e| ClientError::Tls(format!("invalid SNI '{sni}': {e}")))
 }
 
 #[cfg(test)]

@@ -2201,16 +2201,7 @@ pub fn external_plugins_allowed() -> bool {
     !managed_desktop() && EXTERNAL_PLUGINS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static MANAGED_DESKTOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Select the host-managed config and resource policy at process startup.
-pub fn enable_managed_desktop() {
-    MANAGED_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn managed_desktop() -> bool {
-    MANAGED_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
-}
+pub use meow_common::{enable_managed_desktop, managed_desktop};
 
 /// Resource root selected by the host's `-d` argument for a managed process.
 pub fn managed_desktop_resource_root() -> Option<PathBuf> {

@@ -1352,3 +1352,287 @@ async fn managed_external_plugin_cannot_spawn() {
     .await
     .expect("SIP003 process policy verification timed out");
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu", feature = "dns-encrypted"))]
+#[tokio::test]
+#[ignore = "requires an isolated Linux guest with a private mount namespace"]
+async fn managed_linux_health_and_dns_share_trust_without_bypass() {
+    use meow_transport::tls::server::{TlsServer, TlsServerConfig};
+    use rcgen::{
+        BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair, KeyUsagePurpose,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    fn authority(name: &str) -> (Certificate, KeyPair) {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let key = KeyPair::generate().unwrap();
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    fn acceptor(issuer: &(Certificate, KeyPair), subject: &str) -> TlsServer {
+        let mut params = CertificateParams::new(vec![subject.into()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let key = KeyPair::generate().unwrap();
+        let leaf = params.signed_by(&key, &issuer.0, &issuer.1).unwrap();
+        TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: [leaf.pem(), issuer.0.pem()].concat().into_bytes(),
+            private_key_pem: key.serialize_pem().into_bytes(),
+            alpn: vec!["dot".into(), "http/1.1".into()],
+        })
+        .unwrap()
+    }
+
+    async fn serve(socket: Box<dyn meow_transport::Stream>) -> std::io::Result<()> {
+        let mut socket = BufReader::new(socket);
+        if matches!(socket.fill_buf().await?.first(), Some(b'G' | b'H')) {
+            let mut line = String::new();
+            while socket.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await?;
+        } else {
+            let size = socket.read_u16().await?;
+            let mut query = vec![0; usize::from(size)];
+            socket.read_exact(&mut query).await?;
+            let mut name_end = 12;
+            loop {
+                let length = *query
+                    .get(name_end)
+                    .ok_or_else(|| std::io::Error::other("incomplete TXT fixture question"))?;
+                name_end += 1 + usize::from(length);
+                if length == 0 {
+                    break;
+                }
+            }
+            let question = query
+                .get(12..name_end + 4)
+                .ok_or_else(|| std::io::Error::other("incomplete TXT fixture question fields"))?;
+            let mut response = query[..2].to_vec();
+            response.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+            response.extend_from_slice(question);
+            response.extend_from_slice(&[0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 0, 60, 0, 4, 3]);
+            response.extend_from_slice(b"C10");
+            socket.write_u16(response.len().try_into().unwrap()).await?;
+            socket.write_all(&response).await?;
+        }
+        socket.shutdown().await
+    }
+
+    async fn listen(tls: TlsServer) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::Relaxed);
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    if let Ok(socket) = tls.accept(Box::new(socket)).await {
+                        serve(socket).await.unwrap();
+                    }
+                });
+            }
+        });
+        (address, connections)
+    }
+
+    timeout(Duration::from_secs(30), async {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join("local");
+        let certs = directory.path().join("certs");
+        let hooks = directory.path().join("hooks");
+        for path in [&local, &certs, &hooks] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let trusted_ca = authority("Meow C10 registered root");
+        let unknown = authority("Meow C10 unregistered root");
+        std::fs::write(local.join("meow-c10.crt"), trusted_ca.0.pem()).unwrap();
+        let registered = Command::new("update-ca-certificates")
+            .arg("--localcertsdir")
+            .arg(&local)
+            .arg("--etccertsdir")
+            .arg(&certs)
+            .arg("--hooksdir")
+            .arg(&hooks)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(registered.status.success(), "{registered:?}");
+        assert!(std::fs::read_to_string(certs.join("ca-certificates.crt"))
+            .unwrap()
+            .contains(trusted_ca.0.pem().trim()));
+
+        let (trusted, _) = listen(acceptor(&trusted_ca, "127.0.0.1")).await;
+        let (untrusted, untrusted_connections) = listen(acceptor(&unknown, "127.0.0.1")).await;
+        let (mismatch, mismatch_connections) =
+            listen(acceptor(&trusted_ca, "mismatch.example")).await;
+        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = dead.accept().await {
+                drop(socket);
+            }
+        });
+        let command = |home: &Path, controller, mixed, managed| {
+            let config = serde_json::json!({
+                "external-controller": format!("127.0.0.1:{controller}"),
+                "ipv6": false,
+                "mixed-port": mixed,
+                "dns": {
+                    "enable": true,
+                    "ipv6": false,
+                    "nameserver": [format!("tls://{trusted}")],
+                    "nameserver-policy-exclusive": true,
+                    "nameserver-policy": {
+                        "untrusted.example": [format!("tls://{untrusted}")],
+                        "mismatch.example": [format!("tls://{mismatch}")]
+                    }
+                },
+                "proxies": [
+                    {"name": "DEAD", "type": "http", "server": "127.0.0.1", "port": dead_port},
+                    {"name": "HEALTHY", "type": "direct"}
+                ],
+                "proxy-groups": [{
+                    "name": "TRUST", "type": "url-test", "proxies": ["DEAD", "HEALTHY"],
+                    "url": format!("https://{trusted}/health"), "interval": 300, "lazy": true
+                }],
+                "rules": ["MATCH,TRUST"]
+            });
+            let mut command = Command::new("unshare");
+            command
+                .args(["--mount", "--propagation", "private", "--", "sh", "-ec"])
+                .arg("mount --bind \"$1\" /etc/ssl/certs; shift; exec \"$@\"")
+                .arg("meow-test-ca")
+                .arg(&certs)
+                .arg(env!("CARGO_BIN_EXE_meow"))
+                .arg("-d")
+                .arg(home)
+                .arg("--config-string")
+                .arg(BASE64_STANDARD.encode(config.to_string()))
+                .env_remove("SSL_CERT_FILE")
+                .env_remove("SSL_CERT_DIR")
+                .env("MEOW_RUNTIME_DIR", home.join("runtime"));
+            if managed {
+                command.arg("--managed-desktop");
+            }
+            command
+        };
+        let probe = async |controller, address| {
+            api(
+                controller,
+                "GET",
+                &format!("/proxies/HEALTHY/delay?url=https://{address}/health&timeout=2000"),
+                "",
+            )
+            .await
+        };
+        let query = async |controller, host: &str| {
+            api(
+                controller,
+                "GET",
+                &format!("/dns/query?name={host}&type=TXT"),
+                "",
+            )
+            .await
+        };
+        let controller = loopback::tcp_port();
+        let mixed = loopback::tcp_port();
+        let home = tempfile::tempdir().unwrap();
+        let mut meow = loopback::spawn_command(
+            command(home.path(), controller, mixed, true),
+            home.path(),
+            controller,
+        )
+        .await;
+        let ((https_status, https), (dns_status, dns)) = tokio::join!(
+            probe(controller, trusted),
+            query(controller, "trusted.example")
+        );
+        eprintln!("registered CA HTTPS {https_status}, DNS over TLS {dns_status}");
+        assert_eq!(https_status, 200, "trusted HTTPS probe: {https}");
+        assert_eq!(dns_status, 200, "trusted DNS over TLS: {dns}");
+        assert!(
+            dns["Answer"][0]["data"]
+                .as_str()
+                .unwrap_or("")
+                .contains("C10"),
+            "{dns}"
+        );
+        for (address, host, connections) in [
+            (untrusted, "untrusted.example", untrusted_connections),
+            (mismatch, "mismatch.example", mismatch_connections),
+        ] {
+            let before = connections.load(Ordering::Relaxed);
+            let ((https_status, https), (dns_status, dns)) =
+                tokio::join!(probe(controller, address), query(controller, host));
+            eprintln!("{host} HTTPS {https_status}, DNS over TLS {dns_status}");
+            assert_eq!(
+                https_status, 503,
+                "invalid HTTPS chain at {address}: {https}"
+            );
+            assert_eq!(
+                dns_status, 500,
+                "invalid DNS over TLS chain for {host}: {dns}"
+            );
+            assert!(
+                connections.load(Ordering::Relaxed) >= before + 2,
+                "HTTPS and DNS must both reach the TLS fixture for {host}"
+            );
+        }
+        let (status, delays) = api(
+            controller,
+            "GET",
+            &format!("/group/TRUST/delay?url=https://{trusted}/health&timeout=2000"),
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{delays}");
+        assert!(
+            delays.get("HEALTHY").is_some() && delays.get("DEAD").is_none(),
+            "{delays}"
+        );
+        let (status, group) = api(controller, "GET", "/proxies/TRUST", "").await;
+        assert_eq!(status, 200, "{group}");
+        assert_eq!(group["now"], "DEAD", "{group}");
+        let (origin, _, _, _) = loopback::echo_origins().await;
+        let (mut stream, reply) = loopback::socks_request(mixed, 1, origin).await;
+        assert_eq!(reply[1], 0, "{reply:?}");
+        assert_eq!(&echo(&mut stream, b"system-ca").await, b"system-ca");
+        let (status, group) = api(controller, "GET", "/proxies/TRUST", "").await;
+        assert_eq!(status, 200, "{group}");
+        assert_eq!(group["now"], "HEALTHY", "{group}");
+        eprintln!("URL-test selected {}", group["now"]);
+        meow.kill().await.unwrap();
+
+        let controller = loopback::tcp_port();
+        let home = tempfile::tempdir().unwrap();
+        let mut ordinary = loopback::spawn_command(
+            command(home.path(), controller, 0, false),
+            home.path(),
+            controller,
+        )
+        .await;
+        let ((https_status, https), (dns_status, dns)) = tokio::join!(
+            probe(controller, trusted),
+            query(controller, "ordinary.example")
+        );
+        eprintln!("ordinary mode HTTPS {https_status}, DNS over TLS {dns_status}");
+        assert_eq!(https_status, 503, "{https}");
+        assert_eq!(dns_status, 500, "{dns}");
+        ordinary.kill().await.unwrap();
+    })
+    .await
+    .expect("Linux system CA verification timed out");
+}
