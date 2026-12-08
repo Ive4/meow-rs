@@ -20,7 +20,7 @@ const SKIP_ENV: &str = "SKIP_SAFE_PATH_CHECK";
 /// so exactly `1`/`t`/`T`/`true`/`TRUE`/`True` enable it; anything else —
 /// including an unset or empty variable — keeps the check ON.
 fn skip_safe_path_check() -> bool {
-    std::env::var(SKIP_ENV).is_ok_and(|v| go_parse_bool_truthy(&v))
+    !crate::managed_desktop() && std::env::var(SKIP_ENV).is_ok_and(|v| go_parse_bool_truthy(&v))
 }
 
 /// mihomo's `SAFE_PATHS`: extra roots, separated like `PATH`, that provider
@@ -33,6 +33,10 @@ fn skip_safe_path_check() -> bool {
 /// canonicalized forms, each of which otherwise costs filesystem syscalls
 /// per path validated — are computed once and pinned behind a `OnceLock`.
 fn safe_paths() -> &'static SafePaths {
+    static MANAGED_PATHS: std::sync::OnceLock<SafePaths> = std::sync::OnceLock::new();
+    if crate::managed_desktop() {
+        return MANAGED_PATHS.get_or_init(SafePaths::default);
+    }
     static SAFE_PATHS: std::sync::OnceLock<SafePaths> = std::sync::OnceLock::new();
     SAFE_PATHS.get_or_init(|| {
         SafePaths::from_lexical(

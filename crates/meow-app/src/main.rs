@@ -130,6 +130,10 @@ struct Args {
     #[arg(long)]
     no_external_plugins: bool,
 
+    /// Use the desktop host's configuration and resource policy.
+    #[arg(long, hide = true)]
+    managed_desktop: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -420,6 +424,9 @@ fn run_application(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
 ) -> Result<()> {
+    if args.managed_desktop {
+        meow_config::enable_managed_desktop();
+    }
     let logging = init_logging(log_target)?;
     let log_tx = logging.tx.clone();
     let result = run_application_inner(args, log_tx, shutdown, on_ready);
@@ -587,7 +594,8 @@ fn run_application_inner(
             // validate the string, not the file (issue #711).
             let (raw, _) = load_cli_config(&args, &config_path).await?;
             let config = if args.config_string.is_some() {
-                meow_config::build_config(raw, None)
+                let cache_dir = meow_config::managed_desktop_resource_root();
+                meow_config::build_config(raw, cache_dir.as_deref())
                     .await
                     .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?
             } else {
@@ -704,7 +712,8 @@ fn run_application_inner(
 
         let mut config = if args.config_string.is_some() {
             early_binding = preinstall_global_route_binding(&raw);
-            let config = meow_config::build_config(raw, None)
+            let cache_dir = meow_config::managed_desktop_resource_root();
+            let config = meow_config::build_config(raw, cache_dir.as_deref())
                 .await
                 .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?;
             info!("Config loaded from --config-string");

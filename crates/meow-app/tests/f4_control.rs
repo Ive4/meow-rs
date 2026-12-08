@@ -492,3 +492,126 @@ rules: ['MATCH,PICK']
     .await
     .expect("declared rule target preflight timed out");
 }
+
+#[tokio::test]
+async fn managed_core_accepts_host_payload_and_rejects_file_override() {
+    timeout(loopback::DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::udp_port();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        write_provider(&home, "boot.yaml", &[("BOOT", port)]);
+        write_provider(&home, "nodes.yaml", &[("INLINE", port)]);
+        write_provider(&outside, "nodes.yaml", &[("OUTSIDE", port)]);
+        let config = |path: &Path| {
+            let path = serde_json::to_string(path).unwrap();
+            format!(
+                "external-controller: 127.0.0.1:{controller}
+mixed-port: {mixed}
+strict: true
+proxy-providers:
+  nodes: {{type: file, path: {path}}}
+proxy-groups:
+  - {{name: PICK, type: select, use: [nodes]}}
+rules: ['MATCH,PICK']
+"
+            )
+        };
+        let managed_command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command
+                .arg("--managed-desktop")
+                .arg("-d")
+                .arg(&home)
+                .env("MEOW_RUNTIME_DIR", home.join("runtime"))
+                .env("SKIP_SAFE_PATH_CHECK", "1")
+                .env("SAFE_PATHS", &outside)
+                .kill_on_drop(true);
+            command
+        };
+        let startup = config(Path::new("boot.yaml"));
+        let host_config = home.join("host.yaml");
+        std::fs::write(&host_config, &startup).unwrap();
+        let output = managed_command().arg("-f").arg(&host_config).arg("-t").output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut command = managed_command();
+        command.arg("--config-string").arg(BASE64_STANDARD.encode(&startup));
+        let mut meow = loopback::spawn_command(command, &home, controller).await;
+        assert_eq!(group_members(controller, "PICK").await, ["BOOT"]);
+
+        let payload = BASE64_STANDARD.encode(config(Path::new("nodes.yaml")));
+        let body = serde_json::json!({"payload": payload}).to_string();
+        let (inline_status, reply) = api(controller, "PUT", "/configs", &body).await;
+        assert_eq!(inline_status, 204, "{reply}");
+        assert_eq!(group_members(controller, "PICK").await, ["INLINE"]);
+
+        let outside_nodes = outside.join("nodes.yaml");
+        let outside_config = outside.join("config.yaml");
+        std::fs::write(&outside_config, config(&outside_nodes)).unwrap();
+        for body in [
+            serde_json::json!({"path": outside_config}),
+            serde_json::json!({"path": outside_config, "payload": payload}),
+            serde_json::json!({}),
+        ] {
+            let (file_status, error) = api(controller, "PUT", "/configs?force=true", &body.to_string()).await;
+            assert!(matches!(file_status, 400 | 403), "{error}");
+        }
+
+        #[cfg(windows)]
+        {
+            let name = root.path().file_name().unwrap().to_string_lossy();
+            let pipe_path = format!(r"\\.\pipe\meow-f4-config-{name}");
+            let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe_path)
+                .unwrap();
+            let body = serde_json::json!({"path": pipe_path}).to_string();
+            let (file_status, read_outside_home) = tokio::select! {
+                (status, _) = api(controller, "PUT", "/configs", &body) => (status, 0),
+                connected = pipe.connect() => {
+                    connected.unwrap();
+                    (0, 1)
+                }
+            };
+            assert_eq!(read_outside_home, 0);
+            assert!(matches!(file_status, 400 | 403));
+        }
+
+        let outside_payload = serde_json::json!({"payload": BASE64_STANDARD.encode(config(&outside_nodes))}).to_string();
+        let (status, error) = api(controller, "PUT", "/configs", &outside_payload).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error["message"].as_str().unwrap().contains("escapes the provider directory"));
+
+        let link = home.join("linked.yaml");
+        #[cfg(unix)]
+        let link_result = std::os::unix::fs::symlink(&outside_nodes, &link);
+        #[cfg(windows)]
+        let link_result = std::os::windows::fs::symlink_file(&outside_nodes, &link);
+        #[cfg(any(unix, windows))]
+        match link_result {
+            Ok(()) => {
+                let body = serde_json::json!({"payload": BASE64_STANDARD.encode(config(Path::new("linked.yaml")))}).to_string();
+                let (status, error) = api(controller, "PUT", "/configs", &body).await;
+                assert_eq!(status, 400, "{error}");
+                assert!(error["message"].as_str().unwrap().contains("via a symlink"));
+            }
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                eprintln!("creating a symlink requires a Windows token with symlink privileges");
+            }
+            Err(error) => panic!("failed to create symlink fixture: {error}"),
+        }
+
+        let ((), served_body) = tokio::join!(connect_response(&upstream, b"INLINE"), forwarded_payload(mixed));
+        assert_eq!(served_body, b"INLINE");
+        assert!(!home.join("config.yaml").exists());
+        meow.kill().await.unwrap();
+    })
+    .await
+    .expect("managed config source validation timed out");
+}

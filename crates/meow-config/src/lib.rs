@@ -2201,6 +2201,26 @@ pub fn external_plugins_allowed() -> bool {
     EXTERNAL_PLUGINS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static MANAGED_DESKTOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Select the host-managed config and resource policy at process startup.
+pub fn enable_managed_desktop() {
+    MANAGED_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn managed_desktop() -> bool {
+    MANAGED_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resource root selected by the host's `-d` argument for a managed process.
+pub fn managed_desktop_resource_root() -> Option<PathBuf> {
+    if managed_desktop() {
+        meow_common::meow_home_dir()
+    } else {
+        None
+    }
+}
+
 pub async fn load_config(path: &str) -> Result<Config, anyhow::Error> {
     let raw = load_raw_config(path).await?;
     let cache_dir = resource_cache_dir_for_config_path(path);

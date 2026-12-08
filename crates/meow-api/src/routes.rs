@@ -2292,16 +2292,20 @@ fn backing_config_path(state: &AppState) -> Result<&str, (StatusCode, String)> {
         })
 }
 
-fn config_cache_dir(raw: &RawConfig, path: &str) -> std::path::PathBuf {
+fn config_cache_dir(raw: &RawConfig, path: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(home) = meow_config::managed_desktop_resource_root() {
+        return Some(home);
+    }
+    let path = path.filter(|path| !path.is_empty())?;
     if raw.flclash_require_provider_payloads == Some(true) {
         if let Some(home) = std::path::Path::new(path)
             .parent()
             .filter(|home| home.is_absolute())
         {
-            return home.to_path_buf();
+            return Some(home.to_path_buf());
         }
     }
-    meow_config::resource_cache_dir_for_config_path(path)
+    Some(meow_config::resource_cache_dir_for_config_path(path))
 }
 
 async fn save_config(
@@ -2389,11 +2393,7 @@ async fn apply_raw_to_tunnel(
     // follow-up). A `--config-string` run has no backing file and gets the
     // same `None` startup used — reloads cannot admit paths startup would
     // have rejected (issue #717).
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(|path| config_cache_dir(&raw, path));
+    let cache_dir = config_cache_dir(&raw, state.config_path.as_deref());
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -3244,9 +3244,7 @@ pub async fn reconcile_dns_config(
     if unchanged {
         return Ok(None);
     }
-    let cache_dir = config_path
-        .filter(|p| !p.is_empty())
-        .map(|path| config_cache_dir(candidate, path));
+    let cache_dir = config_cache_dir(candidate, config_path);
     meow_config::parse_dns_from_raw(
         candidate,
         cache_dir.as_deref(),
@@ -5583,6 +5581,12 @@ async fn put_configs(
 ) -> Response {
     let force_requested = params.get("force").is_some_and(|v| v == "true");
 
+    if meow_config::managed_desktop() && (body.path.is_some() || body.payload.is_none()) {
+        return reload_rejected(
+            StatusCode::BAD_REQUEST,
+            "managed desktop requires a config payload",
+        );
+    }
     let yaml = match (body.path, body.payload) {
         (Some(p), _) => match tokio::fs::read_to_string(&p).await {
             Ok(s) => s,
@@ -6048,7 +6052,7 @@ async fn put_configs(
         .as_deref()
         .filter(|p| !p.is_empty())
         .or(embedded_path);
-    let cache_dir = resource_context.map(|path| config_cache_dir(&raw_config, path));
+    let cache_dir = config_cache_dir(&raw_config, resource_context);
     // When the strict rebuild fails and `force` retries leniently, the
     // DNS reconcile below must parse with the SAME effective strictness —
     // a `#name` reference to a proxy the lenient build dropped is a hard
@@ -6858,11 +6862,7 @@ async fn update_geodata(
             .map(|(name, _)| name.clone())
             .collect(),
     );
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .map(|path| config_cache_dir(&raw, path))
+    let cache_dir = config_cache_dir(&raw, state.config_path.as_deref())
         .or_else(|| embedded.map(|axum::Extension(root)| root.0));
     let embedded_payloads = raw.flclash_require_provider_payloads == Some(true);
     let rule_providers = state.rule_providers.read().clone();
