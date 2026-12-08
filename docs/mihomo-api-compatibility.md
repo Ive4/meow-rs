@@ -162,9 +162,9 @@ The following routes are retained and do not collide with the mihomo surface:
   member also counts the hop it carries, which the totals count once, so
   `proxies` can sum past them
 - `GET /connections/{id}`: one `/connections` entry plus `closed`, `end`
-  and the `notes` timeline (`[{time, kind, text}]`) recorded when
-  `connection-notes: true`; closed connections with notes stay readable
-  for the last 256 or until recording is disabled
+  and the `notes` timeline (`[{time, kind, text}]`) when diagnostics are
+  enabled. The most recent 256 recorded closures stay readable until
+  recording is disabled.
 - `GET /connections/history?before=<seq>&limit=<n>`: the current
   diagnostics period's completed connections, newest first, including
   failures before relay. A configured controller secret and its Bearer
