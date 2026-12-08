@@ -154,7 +154,8 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
 
     let active_path = home.path().join("config.yaml");
     let previous = std::fs::read(&active_path).unwrap();
-    for stop_by_eof in [false, true] {
+    for (geo, stop_by_eof) in [(false, false), (false, true), (true, false), (true, true)] {
+        let previous_ua = meow_common::global_ua();
         let settings = reopen_settings.clone();
         let mut worker = tokio::task::spawn_blocking(move || {
             // SAFETY: The blocking call retains the settings and constant callback.
@@ -178,15 +179,30 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
             true
         );
 
+        assert_eq!(
+            invoke(&mut peer, "listen", "startListener", Value::Null).await["result"],
+            true
+        );
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let overlay = json!({
+        let address = provider.local_addr().unwrap();
+        let overlay = if geo {
+            json!({
+                "proxies": [], "mixed-port": 0, "tun": {"enable":false}, "dns": {"enable":false},
+                "global-ua": "H1 Geo fixture",
+                "geodata": {"proxy":"DIRECT"},
+                "geox-url": {"mmdb":format!("http://{address}/Country.mmdb")},
+                "rules": ["GEOIP,US,DIRECT", "MATCH,DIRECT"],
+            })
+        } else {
+            json!({
             "proxies": [], "mixed-port": 0, "tun": {"enable":false}, "dns": {"enable":false},
             "rule-providers": {"slow": {
                 "type":"http", "behavior":"domain", "path":"slow.yaml",
                 "url":format!("http://{}/rules.yaml", provider.local_addr().unwrap()),
             }},
             "rules": ["RULE-SET,slow,DIRECT", "MATCH,REJECT"],
-        })
+            })
+        }
         .to_string();
         let request = json!({"id":"blocked","method":"setupConfig",
             "arguments":{"base":{"sources":[],"overlay":overlay}}})
@@ -216,12 +232,16 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
             Ok(result) => result.unwrap(),
             Err(_) => {
                 let _ = worker.await;
-                panic!("H1 waited for stalled provider on stop_by_eof={stop_by_eof}");
+                panic!("H1 did not cancel configuration preparation on geo={geo}, stop_by_eof={stop_by_eof}");
             }
         };
         assert!(result.is_none() || stop_by_eof, "{result:?}");
         assert_eq!(flclash::shared_core().document().await, json!({}));
         assert_eq!(std::fs::read(&active_path).unwrap(), previous);
         assert!(!home.path().join("slow.yaml").exists());
+        assert!(!home.path().join("Country.mmdb").exists());
+        if geo {
+            assert_eq!(meow_common::global_ua(), previous_ua);
+        }
     }
 }

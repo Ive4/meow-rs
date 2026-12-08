@@ -752,6 +752,7 @@ impl Core {
                     &home,
                     self.logs.clone(),
                     self.ephemeral_rewrite(),
+                    h1_stop,
                 )
                 .await?;
                 created = Some(Arc::clone(&engine));

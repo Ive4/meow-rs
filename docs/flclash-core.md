@@ -142,9 +142,11 @@ void FlClashFree(char *value);
 - The `FlClashRunH1` callback returns nonzero if startup has been cancelled.
   Keep its context alive for the blocking run call. On stop, set the flag before
   calling `FlClashStopCore`. The callback is checked after the controller becomes
-  visible to `FlClashStopCore` and before the first connection. An H1 stop or
-  disconnect cancels configuration provider preparation. Configuration publication
-  or rollback already underway finishes before the core shuts down.
+  visible to `FlClashStopCore` and before the first connection. The Harmony H1
+  host applies its initial configuration before creating and attaching the system
+  VPN. An H1 stop or disconnect cancels provider preparation and the first
+  engine build. Once publication or rollback begins it finishes before the core
+  shuts down. The live reload path retains its rebuild and rollback behavior.
   `FlClashTunActiveH1` returns
   nonzero while the H1 packet loop is active. The H1 exports use the same error
   ownership and descriptor borrowing rules as the original exports.

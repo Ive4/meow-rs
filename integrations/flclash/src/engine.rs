@@ -36,6 +36,7 @@ use tokio::{
     sync::{broadcast, Mutex},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
@@ -190,7 +191,7 @@ impl Engine {
         home: &Path,
         logs: broadcast::Sender<LogMessage>,
     ) -> Result<Arc<Self>> {
-        Self::create_with_storage(document, home, logs, false).await
+        Self::create_with_storage(document, home, logs, false, None).await
     }
 
     pub(crate) async fn create_with_storage(
@@ -198,6 +199,7 @@ impl Engine {
         home: &Path,
         logs: broadcast::Sender<LogMessage>,
         ephemeral_rewrite: bool,
+        h1_stop: Option<&CancellationToken>,
     ) -> Result<Arc<Self>> {
         let process_lookup = process_lookup_mode(document)?;
         crate::direct_dns::validate(document)?;
@@ -209,7 +211,21 @@ impl Engine {
         let interface_binding = outbound_binding(document)?;
         let raw = meow_config::parse_raw_yaml(&engine_yaml(document.clone(), home)?)?;
         let managed_providers = raw.flclash_require_provider_payloads == Some(true);
-        let config = meow_config::build_config(raw, Some(home)).await?;
+        let build = meow_config::build_config(raw, Some(home));
+        let config = if let Some(stop) = h1_stop {
+            let previous_ua = meow_common::global_ua();
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    // build_config restores this on errors, but this branch drops the future.
+                    meow_common::set_global_ua(previous_ua.as_deref());
+                    bail!("H1 engine preparation cancelled");
+                }
+                result = build => result?,
+            }
+        } else {
+            build.await?
+        };
         let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
         tunnel.set_http_actions(Arc::clone(&config.http_actions));
         tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
