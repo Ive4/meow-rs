@@ -4289,6 +4289,7 @@ fn materialize_proxy_providers(
         let mut inherited = None;
         if let Some(provider) = live.get(name) {
             if provider.matches_def(def, ipv6, global_fp)
+                && provider.can_reuse_with_strictness(strict)
                 && provider.dialer_prefix.as_deref() == prefix
             {
                 out.insert(name.to_owned(), Arc::clone(provider));
@@ -4302,7 +4303,8 @@ fn materialize_proxy_providers(
             // otherwise serve until the detached post-commit fetch lands
             // (issue #974 review). `None` when nothing was ever committed:
             // the provider starts empty and retries, same as today.
-            if provider.matches_def_modulo_fingerprint(def, ipv6)
+            if !provider.is_local_vehicle()
+                && provider.matches_def_modulo_fingerprint(def, ipv6)
                 && provider.dialer_prefix.as_deref() == prefix
             {
                 inherited = provider.retained_payload();
@@ -4320,7 +4322,7 @@ fn materialize_proxy_providers(
         ) {
             Ok(provider) => {
                 let provider = provider.with_legacy_dialer_prefix(prefix);
-                // A new `file:` provider's payload is local content —
+                // The candidate controls a new local provider's payload.
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400
                 // leaving live state untouched). The load stays
@@ -4331,9 +4333,11 @@ fn materialize_proxy_providers(
                 // the commit's detached acquisition retries the read.
                 // Reused providers above are never reloaded; remote
                 // providers never load on this path.
-                if raw.flclash_require_provider_payloads == Some(true) {
+                if raw.flclash_require_provider_payloads == Some(true)
+                    && !provider.is_inline_vehicle()
+                {
                     provider.require_runtime_cache_blocking()?;
-                } else if provider.is_file_vehicle() {
+                } else if provider.is_local_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 } else if let Some(content) = inherited {
                     // Remote bytes degrade rather than reject — the same
@@ -4348,6 +4352,9 @@ fn materialize_proxy_providers(
                     }
                 }
                 out.insert(name.to_owned(), Arc::new(provider));
+            }
+            Err(e) if def.provider_type == "inline" => {
+                return Err(proxy_provider::InlineProxyProviderRejection::new(name, e).into());
             }
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
@@ -4996,6 +5003,9 @@ impl CandidateProviderRoutes {
                 )
                 .map_err(anyhow::Error::msg)?
                 .with_legacy_dialer_prefix(prefix);
+                if provider.is_inline_vehicle() {
+                    provider.initial_load_blocking(true)?;
+                }
                 Ok((name.to_owned(), Arc::new(provider)))
             })
             .collect::<anyhow::Result<_>>()?;

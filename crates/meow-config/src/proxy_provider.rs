@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use meow_common::adapter::flclash_namespace;
 use meow_common::atomic::AtomicU;
 use meow_common::logbook::{self, Level};
-use meow_common::{ProviderSlot, Proxy};
+use meow_common::{AdapterType, ProviderSlot, Proxy, ProxyAdapter};
 use meow_proxy::dialer::ProxyRegistry;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
@@ -317,6 +317,7 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
 
 enum Vehicle {
     File(PathBuf),
+    Inline,
     Http {
         url: String,
         /// `None` = fetch to memory only (no containment root available for
@@ -324,6 +325,26 @@ enum Vehicle {
         cache_path: Option<PathBuf>,
     },
 }
+
+/// A configuration error that would also prevent an inline provider from loading at startup.
+#[derive(Debug)]
+pub struct InlineProxyProviderRejection(String);
+
+impl InlineProxyProviderRejection {
+    pub(crate) fn new(name: &str, error: impl std::fmt::Display) -> Self {
+        Self(format!(
+            "proxy-provider '{name}' rejected its inline payload: {error}"
+        ))
+    }
+}
+
+impl std::fmt::Display for InlineProxyProviderRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InlineProxyProviderRejection {}
 
 /// mihomo's `override:` block on a proxy-provider (`OverrideSchema`),
 /// minus `dialer-proxy` (that one feeds the dialer chain and lives in
@@ -555,6 +576,24 @@ impl ProxyProvider {
                     (None, None) => None,
                 };
                 (Vehicle::Http { url, cache_path }, "HTTP")
+            }
+            "inline" => {
+                let payload = raw
+                    .payload
+                    .as_deref()
+                    .filter(|nodes| !nodes.is_empty())
+                    .ok_or("inline proxy-provider requires a nonempty 'payload' list")?;
+                let mut names = HashSet::new();
+                for node in payload {
+                    if let Some(name) = node.get("name").and_then(serde_json::Value::as_str) {
+                        if !names.insert(name) {
+                            return Err(format!(
+                                "inline proxy-provider has duplicate node '{name}'"
+                            ));
+                        }
+                    }
+                }
+                (Vehicle::Inline, "Inline")
             }
             t => return Err(format!("unknown proxy-provider type '{t}'")),
         };
@@ -827,7 +866,7 @@ impl ProxyProvider {
             .retain(|(_, weak)| weak.upgrade().is_some());
     }
 
-    /// Fetch the payload from its source — file read or HTTP GET. No
+    /// Read the inline payload, file, or HTTP response. No
     /// on-disk cache write and no fallback: the cache is persisted only
     /// for content that *parses* ([`Self::ingest`]), matching upstream's
     /// `loadBuf` order (`vehicle.Write` runs after `parser` succeeds), so
@@ -838,6 +877,19 @@ impl ProxyProvider {
     async fn fetch_source(&self) -> Result<(Vec<u8>, Option<SubscriptionUserinfo>), String> {
         let registry = &self.dialer_registry;
         match &self.vehicle {
+            Vehicle::Inline => serde_json::to_vec(
+                self.def
+                    .payload
+                    .as_deref()
+                    .expect("inline payload validated at construction"),
+            )
+            .map(|bytes| (bytes, None))
+            .map_err(|e| {
+                format!(
+                    "proxy-provider '{}': failed to encode inline payload: {e}",
+                    self.name
+                )
+            }),
             Vehicle::File(path) => provider_file::read_local_async(path)
                 .await
                 .map(|text| (text, None))
@@ -914,7 +966,7 @@ impl ProxyProvider {
                     .await
                     .map(|text| (text, Source::Cache))
             }
-            Vehicle::File(_) => Err(e),
+            Vehicle::File(_) | Vehicle::Inline => Err(e),
         }
     }
 
@@ -1173,17 +1225,23 @@ impl ProxyProvider {
         true
     }
 
-    /// `true` when this provider reads its payload from a local `file:` —
-    /// the only vehicle whose payload is operator-authored, and the only
-    /// one the synchronous materialize path can validate before commit.
-    pub(crate) fn is_file_vehicle(&self) -> bool {
-        matches!(self.vehicle, Vehicle::File(_))
+    pub(crate) fn is_inline_vehicle(&self) -> bool {
+        matches!(self.vehicle, Vehicle::Inline)
     }
 
-    /// The startup fetch for a provider without a usable cache. `Err` only
-    /// for a strict-mode rejection of a *local* (`file:`) payload, which
-    /// fails the config load; `Ok(false)` when nothing could be acquired
-    /// (already logged).
+    /// Local payloads can be validated before a configuration commit.
+    pub(crate) fn is_local_vehicle(&self) -> bool {
+        matches!(self.vehicle, Vehicle::File(_) | Vehicle::Inline)
+    }
+
+    pub(crate) fn can_reuse_with_strictness(&self, strict: bool) -> bool {
+        !self.is_inline_vehicle() || self.strict.load(Ordering::Relaxed) == strict
+    }
+
+    /// Load a provider without a usable cache. An invalid inline payload
+    /// fails configuration validation. A `file:` payload's parse failure
+    /// is fatal in strict mode. Recoverable acquisition failures return
+    /// `Ok(false)` and are logged.
     ///
     /// Strict gates the *parse*, and its consequence is gated by the
     /// payload's origin: a `file:` payload is operator-authored local
@@ -1230,6 +1288,9 @@ impl ProxyProvider {
         let _generation = self.refresh_lock.lock().await;
         let (content, source) = match self.fetch_content(record).await {
             Ok(fetched) => fetched,
+            Err(e) if self.is_inline_vehicle() => {
+                return Err(InlineProxyProviderRejection::new(&self.name, e).into());
+            }
             Err(e) => {
                 warn_initial_load_failure(self, &e);
                 return Ok(false);
@@ -1241,11 +1302,10 @@ impl ProxyProvider {
                 if record {
                     self.logbook_failed(&e.to_string());
                 }
-                // `file:` payloads are operator-authored: strict stays
-                // fail-closed on them. Remote bytes degrade to the
-                // acquisition shape — the feed's owner cannot veto this
-                // daemon's config by serving malformed content.
-                if strict && self.is_file_vehicle() {
+                if self.is_inline_vehicle() {
+                    return Err(InlineProxyProviderRejection::new(&self.name, e).into());
+                }
+                if strict && self.is_local_vehicle() {
                     return Err(anyhow::anyhow!("proxy-provider '{}': {e}", self.name));
                 }
                 warn_initial_load_failure(self, &e.to_string());
@@ -1262,11 +1322,11 @@ impl ProxyProvider {
     /// [`crate::rule_provider::fetch_http_blocking`] — so it works whether
     /// or not the caller already sits inside a Tokio runtime.
     ///
-    /// Only ever called on [`Vehicle::File`] providers: remote payloads
+    /// Only called on local providers: remote payloads
     /// keep their detached-fetch contract and never block the caller —
     /// asserted below so a future caller on an `http:` vehicle cannot
     /// reintroduce a lane-blocking `fetch_response` by mistake. The
-    /// load stays network-free — `fetch_source` reads only the file and
+    /// load stays network-free — `fetch_source` reads the local payload and
     /// the parse runs [`EchResolution::Defer`], so no ECH DNS lookup can
     /// serialize the mutation lane; a committed provider's detached
     /// `spawn_initial_fetch` re-parses under the full preresolve, leaving
@@ -1276,8 +1336,8 @@ impl ProxyProvider {
     /// A panic inside the load rejects the candidate via the join below.
     pub(crate) fn initial_load_blocking(&self, strict: bool) -> anyhow::Result<bool> {
         debug_assert!(
-            self.is_file_vehicle(),
-            "initial_load_blocking is the file-vehicle gate; on a remote vehicle it \
+            self.is_local_vehicle(),
+            "initial_load_blocking is the local-vehicle gate; on a remote vehicle it \
              would run a real network fetch on the caller's lane"
         );
         let name = self.name.clone();
@@ -1357,6 +1417,12 @@ impl ProxyProvider {
     }
 
     pub async fn load_candidate_payload(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        if self.is_inline_vehicle() {
+            anyhow::bail!(
+                "Proxy provider '{}' takes its payload from configuration",
+                self.name
+            );
+        }
         self.ingest(bytes, Source::Cache, EchResolution::Defer, false)
             .await?;
         Ok(())
@@ -1508,6 +1574,7 @@ impl ProxyProvider {
 
         let mut declared = Vec::new();
         let mut result = Vec::new();
+        let mut has_valid_node = false;
         for raw_map in &proxy_maps {
             // Get raw name/type before parsing so we can filter cheaply.
             let raw_name = raw_map.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -1549,7 +1616,10 @@ impl ProxyProvider {
                 .unwrap_or(raw_name);
 
             match self.parse_node(node_map, node_name, &mut declared) {
-                Ok(proxy) => result.push(proxy),
+                Ok(proxy) => {
+                    has_valid_node = true;
+                    result.push(proxy);
+                }
                 Err(e) if strict => {
                     return Err(anyhow::anyhow!(
                         "node '{node_name}' failed to parse (strict mode): {e}"
@@ -1585,6 +1655,9 @@ impl ProxyProvider {
                     }
                 }
             }
+        }
+        if self.is_inline_vehicle() && !has_valid_node {
+            anyhow::bail!("inline proxy-provider has no valid nodes after filtering");
         }
         *self.declared_dialers.write() = declared;
 
@@ -1687,6 +1760,15 @@ impl ProxyProvider {
                 Some(&self.name),
                 effective_dialer,
             )
+            .map(|proxy| {
+                let proxy =
+                    if self.is_inline_vehicle() && proxy.adapter_type() == AdapterType::Direct {
+                        proxy.with_declared_name(raw_name)
+                    } else {
+                        proxy
+                    };
+                Arc::new(proxy) as Arc<dyn Proxy>
+            })
         };
         // A `type: dns` node reads no transport fields at all — including
         // `dialer-proxy` in any shape, even malformed. Parse the leaf bare;
@@ -2128,6 +2210,9 @@ pub(crate) async fn load_provider_definitions<'a>(
             dns_cell.cloned(),
         ) {
             Ok(provider) => Arc::new(provider.with_legacy_dialer_prefix(prefix)),
+            Err(e) if raw.provider_type == "inline" => {
+                return Err(InlineProxyProviderRejection::new(name, e).into());
+            }
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
                     "proxy-provider '{name}' failed to load (strict mode): {e}"
@@ -2139,8 +2224,8 @@ pub(crate) async fn load_provider_definitions<'a>(
                 continue;
             }
         };
-        if matches!(provider.vehicle, Vehicle::File(_)) {
-            // A `file:` payload is local, operator-authored content — it
+        if provider.is_local_vehicle() {
+            // A local payload is operator-authored content. It
             // must read identically under `-t` and at boot, so it loads
             // before the offline short-circuit below (mirroring the
             // rule-provider `file:`/`inline:` loads, which already run
@@ -2328,7 +2413,7 @@ fn warn_initial_load_failure(provider: &ProxyProvider, error: &str) {
         warn!(provider = %provider.name, error = %error,
             "initial provider load failed (proxy not resolvable yet); \
              starting empty — will retry once the route map is published");
-    } else if provider.is_file_vehicle() {
+    } else if provider.is_local_vehicle() {
         // A `file:` read failure owes no startup background fetch —
         // `background_pending` is only set for remote vehicles — so it
         // heals on an `interval:` tick, a manual refresh, or the detached
@@ -2530,6 +2615,7 @@ mod tests {
     fn raw_file_provider(path: &str) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             age_secret_key: None,
             url: None,
             path: Some(path.to_string()),
@@ -2600,6 +2686,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             age_secret_key: None,
             url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
             path: Some("/etc/cron.d/pwned".to_string()),
@@ -2654,6 +2741,7 @@ mod tests {
             "h".to_string(),
             RawProxyProvider {
                 provider_type: "http".to_string(),
+                payload: None,
                 age_secret_key: None,
                 url: Some("http://127.0.0.1:1/proxies.yaml".to_string()),
                 path: None, // implicit cache location from the name
@@ -2685,6 +2773,7 @@ mod tests {
         );
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             age_secret_key: None,
             url: Some("https://example.com/proxies.yaml".to_string()),
             path: None,
@@ -2725,6 +2814,7 @@ mod tests {
         );
         let raw = RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             age_secret_key: None,
             url: Some("https://example.com/proxies.yaml".to_string()),
             path: None,
@@ -4890,6 +4980,7 @@ header:
     fn raw_http_provider(url: &str, proxy: Option<&str>) -> RawProxyProvider {
         RawProxyProvider {
             provider_type: "http".to_string(),
+            payload: None,
             age_secret_key: None,
             url: Some(url.to_string()),
             path: None,

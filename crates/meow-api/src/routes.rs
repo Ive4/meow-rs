@@ -6068,6 +6068,9 @@ async fn put_configs(
     .await
     {
         Ok(r) => Some(r),
+        Err(e) if e.is::<meow_config::proxy_provider::InlineProxyProviderRejection>() => {
+            return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
+        }
         Err(e) => {
             if force {
                 // `force` overrides `strict`: retry the rebuild leniently so
@@ -6130,6 +6133,11 @@ async fn put_configs(
                     Ok(r) => {
                         dns_raw = Some(lenient);
                         Some(r)
+                    }
+                    Err(e)
+                        if e.is::<meow_config::proxy_provider::InlineProxyProviderRejection>() =>
+                    {
+                        return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
                     }
                     Err(e2) => {
                         tracing::error!(
@@ -8246,6 +8254,7 @@ mod tests {
         std::fs::write(&path, "proxies: []\n").unwrap();
         let raw = RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             age_secret_key: None,
             url: None,
             path: Some("p.yaml".to_string()),

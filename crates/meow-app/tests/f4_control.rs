@@ -8,6 +8,7 @@ use std::fmt::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 
+use base64::prelude::*;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -67,7 +68,7 @@ fn write_provider(home: &Path, file: &str, nodes: &[(&str, u16)]) {
     std::fs::write(home.join(file), yaml).unwrap();
 }
 
-async fn connect_response(listener: TcpListener, payload: &'static [u8]) {
+async fn connect_response(listener: &TcpListener, payload: &'static [u8]) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut stream = BufReader::new(stream);
     let mut line = String::new();
@@ -138,7 +139,7 @@ rules: ['MATCH,PICK']
         .await;
         assert_eq!(status, 204, "{data}");
         let ((), proxied_response) =
-            tokio::join!(connect_response(local, b"LOCAL"), forwarded_payload(mixed));
+            tokio::join!(connect_response(&local, b"LOCAL"), forwarded_payload(mixed));
         assert_eq!(proxied_response, b"LOCAL");
 
         write_provider(
@@ -160,7 +161,7 @@ rules: ['MATCH,PICK']
         .await;
         assert_eq!(status, 204, "{data}");
         let ((), proxied_response) = tokio::join!(
-            connect_response(provider, b"PROVIDER"),
+            connect_response(&provider, b"PROVIDER"),
             forwarded_payload(mixed)
         );
         assert_eq!(proxied_response, b"PROVIDER");
@@ -229,7 +230,7 @@ rules: ['MATCH,ALL']
         assert_eq!(status, 204, "{data}");
         tokio::select! {
             accepted = remote.accept() => panic!("selected the provider's duplicate: {accepted:?}"),
-            ((), payload) = async { tokio::join!(connect_response(local, b"STATIC"), forwarded_payload(mixed)) } => {
+            ((), payload) = async { tokio::join!(connect_response(&local, b"STATIC"), forwarded_payload(mixed)) } => {
                 assert_eq!(payload, b"STATIC");
             }
         }
@@ -275,4 +276,106 @@ rules: ['MATCH,PICK']
     })
     .await
     .expect("meow static-only controller timed out");
+}
+
+#[tokio::test]
+async fn inline_provider_filters_and_routes_payload() {
+    timeout(loopback::DEADLINE, async {
+        let home = tempfile::tempdir().unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::udp_port();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let embedded = format!("{{name: EMBEDDED, type: http, server: 127.0.0.1, port: {port}}}");
+        let filtered = format!("{{name: FILTERED, type: http, server: 127.0.0.1, port: {port}}}");
+        let config = |payload: &str, strict: bool| {
+            format!(
+                "external-controller: 127.0.0.1:{controller}
+mixed-port: {mixed}
+strict: {strict}
+proxy-providers:
+  feed:
+    type: inline
+    filter: '^EMBEDDED(?:-DIRECT)?$'
+{payload}
+proxy-groups:
+  - {{name: PICK, type: select, use: [feed]}}
+rules: ['MATCH,PICK']
+"
+            )
+        };
+        let yaml = config(
+            &format!("    payload: [{embedded}, {filtered}, {{name: EMBEDDED-DIRECT, type: direct}}]"),
+            true,
+        );
+        let mut meow = spawn_meow(home.path(), &yaml, controller).await;
+        let (status, provider) = api(controller, "GET", "/providers/proxies/feed", "").await;
+        assert_eq!(status, 200, "{provider}");
+        assert_eq!(provider["vehicleType"], "Inline");
+        let provider_members: Vec<_> = provider["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(provider_members, ["EMBEDDED", "EMBEDDED-DIRECT"]);
+        assert_eq!(group_members(controller, "PICK").await, provider_members);
+
+        let ((), proxied_response) = tokio::join!(
+            connect_response(&upstream, b"INLINE"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(proxied_response, b"INLINE");
+
+        let (origin, _, _, _) = loopback::echo_origins().await;
+        for member in ["EMBEDDED-DIRECT", "EMBEDDED"] {
+            let body = serde_json::json!({"name": member}).to_string();
+            let (status, data) = api(controller, "PUT", "/proxies/PICK", &body).await;
+            assert_eq!(status, 204, "{data}");
+            if member == "EMBEDDED-DIRECT" {
+                loopback::tcp_roundtrip(mixed, origin, false).await.unwrap();
+            }
+        }
+
+        let config_path = home.path().join("config.yaml");
+        let live_config = std::fs::read(&config_path).unwrap();
+        for (invalid, diagnosis) in [
+            (String::new(), "nonempty 'payload' list"),
+            ("    payload: []".into(), "nonempty 'payload' list"),
+            (format!("    payload: [{embedded}, {embedded}]"), "duplicate node"),
+            ("    payload: [{name: EMBEDDED, type: http}]".into(), "no valid nodes"),
+        ] {
+            let body = serde_json::json!({"payload": BASE64_STANDARD.encode(config(&invalid, false))})
+                .to_string();
+            let (bad_reload_status, error) = api(controller, "PUT", "/configs?force=true", &body).await;
+            assert_eq!(bad_reload_status, 400, "{invalid:?}: {error}");
+            assert!(error["message"].as_str().is_some_and(|message| message.contains(diagnosis)), "{error}");
+            assert_eq!(group_members(controller, "PICK").await, provider_members);
+            assert!(std::fs::read(&config_path).unwrap() == live_config);
+        }
+
+        let ((), response_after_failure) = tokio::join!(
+            connect_response(&upstream, b"INLINE"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(response_after_failure, b"INLINE");
+
+        let next_upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let next_port = next_upstream.local_addr().unwrap().port();
+        let replacement = config(
+            &format!("    payload: [{{name: EMBEDDED, type: http, server: 127.0.0.1, port: {next_port}}}]"),
+            true,
+        );
+        let body = serde_json::json!({"payload": BASE64_STANDARD.encode(replacement)}).to_string();
+        let (status, data) = api(controller, "PUT", "/configs?force=true", &body).await;
+        assert_eq!(status, 204, "{data}");
+        let ((), response_after_commit) = tokio::join!(
+            connect_response(&next_upstream, b"UPDATED"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(response_after_commit, b"UPDATED");
+        meow.kill().await.unwrap();
+    })
+    .await
+    .expect("inline provider acceptance timed out");
 }

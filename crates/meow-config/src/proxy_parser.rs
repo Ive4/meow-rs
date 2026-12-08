@@ -131,7 +131,7 @@ impl WrappedProxy {
         }
     }
 
-    fn with_declared_name(mut self, name: &str) -> Self {
+    pub(super) fn with_declared_name(mut self, name: &str) -> Self {
         self.declared_name = Some(SmolStr::new(name));
         self
     }
@@ -1087,7 +1087,7 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     provider: Option<&str>,
     effective_dialer: Option<&str>,
-) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+) -> std::result::Result<WrappedProxy, StaticProxyError> {
     #[cfg(feature = "ssh")]
     if node_has_ssh_key_path(config) {
         return Err(StaticProxyError::invalid(
@@ -1105,14 +1105,14 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
         )));
     }
     let adapter = parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
-    Ok(Arc::new(adapter.with_app_route_source(
+    Ok(adapter.with_app_route_source(
         config,
         ipv6,
         provider,
         dialer.as_ref(),
         effective_dialer.or_else(|| dialer.named_target().map(DialerTarget::name)),
         global_client_fingerprint,
-    )))
+    ))
 }
 
 /// String-error form of the typed provider-node parser, kept for callers
@@ -1135,6 +1135,7 @@ pub fn parse_proxy_provider_node_with_fp(
         None,
         None,
     )
+    .map(|proxy| Arc::new(proxy) as Arc<dyn Proxy>)
     .map_err(StaticProxyError::into_message)
 }
 
@@ -10279,6 +10280,7 @@ tls: true
         std::fs::write(path, entries).unwrap();
         let raw = crate::raw::RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             age_secret_key: None,
             url: None,
             path: Some(path.to_str().unwrap().to_string()),
