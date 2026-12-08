@@ -2,6 +2,9 @@
 members = ["profile-codec"]
 resolver = "2"
 
+[patch.crates-io]
+mio = { path = "../../vendor/mio" }
+
 [package]
 name = "flclash-core"
 version = "0.1.0"
@@ -30,6 +33,8 @@ meow-proxy = { path = "../../crates/meow-proxy", default-features = false }
 meow-listener = { path = "../../crates/meow-listener", features = ["listener-tproxy", "listener-shadowsocks"] }
 meow-lwip = { path = "../../crates/meow-lwip" }
 tokio = { version = "1", features = ["full"] }
+# Enable Mio's resource warnings for executables and mobile libraries.
+mio = { version = "=1.2.4", features = ["log"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

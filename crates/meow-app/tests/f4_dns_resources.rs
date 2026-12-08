@@ -330,6 +330,133 @@ async fn query_controller(controller: u16, name: &str, kind: &str) -> (u16, Valu
     (status, serde_json::from_str(&body).unwrap())
 }
 
+async fn forward_through_node(mixed: u16, node: &TcpListener) -> String {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
+    let (resolved, ()) = tokio::join!(
+        async {
+            let (mut socket, reply) = loopback::socks_request(mixed, 1, target).await;
+            assert_eq!(reply[1], 0, "{reply:?}");
+            socket.write_all(b"ping").await.unwrap();
+            let mut resolved = String::new();
+            socket.read_to_string(&mut resolved).await.unwrap();
+            resolved
+        },
+        async {
+            let (socket, _) = node.accept().await.unwrap();
+            let resolved = socket.local_addr().unwrap().ip().to_string();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("CONNECT {target} HTTP/1.1\r\n"));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut probe = [0; 4];
+            socket.read_exact(&mut probe).await.unwrap();
+            assert_eq!(&probe, b"ping");
+            socket.write_all(resolved.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    );
+    resolved
+}
+
+#[tokio::test]
+async fn node_dns_direct_tag_rejects_hostname_reentry_and_uses_literal() {
+    timeout(Duration::from_secs(20), async {
+        let home = tempfile::tempdir().unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::tcp_port();
+        let first_ip = Ipv4Addr::new(127, 0, 0, 42);
+        let next_ip = Ipv4Addr::new(127, 0, 0, 43);
+        let first_node = TcpListener::bind((first_ip, 0)).await.unwrap();
+        let node_port = first_node.local_addr().unwrap().port();
+        let next_node = TcpListener::bind((next_ip, node_port)).await.unwrap();
+        let (first_dns, first_requests) = wire_dns_origin(first_ip).await;
+        let (next_dns, next_requests) = wire_dns_origin(next_ip).await;
+        let (fallback_dns, fallback_requests) = wire_dns_origin(REAL_V4).await;
+        let config = |upstream: &str| {
+            json!({
+                "external-controller": format!("127.0.0.1:{controller}"),
+                "mixed-port": mixed,
+                "ipv6": false,
+                "dns": {
+                    "enable": true,
+                    "use-system-hosts": false,
+                    "nameserver": [fallback_dns.to_string()],
+                    "proxy-server-nameserver": [fallback_dns.to_string()],
+                    "proxy-server-nameserver-policy": {"node.example.test": upstream},
+                    "nameserver-policy-exclusive": true,
+                },
+                "proxies": [
+                    {"name": "NODE", "type": "direct"},
+                    {"name": "UPSTREAM", "type": "http", "server": "node.example.test", "port": node_port},
+                ],
+                "rules": ["MATCH,UPSTREAM"],
+            })
+        };
+        let invalid = config(&format!("udp://dns.example.test:{}#NODE", first_dns.port()));
+        let path = home.path().join("config.yaml");
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command
+                .arg("-d")
+                .arg(home.path())
+                .arg("-f")
+                .arg(&path)
+                .arg("--managed-desktop")
+                .env("MEOW_RUNTIME_DIR", home.path().join("runtime"))
+                .kill_on_drop(true);
+            command
+        };
+        std::fs::write(&path, invalid.to_string()).unwrap();
+        let rejected = command().arg("-t").output().await.unwrap();
+        assert!(!rejected.status.success(), "hostname upstream was accepted");
+        let error = [rejected.stdout, rejected.stderr].concat();
+        let error = String::from_utf8_lossy(&error);
+        assert!(error.contains("literal") && error.contains("NODE"), "{error}");
+        assert_eq!(first_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(fallback_requests.load(Ordering::Relaxed), 0);
+
+        let valid = config(&format!("udp://{first_dns}#NODE"));
+        std::fs::write(&path, valid.to_string()).unwrap();
+        let accepted = command().arg("-t").output().await.unwrap();
+        let logs = [accepted.stdout, accepted.stderr].concat();
+        assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&logs));
+        let mut core = loopback::spawn_command(command(), home.path(), controller).await;
+        assert_eq!(forward_through_node(mixed, &first_node).await, first_ip.to_string());
+        assert_eq!(first_requests.load(Ordering::Relaxed), 1);
+
+        let (status, error) = replace_config(controller, &invalid).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error.contains("literal") && error.contains("NODE"), "{error}");
+        assert_eq!(forward_through_node(mixed, &first_node).await, first_ip.to_string());
+        assert_eq!(first_requests.load(Ordering::Relaxed), 1);
+
+        let replacement = config(&format!("udp://{next_dns}#NODE"));
+        let (status, error) = replace_config(controller, &replacement).await;
+        assert_eq!(status, 204, "{error}");
+        assert_eq!(forward_through_node(mixed, &next_node).await, next_ip.to_string());
+        assert_eq!(next_requests.load(Ordering::Relaxed), 1);
+
+        let (status, error) = replace_config(controller, &valid).await;
+        assert_eq!(status, 204, "{error}");
+        assert_eq!(forward_through_node(mixed, &first_node).await, first_ip.to_string());
+        assert_eq!(first_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(fallback_requests.load(Ordering::Relaxed), 0);
+        core.kill().await.unwrap();
+    })
+    .await
+    .expect("node DNS policy verification timed out");
+}
+
 #[tokio::test]
 async fn dns_query_reports_wire_rcode_ttl_and_sections_for_address_records() {
     timeout(Duration::from_secs(40), async {

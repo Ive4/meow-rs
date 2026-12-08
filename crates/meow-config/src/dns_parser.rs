@@ -1128,8 +1128,8 @@ pub(crate) fn validate_node_policy_sources(raw: &RawConfig) -> anyhow::Result<()
     Ok(())
 }
 
-/// New node policies fail closed on a proxy whose endpoint resolution can
-/// re-enter this very resolver. Keep the legacy base-list warning unchanged.
+/// A node policy may use a proxy only if its dial can begin without the node
+/// resolver. For DIRECT the endpoint is the nameserver itself.
 fn validate_node_policy_proxy_tags(
     map: &crate::raw::RawNameserverPolicy,
     registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
@@ -1156,8 +1156,31 @@ fn validate_node_policy_proxy_tags(
                                 })
                                 .is_some()
                         });
-                anyhow::ensure!(is_ip_literal_addr(proxy.addr()) && !chained,
-                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node or an untagged nameserver (hostname nodes and groups can re-enter the node resolver)");
+                let literal_endpoint = if proxy.adapter_type() == meow_common::AdapterType::Direct {
+                    matches!(
+                        &entry.url,
+                        NameServerUrl::Udp {
+                            addr: HostOrIp::Ip(_),
+                            ..
+                        } | NameServerUrl::Tcp {
+                            addr: HostOrIp::Ip(_),
+                            ..
+                        } | NameServerUrl::Tls {
+                            addr: HostOrIp::Ip(_),
+                            ..
+                        } | NameServerUrl::Https {
+                            addr: HostOrIp::Ip(_),
+                            ..
+                        } | NameServerUrl::Quic {
+                            addr: HostOrIp::Ip(_),
+                            ..
+                        }
+                    )
+                } else {
+                    is_ip_literal_addr(proxy.addr())
+                };
+                anyhow::ensure!(literal_endpoint && !chained,
+                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node, a literal nameserver through unchained DIRECT, or an untagged nameserver (hostname resolution and groups can re-enter the node resolver)");
             }
         }
     }
@@ -4456,7 +4479,7 @@ mod tests {
             &self.health
         }
         fn adapter_type(&self) -> meow_common::AdapterType {
-            meow_common::AdapterType::Direct
+            meow_common::AdapterType::Socks5
         }
         fn addr(&self) -> &str {
             &self.addr
@@ -5727,6 +5750,41 @@ dns:
             .err()
             .expect("self-dependent node policy must be rejected");
         assert!(error.to_string().contains("proxy-server-nameserver-policy"));
+    }
+
+    #[tokio::test]
+    async fn node_policy_direct_tag_requires_a_literal_dns_endpoint() {
+        let config = |upstream: &str| {
+            serde_saphyr::from_str(&format!(
+                r#"
+proxies:
+  - {{name: NODE, type: direct, interface-name: lo, routing-mark: 42}}
+dns:
+  enable: true
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+  proxy-server-nameserver-policy:
+    node.test: '{upstream}'
+"#
+            ))
+            .unwrap()
+        };
+        for upstream in ["tcp://[2001:db8::53]:53#NODE", "udp://192.0.2.53:53#DIRECT"] {
+            let parsed = crate::build_config(config(upstream), None).await.unwrap();
+            let resolver = parsed.dns.proxy_resolver.unwrap();
+            let policy = resolver.nameserver_policy().unwrap();
+            assert!(policy.lookup("node.test").unwrap().nameservers[0].is_proxied());
+        }
+        for upstream in ["tcp://dns.example.test#NODE", "rcode://success#NODE"] {
+            let error = crate::build_config(config(upstream), None)
+                .await
+                .err()
+                .expect("direct tags require a literal network endpoint");
+            assert!(
+                error.to_string().contains("independent bootstrap"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

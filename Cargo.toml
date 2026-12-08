@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["integrations/flclash"]
+exclude = ["integrations/flclash", "vendor/mio"]
 members = [
     "crates/meow-common",
     "crates/meow-trie",
@@ -20,6 +20,10 @@ members = [
     "crates/meow-bench",
     "crates/meow-cli",
 ]
+
+[patch.crates-io]
+# Handle transient I/O polling errors before they reach Tokio's driver.
+mio = { path = "vendor/mio" }
 
 [profile.release]
 lto = true

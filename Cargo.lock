@@ -3049,6 +3049,7 @@ dependencies = [
  "meow-trie",
  "meow-tunnel",
  "mimalloc",
+ "mio",
  "parking_lot",
  "rcgen 0.13.2",
  "same-file",
@@ -3549,8 +3550,6 @@ checksum = "c505b3e17ed6b70a7ed2e67fbb2c560ee327353556120d6e72f5232b6880d536"
 [[package]]
 name = "mio"
 version = "1.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
  "log",

@@ -176,7 +176,7 @@ required-features = ["vless", "mux", "listener-mixed"]
 # required here to forward protocol features (`ss`, `trojan`, `vless`, etc.)
 # to the proxy crate via the [features] table's `meow-proxy/<feat>` entries.
 [package.metadata.cargo-machete]
-ignored = ["meow-proxy"]
+ignored = ["meow-proxy", "mio"]
 
 [dependencies]
 meow-common = { workspace = true }
@@ -193,6 +193,8 @@ meow-proxy = { workspace = true, default-features = false }
 base64 = { workspace = true }
 age = { version = "0.13", default-features = false, features = ["armor", "legacy-decrypt"], optional = true }
 tokio = { workspace = true }
+# Enable Mio's resource warnings for all Core builds.
+mio = { version = "=1.2.4", features = ["log"] }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-log = { workspace = true }
