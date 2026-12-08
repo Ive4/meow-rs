@@ -35,13 +35,20 @@ pub struct OwnerRequest {
 #[derive(Default)]
 struct OwnerState {
     next: u32,
-    pending: HashMap<u32, oneshot::Sender<crate::mobile_tun::Owner>>,
+    pending: HashMap<u32, PendingReply>,
     queue: VecDeque<OwnerRequest>,
+}
+
+struct PendingReply {
+    sender: oneshot::Sender<crate::mobile_tun::Owner>,
+    deadline: tokio::time::Instant,
 }
 
 #[derive(Default)]
 pub struct OwnerBroker {
     state: Mutex<OwnerState>,
+    tcp_only: bool,
+    closed: AtomicBool,
 }
 
 struct PendingOwner<'a> {
@@ -57,19 +64,42 @@ impl Drop for PendingOwner<'_> {
 }
 
 impl OwnerBroker {
+    fn h2() -> Self {
+        Self {
+            tcp_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn take(&self) -> Vec<OwnerRequest> {
         let mut state = self.state.lock();
-        let requests = state.queue.drain(..).collect::<Vec<_>>();
+        if self.closed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let requests = std::mem::take(&mut state.queue);
+        let time = tokio::time::Instant::now();
         requests
             .into_iter()
-            .filter(|request| state.pending.contains_key(&request.id))
+            .filter(|request| {
+                state
+                    .pending
+                    .get(&request.id)
+                    .is_some_and(|reply| time < reply.deadline)
+            })
             .collect()
     }
 
     pub fn answer(&self, id: u32, uid: i32, bundle: String) {
-        if let Some(sender) = self.state.lock().pending.remove(&id) {
-            if uid >= 0 {
-                let _ = sender.send(crate::mobile_tun::Owner {
+        let mut state = self.state.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(reply) = state.pending.remove(&id) {
+            if uid >= 0
+                && tokio::time::Instant::now() < reply.deadline
+                && (!self.tcp_only || !bundle.is_empty())
+            {
+                let _ = reply.sender.send(crate::mobile_tun::Owner {
                     uid: uid as u32,
                     package: bundle,
                 });
@@ -83,18 +113,33 @@ impl OwnerBroker {
         state.queue.clear();
     }
 
+    fn close(&self) {
+        let mut state = self.state.lock();
+        self.closed.store(true, Ordering::Release);
+        state.pending.clear();
+        state.queue.clear();
+    }
+
     pub async fn lookup(
         &self,
         protocol: u8,
         source: SocketAddr,
         target: SocketAddr,
     ) -> Option<crate::mobile_tun::Owner> {
-        if !matches!(protocol, 6 | 17) || source.port() == 0 || target.port() == 0 {
+        if !matches!(protocol, 6 | 17)
+            || source.port() == 0
+            || target.port() == 0
+            || (self.tcp_only && (protocol != 6 || source.is_ipv4() != target.is_ipv4()))
+        {
             return None;
         }
+        let deadline = tokio::time::Instant::now() + OWNER_TIMEOUT;
         let (pending, receiver) = {
             let mut state = self.state.lock();
-            if state.pending.len() >= OWNER_LIMIT || state.queue.len() >= OWNER_LIMIT {
+            if self.closed.load(Ordering::Acquire)
+                || state.pending.len() >= OWNER_LIMIT
+                || state.queue.len() >= OWNER_LIMIT
+            {
                 return None;
             }
             loop {
@@ -105,7 +150,7 @@ impl OwnerBroker {
             }
             let id = state.next;
             let (sender, receiver) = oneshot::channel();
-            state.pending.insert(id, sender);
+            state.pending.insert(id, PendingReply { sender, deadline });
             state.queue.push_back(OwnerRequest {
                 id,
                 protocol: if protocol == 6 { "tcp" } else { "udp" }.into(),
@@ -114,7 +159,7 @@ impl OwnerBroker {
             });
             (PendingOwner { broker: self, id }, receiver)
         };
-        let result = tokio::time::timeout(OWNER_TIMEOUT, receiver)
+        let result = tokio::time::timeout_at(deadline, receiver)
             .await
             .ok()
             .and_then(std::result::Result::ok);
@@ -196,6 +241,7 @@ impl RunSettings {
 
 struct Controller {
     h1: bool,
+    h2_owners: Mutex<Option<(String, Arc<OwnerBroker>)>>,
     cancel: CancellationToken,
     connected: AtomicBool,
     lightweight: AtomicBool,
@@ -206,6 +252,21 @@ struct Controller {
 }
 
 impl Controller {
+    fn owner_broker(&self, generation: &str) -> Option<Arc<OwnerBroker>> {
+        if self.cancel.is_cancelled() || !self.connected.load(Ordering::Acquire) {
+            return None;
+        }
+        let owners = self.h2_owners.lock();
+        let (current, broker) = owners.as_ref()?;
+        (current == generation && !broker.closed.load(Ordering::Acquire)).then(|| broker.clone())
+    }
+
+    fn close_owners(&self) {
+        if let Some((_, broker)) = self.h2_owners.lock().as_ref() {
+            broker.close();
+        }
+    }
+
     fn metadata_path(&self) -> Option<PathBuf> {
         if self.control.is_empty() {
             return None;
@@ -317,6 +378,7 @@ async fn run_with_startup_check(raw: &str, cancelled: Option<impl FnOnce() -> bo
     }
     let controller = Arc::new(Controller {
         h1,
+        h2_owners: Mutex::new(None),
         cancel: CancellationToken::new(),
         connected: AtomicBool::new(false),
         lightweight: AtomicBool::new(false),
@@ -346,6 +408,7 @@ async fn run_with_startup_check(raw: &str, cancelled: Option<impl FnOnce() -> bo
     let result = run_controller(controller.clone(), listener, endpoint).await;
     controller.connected.store(false, Ordering::Release);
     controller.cancel.cancel();
+    controller.close_owners();
     #[cfg(unix)]
     {
         let _ = crate::mobile_tun::stop().await;
@@ -453,10 +516,15 @@ pub fn h1_owners() -> Arc<dyn crate::mobile_tun::OwnerResolver> {
 }
 
 pub async fn start_tun(fd: i32, raw: &str) -> Result<()> {
-    start_tun_with_session(fd, raw, false).await
+    start_tun_with_session(fd, raw, false, None).await
 }
 
-async fn start_tun_with_session(fd: i32, raw: &str, h1: bool) -> Result<()> {
+async fn start_tun_with_session(
+    fd: i32,
+    raw: &str,
+    h1: bool,
+    generation: Option<&str>,
+) -> Result<()> {
     let controller = CONTROLLER.read().clone().context("Core is not running")?;
     if controller.cancel.is_cancelled() || !controller.connected.load(Ordering::Acquire) {
         bail!("Core is not connected");
@@ -473,14 +541,43 @@ async fn start_tun_with_session(fd: i32, raw: &str, h1: bool) -> Result<()> {
         if controller.cancel.is_cancelled() || !controller.connected.load(Ordering::Acquire) {
             bail!("Core is not connected");
         }
-        let owners = if h1 { h1_owners() } else { OWNERS.clone() };
-        core.attach_mobile_tunnel(fd, options, owners).await?;
+        let scoped = if let Some(generation) = generation {
+            let mut scoped = controller.h2_owners.lock();
+            if scoped.is_some() {
+                bail!("Application owners already attached");
+            }
+            let broker = Arc::new(OwnerBroker::h2());
+            *scoped = Some((generation.to_owned(), broker.clone()));
+            Some(broker)
+        } else {
+            None
+        };
+        let owners: Arc<dyn crate::mobile_tun::OwnerResolver> = if let Some(broker) = &scoped {
+            broker.clone()
+        } else if h1 {
+            h1_owners()
+        } else {
+            OWNERS.clone()
+        };
+        if let Err(error) = core.attach_mobile_tunnel(fd, options, owners).await {
+            if let Some(broker) = scoped {
+                broker.close();
+            }
+            return Err(error.into());
+        }
+        if let Some(broker) = scoped {
+            if broker.closed.load(Ordering::Acquire) || controller.cancel.is_cancelled() {
+                broker.close();
+                crate::mobile_tun::stop().await?;
+                bail!("Application owners stopped before activation");
+            }
+        }
         crate::shared_core().route_changed(false);
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        let _ = (fd, options);
+        let _ = (fd, options, generation);
         bail!("fd-driven TUN requires Unix");
     }
 }
@@ -569,8 +666,63 @@ pub unsafe extern "C" fn FlClashStartTunH1(fd: c_int, settings: *const c_char) -
     ffi_result(|| {
         // SAFETY: The caller keeps the input string and borrowed descriptor live.
         let settings = unsafe { input(settings)? };
-        crate::runtime().block_on(start_tun_with_session(fd, settings, true))
+        crate::runtime().block_on(start_tun_with_session(fd, settings, true, None))
     })
+}
+
+/// # Safety
+/// The descriptor must be live and borrowed. Both strings must be live UTF-8
+/// and NUL-terminated for this call. The generation is copied by Meow.
+#[no_mangle]
+pub unsafe extern "C" fn FlClashStartTunH2(
+    fd: c_int,
+    settings: *const c_char,
+    generation: *const c_char,
+) -> *mut c_char {
+    ffi_result(|| {
+        let settings = unsafe { input(settings)? };
+        let generation = unsafe { input(generation)? };
+        if generation.len() != 32 || !generation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("Invalid VPN generation");
+        }
+        crate::runtime().block_on(start_tun_with_session(fd, settings, true, Some(generation)))
+    })
+}
+
+/// # Safety
+/// The generation must be live UTF-8 and NUL-terminated. The result is owned
+/// by the caller and must be released through FlClashFree.
+#[no_mangle]
+pub unsafe extern "C" fn FlClashTakeOwnersH2(generation: *const c_char) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        let requests = unsafe { input(generation) }
+            .ok()
+            .and_then(|generation| CONTROLLER.read().as_ref()?.owner_broker(generation))
+            .map_or_else(Vec::new, |broker| broker.take());
+        string_result(serde_json::to_string(&requests).unwrap_or_else(|_| "[]".into()))
+    })
+    .unwrap_or_else(|_| string_result("[]"))
+}
+
+/// # Safety
+/// Both strings must be live UTF-8 and NUL-terminated for this call.
+/// A negative UID represents an unknown owner.
+#[no_mangle]
+pub unsafe extern "C" fn FlClashResolveOwnerH2(
+    generation: *const c_char,
+    id: c_uint,
+    uid: c_int,
+    bundle: *const c_char,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        let Some(broker) = unsafe { input(generation) }
+            .ok()
+            .and_then(|generation| CONTROLLER.read().as_ref()?.owner_broker(generation))
+        else {
+            return;
+        };
+        broker.answer(id, uid, unsafe { input(bundle) }.unwrap_or("").into());
+    });
 }
 
 #[no_mangle]
@@ -592,6 +744,9 @@ pub extern "C" fn FlClashTunActiveH1() -> c_int {
 #[no_mangle]
 pub extern "C" fn FlClashStopTun() {
     let error = ffi_result(|| {
+        if let Some(controller) = CONTROLLER.read().as_ref() {
+            controller.close_owners();
+        }
         #[cfg(unix)]
         crate::runtime().block_on(crate::mobile_tun::stop())?;
         OWNERS.clear();
@@ -642,4 +797,137 @@ pub extern "C" fn FlClashTakeOwners() -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn FlClashResolveOwner(id: c_uint, uid: c_int, bundle: *const c_char) {
     let _ = std::panic::catch_unwind(|| OWNERS.answer(id, uid, input(bundle).unwrap_or("").into()));
+}
+
+#[cfg(test)]
+mod h2_tests {
+    use super::*;
+    use crate::mobile_tun::{metadata, OwnerResolver};
+    use meow_common::{DnsMode, Network, ProcessLookupMode, TunnelMode};
+
+    #[tokio::test]
+    async fn harmony_owner_rejects_stale_identity() {
+        let broker = Arc::new(OwnerBroker::h2());
+        let local = "[fd00::1]:42000".parse().unwrap();
+        let remote = "[fd00::2]:443".parse().unwrap();
+        let waiting = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(
+                async move { metadata(Network::Tcp, local, remote, broker.as_ref()).await },
+            )
+        };
+        tokio::task::yield_now().await;
+        let requests = broker.take();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.local, "[fd00::1]:42000");
+        assert_eq!(request.remote, "[fd00::2]:443");
+        broker.answer(request.id, 42, "test.bundle".into());
+        let result = waiting.await.unwrap();
+        assert_eq!(result.uid, Some(42));
+        assert_eq!(result.process.as_str(), "test.bundle");
+        assert!(broker.resolve(17, local, remote).await.is_none());
+        assert!(broker.take().is_empty());
+        let waiting = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move { broker.resolve(6, local, remote).await })
+        };
+        tokio::task::yield_now().await;
+        let old = broker.take().pop().unwrap();
+        assert!(waiting.await.unwrap().is_none());
+        broker.answer(old.id, 42, "test.stale".into());
+        assert!(broker.take().is_empty());
+    }
+    #[tokio::test]
+    async fn harmony_application_outbound_preserves_policy() {
+        crate::mobile::prepare();
+        let mut resolver = meow_dns::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::FakeIp,
+            Default::default(),
+            false,
+            true,
+        );
+        let pool = Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(meow_dns::fakeip::MemoryStore::new(16)),
+            )
+            .unwrap(),
+        );
+        let original = SocketAddr::new(pool.lookup("fixture.invalid"), 443);
+        resolver.set_fakeip_v4(pool);
+        let tunnel = meow_tunnel::Tunnel::new(Arc::new(resolver));
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        let config = meow_config::parse_raw_yaml(
+            r#"
+proxies:
+  - {name: Node, type: socks5, server: 192.0.2.5, port: 1080}
+  - {name: Other, type: socks5, server: 192.0.2.6, port: 1080}
+proxy-groups:
+  - {name: Group, type: select, proxies: [Other]}
+  - {name: generated-node, type: select, hidden: true, empty-fallback: REJECT, proxies: [Node]}
+  - {name: generated-group, type: select, hidden: true, empty-fallback: PASS, proxies: [Group]}
+rules:
+  - 'AND,((IN-TYPE,TUN),(NETWORK,tcp),(PROCESS-NAME-REGEX,(?-i:^test\.node$))),generated-node'
+  - 'AND,((IN-TYPE,TUN),(NETWORK,tcp),(PROCESS-NAME-REGEX,(?-i:^test\.node$))),REJECT'
+  - 'AND,((IN-TYPE,TUN),(NETWORK,tcp),(PROCESS-NAME-REGEX,(?-i:^test\.group$))),generated-group'
+  - 'AND,((IN-TYPE,TUN),(NETWORK,tcp),(PROCESS-NAME-REGEX,(?-i:^test\.group$))),REJECT'
+  - 'AND,((IN-TYPE,TUN),(NETWORK,tcp),(PROCESS-NAME-REGEX,(?-i:^test\.missing$))),REJECT'
+  - 'DOMAIN,fixture.invalid,DIRECT'
+  - MATCH,REJECT
+"#,
+        )
+        .unwrap();
+        let state = meow_config::rebuild_from_raw(&config).unwrap();
+        tunnel.update_routing(
+            state.proxies,
+            state.rules,
+            state.sub_rules,
+            state.dialer_registry,
+        );
+        let local = "192.0.2.3:55001".parse().unwrap();
+        let broker = Arc::new(OwnerBroker::h2());
+        for (network, bundle, expected) in [
+            (Network::Tcp, "test.node", "Node"),
+            (Network::Tcp, "test.group", "Other"),
+            (Network::Tcp, "test.missing", "REJECT"),
+            (Network::Tcp, "", "DIRECT"),
+            (Network::Tcp, "test.NODE", "DIRECT"),
+            (Network::Udp, "test.node", "DIRECT"),
+        ] {
+            let result = {
+                let broker = broker.clone();
+                tokio::spawn(
+                    async move { metadata(network, local, original, broker.as_ref()).await },
+                )
+            };
+            tokio::task::yield_now().await;
+            if network == Network::Tcp {
+                let request = broker.take().pop().unwrap();
+                assert_eq!(request.remote, original.to_string());
+                assert_eq!(request.local, "192.0.2.3:55001");
+                broker.answer(request.id, 42, bundle.into());
+            } else {
+                assert!(broker.take().is_empty());
+            }
+            let mut flow = result.await.unwrap();
+            assert_eq!(flow.dst_ip, Some(original.ip()));
+            let preview = tunnel.inner().preview_route(flow.clone()).await.unwrap();
+            let outbound = preview
+                .outbound
+                .as_deref()
+                .unwrap_or(preview.policy.as_str());
+            assert_eq!(outbound, expected, "{network:?} {bundle}");
+            assert_ne!(
+                tunnel.inner().pre_handle_metadata(&mut flow),
+                meow_tunnel::PreHandleVerdict::Drop
+            );
+            let route = tunnel.inner().resolve_proxy_flow(&mut flow).await.unwrap();
+            assert_eq!(route.adapter.name(), preview.policy.as_str());
+            assert_eq!(flow.host.as_str(), "fixture.invalid");
+        }
+    }
 }
