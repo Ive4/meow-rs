@@ -1,6 +1,7 @@
 use super::{Client, H2Connector, IoStream, Options, StreamConnector};
 use async_trait::async_trait;
 use bytes::Bytes;
+use meow_common::ProxyPacketConn;
 use std::{
     io,
     net::SocketAddr,
@@ -11,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 /// Build a client whose pooled connections are mock HTTP/2 peers.
 fn client(mock: Arc<Mock>, options: Options) -> io::Result<Client> {
@@ -32,6 +34,14 @@ struct Mock {
     maximum_udp_reply: bool,
     zero_udp_destination: bool,
     peer_stream_limit: Option<u32>,
+    hold_udp: Option<Arc<HeldUdp>>,
+}
+
+#[derive(Default)]
+struct HeldUdp {
+    received: Notify,
+    release: Notify,
+    datagrams: AtomicUsize,
 }
 #[async_trait]
 impl StreamConnector for Mock {
@@ -46,11 +56,15 @@ impl StreamConnector for Mock {
         let maximum_udp_reply = self.maximum_udp_reply;
         let zero_udp_destination = self.zero_udp_destination;
         let peer_stream_limit = self.peer_stream_limit;
+        let held_udp = self.hold_udp.as_ref().map(Arc::clone);
         let captured = Arc::clone(&self.captured);
         tokio::spawn(async move {
             let mut builder = h2::server::Builder::new();
             if let Some(limit) = peer_stream_limit {
                 builder.max_concurrent_streams(limit);
+            }
+            if held_udp.is_some() {
+                builder.initial_window_size(64);
             }
             let mut server = builder.handshake(peer).await.unwrap();
             while let Some(Ok((request, mut response))) = server.accept().await {
@@ -104,6 +118,11 @@ impl StreamConnector for Mock {
                 if goaway && authority == "drain.test:443" {
                     server.graceful_shutdown();
                 }
+                let mut hold = held_udp
+                    .as_ref()
+                    .filter(|_| authority == "_udp2")
+                    .map(Arc::clone);
+                let held_udp = hold.as_ref().map(Arc::clone);
                 tokio::spawn(async move {
                     if reject || refused || authority == "_check" {
                         return;
@@ -137,6 +156,10 @@ impl StreamConnector for Mock {
                     let mut pending = Vec::new();
                     let mut special_reply_sent = false;
                     while let Some(Ok(data)) = recv.data().await {
+                        if let Some(held) = hold.take() {
+                            held.received.notify_one();
+                            held.release.notified().await;
+                        }
                         recv.flow_control().release_capacity(data.len()).unwrap();
                         if authority == "_udp2" {
                             pending.extend_from_slice(&data);
@@ -145,6 +168,9 @@ impl StreamConnector for Mock {
                                     u32::from_be_bytes(pending[..4].try_into().unwrap()) as usize;
                                 if pending.len() < length + 4 {
                                     break;
+                                }
+                                if let Some(held) = &held_udp {
+                                    held.datagrams.fetch_add(1, Ordering::Relaxed);
                                 }
                                 let body = &pending[4..4 + length];
                                 let app_len = body[36] as usize;
@@ -945,6 +971,77 @@ async fn retirement_udp_echo(association: &super::UdpAssociation) {
         .unwrap();
     assert_eq!(from, target);
     assert_eq!(&bytes[..n], b"alive");
+}
+
+#[tokio::test]
+async fn udp_writes_quiesced_fences_only_the_closed_trusttunnel_association() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let held = Arc::new(HeldUdp::default());
+        let mock = Arc::new(Mock {
+            hold_udp: Some(Arc::clone(&held)),
+            ..Default::default()
+        });
+        let client = client(Arc::clone(&mock), retirement_options()).unwrap();
+        let closed = super::super::PacketConn(client.udp().await.unwrap());
+        let sibling = client.udp().await.unwrap();
+        let target = "192.0.2.1:53".parse().unwrap();
+        assert_eq!(closed.write_packet(&[42; 128], &target).await.unwrap(), 128);
+        held.received.notified().await; // The writer has sent a partial frame.
+        assert_eq!(closed.write_packet(b"discard", &target).await.unwrap(), 7);
+        closed.close().unwrap();
+        let mut settle = std::pin::pin!(closed.writes_quiesced());
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(settle.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(
+            pending,
+            "TrustTunnel closed while the writer held an accepted datagram"
+        );
+        assert!(closed.write_packet(b"late", &target).await.is_err());
+        held.release.notify_one();
+        settle.await;
+        retirement_udp_echo(&sibling).await;
+        assert_eq!(held.datagrams.load(Ordering::Relaxed), 2);
+        assert_eq!(mock.connections.load(Ordering::Relaxed), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn private_first_trusttunnel_mux_keeps_shared_reader_diagnostics() {
+    let mock = Arc::new(Mock {
+        zero_udp_destination: true,
+        ..Default::default()
+    });
+    let client = client(mock, retirement_options()).unwrap();
+    let logs = crate::capture_test_logs(async {
+        let private = meow_common::flow_diagnostics::private_routing(client.udp())
+            .await
+            .unwrap();
+        let ordinary = client.udp().await.unwrap();
+        let session = Arc::clone(&super::lock(&client.0.sessions)[0]);
+        let mux = Arc::clone(session.udp.lock().await.as_ref().unwrap());
+        private
+            .send_to(b"unmatched", "192.0.2.21:53".parse().unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while mux.dropped_unmatched.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        retirement_udp_echo(&ordinary).await;
+    })
+    .await;
+    assert!(
+        logs.contains("TrustTunnel UDP reply has no matching association"),
+        "{logs}"
+    );
+    assert!(!logs.contains("192.0.2.21"), "{logs}");
 }
 
 fn retirement_options() -> Options {

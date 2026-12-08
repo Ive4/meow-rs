@@ -88,6 +88,10 @@ impl Relay {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for Relay {
+    fn supports_write_quiescence(&self) -> bool {
+        false
+    }
+
     async fn read_packet(&self, output: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut read = self.read.lock().await;
         let packet = tokio::select! {

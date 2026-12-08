@@ -36,6 +36,7 @@ pub mod controller_file;
 pub mod dial;
 pub mod dns_mode;
 pub mod error;
+pub mod flow_diagnostics;
 pub mod fs_util;
 pub mod home_dir;
 pub mod http_action;

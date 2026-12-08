@@ -33,6 +33,46 @@ pub(crate) mod tasked_duplex;
 pub mod transport_chain;
 #[cfg(feature = "trusttunnel")]
 pub mod trusttunnel;
+
+#[cfg(all(
+    test,
+    any(
+        feature = "trusttunnel",
+        all(feature = "mux", feature = "vless-vision")
+    )
+))]
+async fn capture_test_logs(future: impl std::future::Future<Output = ()>) -> String {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Buffer::default();
+    let output = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || output.clone())
+        .finish();
+    future.with_subscriber(subscriber).await;
+    let bytes = buffer.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
 pub mod unavailable;
 
 // Windows `libc` errno constants belong to the MSVC CRT, while socket

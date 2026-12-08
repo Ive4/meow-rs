@@ -1,5 +1,6 @@
 use super::{lock, TunnelStream};
 use bytes::{BufMut, Bytes, BytesMut};
+use meow_common::{flow_diagnostics::shared_dispatch, WritePermit, WriteTracker};
 use std::{
     collections::HashMap,
     io,
@@ -27,10 +28,16 @@ struct Packet {
     _budget: OwnedSemaphorePermit,
 }
 
+struct Outbound {
+    bytes: Bytes,
+    closed: CancellationToken,
+    _write: WritePermit,
+}
+
 pub(crate) struct Mux {
     cancel: CancellationToken,
     retiring: CancellationToken,
-    send: mpsc::Sender<Bytes>,
+    send: mpsc::Sender<Outbound>,
     peers: Mutex<HashMap<SocketAddr, mpsc::Sender<Packet>>>,
     next_port: AtomicU16,
     pub(super) budget: Arc<Semaphore>,
@@ -45,7 +52,7 @@ impl Mux {
         parent: &CancellationToken,
         retiring: &CancellationToken,
     ) -> Arc<Self> {
-        let (send, mut queue) = mpsc::channel::<Bytes>(32);
+        let (send, mut queue) = mpsc::channel::<Outbound>(32);
         let mux = Arc::new(Self {
             cancel: parent.child_token(),
             retiring: retiring.clone(),
@@ -61,6 +68,7 @@ impl Mux {
         let cancel = mux.cancel.clone();
         let retiring = retiring.clone();
         let weak = Arc::downgrade(&mux);
+        let diagnostics = shared_dispatch();
         super::spawn_scoped(async move {
             let mut retirement_seen = false;
             loop {
@@ -80,9 +88,21 @@ impl Mux {
                 let Some(frame) = frame else {
                     break;
                 };
-                let result = tokio::select! { _ = cancel.cancelled() => break, result = writer.write_all(&frame) => result };
+                if frame.closed.is_cancelled() {
+                    continue;
+                }
+                // Only mux shutdown can interrupt a frame once it starts.
+                // Stopping part-way on association close would corrupt the
+                // shared stream and every other association.
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    result = writer.write_all(&frame.bytes) => result,
+                };
                 if let Err(error) = result {
-                    tracing::warn!(%error, "TrustTunnel UDP writer stopped");
+                    tracing::dispatcher::with_default(&diagnostics, || {
+                        tracing::warn!(kind = ?error.kind(), "TrustTunnel UDP writer stopped");
+                    });
                     break;
                 }
             }
@@ -90,6 +110,7 @@ impl Mux {
         });
         let weak = Arc::downgrade(&mux);
         let cancel = mux.cancel.clone();
+        let diagnostics = shared_dispatch();
         super::spawn_scoped(async move {
             // One reusable frame buffer for the whole mux. `split_to().freeze()`
             // hands the payload to the consumer without a second copy, and
@@ -116,7 +137,9 @@ impl Mux {
                 let body = match result {
                     Ok(body) => body,
                     Err(error) => {
-                        tracing::warn!(%error, "TrustTunnel UDP reader stopped");
+                        tracing::dispatcher::with_default(&diagnostics, || {
+                            tracing::warn!(kind = ?error.kind(), "TrustTunnel UDP reader stopped");
+                        });
                         break;
                     }
                 };
@@ -131,10 +154,12 @@ impl Mux {
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
                     if dropped.is_power_of_two() {
-                        tracing::warn!(
-                            dropped,
-                            "TrustTunnel UDP reply has no matching association"
-                        );
+                        tracing::dispatcher::with_default(&diagnostics, || {
+                            tracing::warn!(
+                                dropped,
+                                "TrustTunnel UDP reply has no matching association"
+                            );
+                        });
                     }
                     continue;
                 };
@@ -149,7 +174,12 @@ impl Mux {
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
                     if dropped.is_power_of_two() {
-                        tracing::warn!(dropped, "TrustTunnel shared UDP receive budget exhausted");
+                        tracing::dispatcher::with_default(&diagnostics, || {
+                            tracing::warn!(
+                                dropped,
+                                "TrustTunnel shared UDP receive budget exhausted"
+                            );
+                        });
                     }
                     continue;
                 };
@@ -216,6 +246,8 @@ impl Mux {
             source,
             receiver: AsyncMutex::new(receiver),
             cancel: self.cancel.child_token(),
+            closed: Mutex::new(false),
+            writes: WriteTracker::new(),
         })
     }
 }
@@ -231,6 +263,8 @@ pub struct UdpAssociation {
     source: SocketAddr,
     receiver: AsyncMutex<mpsc::Receiver<Packet>>,
     cancel: CancellationToken,
+    closed: Mutex<bool>,
+    writes: WriteTracker,
 }
 
 impl UdpAssociation {
@@ -277,7 +311,17 @@ impl UdpAssociation {
         // accidentally disclose the local process name.
         frame.put_u8(0);
         frame.extend_from_slice(payload);
-        permit.send(frame.freeze());
+        // Hold close off until the queued write owns its settlement permit.
+        // A writer that lost this race must not enqueue after quiescence.
+        let closed = lock(&self.closed);
+        if *closed || self.cancel.is_cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        permit.send(Outbound {
+            bytes: frame.freeze(),
+            closed: self.cancel.clone(),
+            _write: self.writes.permit(),
+        });
         Ok(payload.len())
     }
     pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -291,9 +335,16 @@ impl UdpAssociation {
         Ok((length, packet.source))
     }
     pub fn close(&self) {
+        if std::mem::replace(&mut *lock(&self.closed), true) {
+            return;
+        }
         self.cancel.cancel();
         lock(&self.mux.peers).remove(&self.source);
         self.mux.stop_if_retired_and_idle();
+    }
+
+    pub async fn writes_quiesced(&self) {
+        self.writes.quiesced().await;
     }
 }
 impl Drop for UdpAssociation {

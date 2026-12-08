@@ -429,6 +429,10 @@ impl UotPacketConn {
 
 #[async_trait]
 impl ProxyPacketConn for UotPacketConn {
+    fn supports_write_quiescence(&self) -> bool {
+        false
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         crate::check_not_desynced(&self.poisoned)?;
         let mut reader = self.reader.lock().await;

@@ -596,12 +596,15 @@ impl ProxyAdapter for VlessAdapter {
         if matches!(self.flow, Some(VlessFlow::XtlsRprxVision))
             && !self.vision_udp_bare_warned.swap(true, Ordering::Relaxed)
         {
-            tracing::warn!(
-                proxy = %self.name,
-                "vless: UDP for flow xtls-rprx-vision fell back to a bare Cmd::Udp request \
-                 (the configured mux pool is only-tcp): strict servers \
-                 (xray, sing-box >=1.12) reject it as a flow mismatch"
-            );
+            let diagnostics = meow_common::flow_diagnostics::shared_dispatch();
+            tracing::dispatcher::with_default(&diagnostics, || {
+                tracing::warn!(
+                    proxy = %self.name,
+                    "vless: UDP for flow xtls-rprx-vision fell back to a bare Cmd::Udp request \
+                     (the configured mux pool is only-tcp): strict servers \
+                     (xray, sing-box >=1.12) reject it as a flow mismatch"
+                );
+            });
         }
 
         // Without the `mux` + `vless-vision` pair compiled in there is no
@@ -809,6 +812,48 @@ mod tests {
             ..MuxOptions::default()
         });
         assert!(plain.support_udp());
+    }
+
+    #[cfg(all(feature = "mux", feature = "vless-vision"))]
+    #[tokio::test]
+    async fn private_first_vision_dial_keeps_shared_compatibility_warning() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = VlessAdapter::new(
+            "test-vless",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            [0u8; 16],
+            Some(VlessFlow::XtlsRprxVision),
+            true,
+            TransportChain::empty(),
+            Arc::new(DirectDialer),
+        )
+        .with_mux(MuxOptions {
+            protocol: Protocol::MuxCool,
+            only_tcp: true,
+            ..MuxOptions::default()
+        });
+        let mut metadata = Metadata {
+            network: meow_common::Network::Udp,
+            dst_ip: Some("192.0.2.13".parse().unwrap()),
+            dst_port: 53,
+            ..Default::default()
+        };
+        let logs = crate::capture_test_logs(async {
+            meow_common::flow_diagnostics::private_routing(adapter.dial_udp(&metadata))
+                .await
+                .unwrap();
+            metadata.dst_ip = Some("192.0.2.14".parse().unwrap());
+            adapter.dial_udp(&metadata).await.unwrap();
+        })
+        .await;
+        assert_eq!(
+            logs.matches("fell back to a bare Cmd::Udp").count(),
+            1,
+            "{logs}"
+        );
+        assert!(!logs.contains("192.0.2.13"), "{logs}");
+        assert!(logs.contains("192.0.2.14"), "{logs}");
     }
 
     // Without the mux pair there is no wire shape a strict server accepts

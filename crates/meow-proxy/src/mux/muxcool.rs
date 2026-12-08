@@ -1321,6 +1321,10 @@ fn dest_to_socket(dest: &Dest, port: u16, fallback: SocketAddr) -> SocketAddr {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for PacketConn {
+    fn supports_write_quiescence(&self) -> bool {
+        false
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut rx = self.rx.lock().await;
         loop {

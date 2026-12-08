@@ -81,6 +81,10 @@ fn closed() -> MeowError {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for Udp {
+    fn supports_write_quiescence(&self) -> bool {
+        false
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut queue = self.rx.lock().await;
         let datagram = tokio::select! {
