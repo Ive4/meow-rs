@@ -485,15 +485,21 @@ impl ProxyAdapter for DirectAdapter {
         true
     }
 
+    #[cfg(windows)]
+    fn supports_windows_redirect_records(&self) -> bool {
+        true
+    }
+
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         let dests = self.resolve_targets(metadata).await?;
-        let stream = meow_common::connect_tcp_candidates(dests, |dest| async move {
+        let connect = meow_common::connect_tcp_candidates(dests, |dest| async move {
             apply_connect_timeout(meow_common::connect_tcp(dest), self.connect_timeout, dest)
                 .await
                 .map_err(|error| error.into_io_error("direct candidate"))
-        })
-        .await
-        .map_err(MeowError::Io)?;
+        });
+        #[cfg(windows)]
+        let connect = meow_common::socket_protect::windows_redirect_dial(connect);
+        let stream = connect.await.map_err(MeowError::Io)?;
         Ok(Box::new(DirectConn(stream)))
     }
 

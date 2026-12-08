@@ -234,6 +234,8 @@ to the child it launched. Meow checks the server process against SCM and
 requires acknowledgements for the same generation before admitting private
 flows. The control pipe revokes the session on EOF or heartbeat expiry.
 Each TCP flow carries the Winsock redirect records and frames directional
-EOF independently across the pipe. New TCP sockets opened through the flow's
-common dial path apply those records before connecting. The host qualifies
-the WFP driver, adapter paths, and signed package before exposing the feature.
+EOF independently across the pipe. The direct adapter applies the records
+before connecting its outbound TCP socket. Resolver sockets opened by the
+flow and adapters without explicit record support cannot consume the records.
+The host qualifies the WFP driver, adapter paths, and signed package before
+exposing the feature.

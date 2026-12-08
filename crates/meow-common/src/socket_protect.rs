@@ -47,6 +47,7 @@ use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 #[cfg(windows)]
 tokio::task_local! {
     static WINDOWS_REDIRECT_RECORDS: Vec<u8>;
+    static WINDOWS_REDIRECT_DIAL: ();
 }
 
 /// Scope the opaque Winsock records to a TCP relay received from the fixed
@@ -57,6 +58,27 @@ pub async fn with_windows_redirect_records<F: std::future::Future>(
     relay: F,
 ) -> F::Output {
     WINDOWS_REDIRECT_RECORDS.scope(records, relay).await
+}
+
+#[cfg(windows)]
+pub fn windows_redirect_records_required() -> bool {
+    WINDOWS_REDIRECT_RECORDS.try_with(|_| ()).is_ok()
+}
+
+/// Limit record propagation to an eligible outbound's TCP socket creation.
+/// Routing and resolver sockets opened by the same flow do not inherit it.
+#[cfg(windows)]
+pub async fn windows_redirect_dial<F: std::future::Future>(dial: F) -> F::Output {
+    if windows_redirect_records_required() {
+        WINDOWS_REDIRECT_DIAL.scope((), dial).await
+    } else {
+        dial.await
+    }
+}
+
+#[cfg(windows)]
+fn windows_redirect_dial_active() -> bool {
+    WINDOWS_REDIRECT_DIAL.try_with(|_| ()).is_ok()
 }
 
 #[cfg(windows)]
@@ -1224,7 +1246,7 @@ async fn connect_tcp_dial(
     {
         let opts = dialer_opts();
         #[cfg(windows)]
-        if WINDOWS_REDIRECT_RECORDS.try_with(|_| ()).is_ok() {
+        if windows_redirect_dial_active() {
             return connect_tcp_with_opts(addr, &opts, policy).await;
         }
         if opts.needs_socket2()
@@ -1287,7 +1309,9 @@ async fn connect_tcp_with_opts(
     let protocol = socket2::Protocol::TCP;
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(protocol))?;
     #[cfg(windows)]
-    apply_windows_redirect_records(&socket)?;
+    if windows_redirect_dial_active() {
+        apply_windows_redirect_records(&socket)?;
+    }
     #[cfg(target_os = "linux")]
     if let Some(mark) = opts.routing_mark {
         socket.set_mark(mark)?;
@@ -2216,6 +2240,20 @@ pub(crate) fn bind_udp_iface_bound(local: SocketAddr, peer: IpAddr) -> io::Resul
 /// guard can be held across `.await`.
 #[cfg(test)]
 pub(crate) static TEST_DIAL_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_redirect_records_apply_only_inside_explicit_outbound_dial() {
+    windows_redirect_dial(async { assert!(!windows_redirect_dial_active()) }).await;
+    with_windows_redirect_records(vec![1], async {
+        assert!(windows_redirect_records_required());
+        assert!(!windows_redirect_dial_active());
+        windows_redirect_dial(async { assert!(windows_redirect_dial_active()) }).await;
+        assert!(!windows_redirect_dial_active());
+    })
+    .await;
+    assert!(!windows_redirect_records_required());
+}
 
 #[cfg(all(test, unix))]
 mod tests {

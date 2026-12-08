@@ -110,6 +110,53 @@ async fn managed_application_ingress_routes_tcp_privately() {
     assert!(tunnel.statistics().active_connections().is_empty());
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn managed_application_windows_rejects_an_outbound_without_record_affinity() {
+    let tunnel = fixture(Resolver::new(
+        vec![],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    tunnel.set_mode(TunnelMode::Global);
+    let adapter = Arc::new(HeldPacket(Arc::new(HeldWrite {
+        refuse_dial: true,
+        ..HeldWrite::default()
+    })));
+    tunnel.update_proxies(
+        [("GLOBAL".into(), adapter as Arc<dyn Proxy>)].into(),
+        Default::default(),
+    );
+    let generation = Uuid::new_v4();
+    let (mut ingress, transport) = ManagedApplicationIngress::prepare(
+        &tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        true,
+    );
+    ingress.activate().unwrap();
+    let remote = "192.0.2.93:443".parse().unwrap();
+    let (_io, core) = tokio::io::duplex(128);
+    assert_eq!(
+        transport
+            .relay_tcp(flow(generation, remote), core)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ConnectionRefused,
+    );
+    let (_io, core) = tokio::io::duplex(128);
+    let result = meow_common::socket_protect::with_windows_redirect_records(
+        vec![1, 2, 3],
+        transport.relay_tcp(flow(generation, remote), core),
+    )
+    .await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
+}
+
 #[tokio::test]
 async fn managed_application_ingress_rejects_stale_session() {
     let outbound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
