@@ -80,13 +80,33 @@ pub struct RouteTable {
 pub struct RoutingView {
     pub route: Arc<RouteTable>,
     pub resolver: Arc<Resolver>,
-    managed_process: Option<Arc<ManagedProcess>>,
+    managed_owner: Option<ManagedOwner>,
+}
+
+enum ManagedOwner {
+    Tun(Arc<ManagedProcess>),
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    Application(String),
 }
 
 impl RoutingView {
     /// Attach the current owner observed at native TUN admission.
     pub fn with_managed_process(mut self, owner: Option<Arc<ManagedProcess>>) -> Self {
-        self.managed_process = owner;
+        self.managed_owner = owner.map(ManagedOwner::Tun);
+        self
+    }
+
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    pub(crate) fn with_application_image(mut self, image: Option<String>) -> Self {
+        self.managed_owner = image.map(ManagedOwner::Application);
         self
     }
 }
@@ -241,6 +261,12 @@ pub struct TunnelInner {
     reject: Arc<meow_proxy::RejectAdapter>,
     pub nat_table: NatTable,
     pub stats: Arc<Statistics>,
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    pub(crate) managed_application: Mutex<std::sync::Weak<crate::managed_application::Lease>>,
     /// Cold-reload admission boundary. TCP setup captures this generation
     /// before routing, then checks it under a read lock through registration.
     /// Reload holds the write lock through cancellation and route publication.
@@ -388,7 +414,7 @@ impl TunnelInner {
         RoutingView {
             route: Arc::clone(&route),
             resolver: self.resolver(),
-            managed_process: None,
+            managed_owner: None,
         }
     }
 
@@ -413,13 +439,13 @@ impl TunnelInner {
         let (Some(src), Some(dst)) = (metadata.src_ip, metadata.dst_ip) else {
             return;
         };
-        view.managed_process = meow_common::process_lookup::find_managed_process(
+        view.managed_owner = meow_common::process_lookup::find_managed_process(
             Network::Tcp,
             SocketAddr::new(src, metadata.src_port),
             SocketAddr::new(dst, metadata.dst_port),
         )
         .await
-        .map(Arc::new);
+        .map(|owner| ManagedOwner::Tun(Arc::new(owner)));
     }
 
     /// Snapshot the current resolver generation: one short read lock +
@@ -1185,7 +1211,6 @@ impl TunnelInner {
     ) -> Option<(CompiledMatchResult<'a>, Option<RematchCandidate>)> {
         let table = view.route.local_application_rules.as_deref()?;
         if evaluation.is_preview()
-            || metadata.conn_type != meow_common::ConnType::Tun
             || metadata.is_internal()
             || !metadata.special_rules().is_empty()
             || cfg!(target_env = "ohos")
@@ -1193,16 +1218,30 @@ impl TunnelInner {
         {
             return None;
         }
-        let owner = &view.managed_process.as_ref()?.process;
-        if owner.path.is_empty() {
-            return None;
-        }
         // Ordinary subscription identities and their flow memo are separate
-        // from the evidence captured at TUN admission.
+        // from the evidence captured at managed admission.
+        let owner = view.managed_owner.as_ref()?;
         let mut app = metadata.clone();
-        app.process = owner.name.as_str().into();
-        app.process_path = owner.path.as_str().into();
-        app.uid = owner.uid;
+        match (metadata.conn_type, owner) {
+            (meow_common::ConnType::Tun, ManagedOwner::Tun(owner))
+                if !owner.process.path.is_empty() =>
+            {
+                app.process = owner.process.name.as_str().into();
+                app.process_path = owner.process.path.as_str().into();
+                app.uid = owner.process.uid;
+            }
+            #[cfg(any(
+                target_os = "windows",
+                target_os = "macos",
+                all(target_os = "linux", not(target_env = "ohos"))
+            ))]
+            (meow_common::ConnType::ManagedApplication, ManagedOwner::Application(path)) => {
+                app.process = Default::default();
+                app.process_path = path.as_str().into();
+                app.uid = None;
+            }
+            _ => return None,
+        }
         let rematch = std::cell::Cell::new(None);
         let live_pass = std::cell::Cell::new(false);
         let probe = RouteTargetProbe {
@@ -2211,6 +2250,12 @@ impl Tunnel {
                 needs_ip_resolution: AtomicBool::new(false),
                 needs_process_lookup: AtomicBool::new(false),
                 local_application_rules_active: AtomicBool::new(false),
+                #[cfg(any(
+                    target_os = "windows",
+                    target_os = "macos",
+                    all(target_os = "linux", not(target_env = "ohos"))
+                ))]
+                managed_application: Mutex::new(std::sync::Weak::new()),
                 process_policy,
                 #[cfg(test)]
                 process_lookup_hook: Mutex::new(None),
@@ -5153,7 +5198,11 @@ rules:
 
     #[cfg(all(
         not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
     ))]
     #[tokio::test]
     async fn managed_app_lookup_does_not_activate_subscription_process_rules() {
@@ -5300,7 +5349,11 @@ rules:
 
     #[cfg(all(
         not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
     ))]
     #[tokio::test]
     async fn managed_app_lookup_distinguishes_live_pass_from_a_missing_target() {
@@ -5382,7 +5435,11 @@ rules: ['MATCH,PASS', 'MATCH,tcp-only', 'MATCH,DIRECT']
 
     #[cfg(all(
         not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
     ))]
     async fn resolve_managed_tun_fixture(tunnel: &Tunnel, flow: &mut Metadata) -> ResolvedTarget {
         let view = tunnel
@@ -5403,7 +5460,11 @@ rules: ['MATCH,PASS', 'MATCH,tcp-only', 'MATCH,DIRECT']
 
     #[cfg(all(
         not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
     ))]
     #[tokio::test]
     async fn managed_application_match_keeps_path_out_of_route_metadata() {
@@ -5445,7 +5506,11 @@ rules: ['DOMAIN,ordinary.example,DIRECT', 'MATCH,DIRECT']
 
     #[cfg(all(
         not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
     ))]
     #[tokio::test]
     async fn managed_app_lookup_ignores_synthesized_global_on_reload() {
@@ -5521,7 +5586,11 @@ rules: ['DOMAIN,ordinary.example,DIRECT', 'MATCH,DIRECT']
 
     #[cfg(all(
         not(target_env = "ohos"),
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
     ))]
     #[tokio::test]
     async fn managed_app_lookup_preserves_global_control_targets_at_hop_sixteen() {

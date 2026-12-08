@@ -177,3 +177,37 @@ needed to prove VPN authorization, native fd ownership and socket protection.
 For the opt-in bundled geodata tests, set `FLCLASH_TEST_GEODATA_DIR` to
 FlClash's `assets/data` directory and run
 `cargo test --locked --test geodata -- --ignored --test-threads=1`.
+
+## Native desktop application capture
+
+The native host prepares a `ManagedApplicationIngress` against its current
+`Tunnel`, using the activation attempt's UUID and a monotonic deadline.
+It retains the owner and installs the returned transport in
+`ManagedApplicationListener`. The listener takes an OS peer verifier and
+accepts streams supplied by the native host. The adapter verifies each
+flow's original socket tuple and image using platform evidence. Restricted
+scope requires an image, and all-apps scope may supply unknown ownership.
+The owner activates once after setup and revokes on failed activation,
+scope change, protection, transport loss, shutdown, or core transfer. The
+host bounds its accepts and drains its flow tasks during native teardown.
+
+The private, ordered flow stream starts with `MAF1`, the 16 raw UUID bytes,
+and a byte of protocol (`6` for TCP or `17` for UDP). The source endpoint
+comes first, followed by the destination. Each endpoint carries a family
+byte (`4` or `6`), raw address bytes, and a big-endian `u16` port. A
+big-endian `u32` bounds the UTF-8 image bytes at 128 KiB, with length zero
+for unknown ownership. Scoped IPv6 addresses need an ingress that can
+retain their zones and are rejected here. IPv4 and unscoped IPv6 are
+supported. After the header, TCP carries the original byte stream. UDP
+carries bidirectional big-endian `u16` lengths and payloads for this one
+tuple. The adapter restores the original destination as the source of UDP
+replies. A truncated header or datagram ends its stream.
+
+The UUID fences activation attempts. The owner-authorized IPC peer and
+its matching in-process transport capability provide authentication.
+Neither YAML nor the controller API can create this listener. Only an
+admitted flow with a verified image can match the private managed table
+under `IN-TYPE,MANAGED-APPLICATION`. The image stays outside ordinary
+subscription metadata and public diagnostics. This is an embedding
+contract for native hosts. The existing command-line and mixed listeners
+remain ordinary ingress.

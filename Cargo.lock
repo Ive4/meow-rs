@@ -3269,6 +3269,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
+ "uuid",
  "windows-sys 0.60.2",
  "x25519-dalek",
 ]
