@@ -27,7 +27,7 @@ fn meow(directory: &tempfile::TempDir) -> Command {
     command
 }
 
-fn assert_success(output: Output) {
+fn assert_success(output: &Output) {
     assert!(
         output.status.success(),
         "{}{}",
@@ -46,7 +46,7 @@ fn cli_opens_binary_config_and_rejects_missing_or_wrong_key() {
 
     let key = key.to_string();
     assert_success(
-        meow(&directory)
+        &meow(&directory)
             .arg("-f")
             .arg(&path)
             .args(["--age-secret-key", key.expose_secret()])
@@ -80,7 +80,7 @@ fn cli_opens_armored_post_quantum_config_string_with_environment_key() {
     let ciphertext = encrypt("mode: direct\n", &key.to_public(), Format::AsciiArmor);
     let config = base64::engine::general_purpose::STANDARD.encode(ciphertext);
     assert_success(
-        meow(&directory)
+        &meow(&directory)
             .env("CLASH_AGE_SECRET_KEY", key.to_string().expose_secret())
             .args(["--config-string", &config])
             .output()
@@ -104,5 +104,5 @@ fn cli_uses_provider_identity_for_local_payload() {
         key.expose_secret(),
     );
     std::fs::write(directory.path().join("config.yaml"), config).unwrap();
-    assert_success(meow(&directory).output().unwrap());
+    assert_success(&meow(&directory).output().unwrap());
 }

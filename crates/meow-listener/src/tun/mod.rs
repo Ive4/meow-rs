@@ -1761,8 +1761,10 @@ async fn handle_tcp_flow(
     }
     let mut tcp = tcp;
     let mut prefix = prefix;
-    if let Some(rt) = sniffer {
+    if sniffer.is_some() {
         crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
+    }
+    if let Some(rt) = sniffer.filter(|rt| !rt.mark_address_exclusion(&mut metadata)) {
         // A ClientHello (often 1.5–2 KB) outgrows the first read: gather
         // the whole record within the sniffer's own timeout; the extra
         // bytes only extend the replayed prefix.

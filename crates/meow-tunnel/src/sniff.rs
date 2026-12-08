@@ -419,6 +419,22 @@ mod tests {
         assert_eq!(prefix.capacity(), prefix.len(), "sniff buffer trimmed");
     }
 
+    #[tokio::test]
+    async fn excluded_flow_leaves_the_fake_ip_recovery_prefix_untouched() {
+        let tunnel = mobile_tunnel();
+        let (mut client, mut server) = stream_pair().await;
+        let hello = client_hello("excluded.example.com");
+        client.write_all(&hello).await.unwrap();
+        let mut metadata = tcp_to(SURGE_FAKE_IP, 443);
+        metadata.sniff_decision = meow_common::sniffer::SniffDecision::Skip;
+
+        sniff_unnamed_peek(tunnel.inner(), &server, &mut metadata).await;
+        let prefix = sniff_unnamed(tunnel.inner(), &mut server, &mut metadata).await;
+        assert!(metadata.sniff_host.is_empty());
+        assert!(prefix.is_empty());
+        assert_eq!(relayed(prefix, &mut server, hello.len()).await, hello);
+    }
+
     /// The kernel-socket variant (TUN system stack) peeks: the name is
     /// found, a split ClientHello is gathered, and every byte is still
     /// queued for the relay.

@@ -7,7 +7,10 @@ use meow_rules::RuleSetBehavior;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::SystemTime;
 use tracing::{info, warn};
 
@@ -165,7 +168,53 @@ pub fn parse_geodata(raw: &RawConfig) -> Result<GeoDataConfig, anyhow::Error> {
         warn!("{key} {interval}h exceeds the {MAX_AUTO_UPDATE_INTERVAL_HOURS}h ceiling; clamped");
     }
 
-    Ok(resolve_fields(raw))
+    let mut config = resolve_fields(raw);
+    if crate::managed_desktop() {
+        for (path, key, default) in [
+            (
+                &mut config.mmdb_path,
+                "mmdb-path",
+                crate::default_geoip_path as fn() -> PathBuf,
+            ),
+            (&mut config.asn_path, "asn-path", crate::default_asn_path),
+            (
+                &mut config.geosite_path,
+                "geosite-path",
+                managed_default_geosite,
+            ),
+        ] {
+            let requested = path
+                .take()
+                .map_or_else(|| std::path::absolute(default()), Ok)?;
+            *path = Some(
+                resolve_managed_target(&requested)
+                    .map_err(|err| anyhow!("geodata.{key}: {err}"))?,
+            );
+        }
+    }
+    Ok(config)
+}
+
+fn managed_default_geosite() -> PathBuf {
+    let dat = crate::default_geosite_path();
+    let mrs = dat.with_extension("mrs");
+    if mrs.symlink_metadata().is_ok() {
+        mrs
+    } else {
+        dat
+    }
+}
+
+fn resolve_managed_target(path: &Path) -> anyhow::Result<PathBuf> {
+    crate::safe_path::resolve_managed_resource(&crate::meow_config_dir(), path)
+        .map_err(anyhow::Error::msg)
+}
+
+fn check_managed_target(path: &Path) -> anyhow::Result<()> {
+    if crate::managed_desktop() && resolve_managed_target(path)? != path {
+        anyhow::bail!("managed GeoData target changed: {}", path.display());
+    }
+    Ok(())
 }
 
 /// Emit the geo-selector compatibility warnings for one validation pass.
@@ -289,6 +338,68 @@ impl std::fmt::Debug for GeodataEgress {
     }
 }
 
+/// Owns initial Geo cache writes for a build whose network work can be dropped.
+#[derive(Clone, Default)]
+pub struct StartupGeoCache {
+    cancelled: Arc<AtomicBool>,
+    writes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl StartupGeoCache {
+    /// Prevent further publication and wait for already-started filesystem work.
+    pub async fn cancel_and_drain(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let _idle = self.writes.lock().await;
+    }
+
+    async fn install(&self, dest: PathBuf, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.install_with(dest, bytes, |scratch, dest| {
+            scratch.persist(dest)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn install_with(
+        &self,
+        dest: PathBuf,
+        bytes: Vec<u8>,
+        publish: impl FnOnce(tempfile::TempPath, &Path) -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        let writer = self.writes.clone().lock_owned().await;
+        let cancelled = self.cancelled.clone();
+        crate::spawn_blocking_with_current_dispatcher(move || {
+            use std::io::Write as _;
+
+            // The blocking task owns this guard even if its JoinHandle is dropped.
+            let _writer = writer;
+            anyhow::ensure!(
+                !cancelled.load(Ordering::Acquire),
+                "Geo cache write cancelled"
+            );
+            let parent = dest
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let scratch = crate::unique_scratch_path(&dest);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&scratch)?;
+            let scratch = tempfile::TempPath::try_from_path(scratch)?;
+            file.write_all(&bytes)?;
+            drop(file);
+            anyhow::ensure!(
+                !cancelled.load(Ordering::Acquire),
+                "Geo cache write cancelled"
+            );
+            publish(scratch, &dest)
+        })
+        .await?
+    }
+}
+
 /// Download `url` and atomically replace `dest` via a `.tmp` sibling.
 ///
 /// `egress` picks the outbound: through a proxy adapter (so GFW-blocked
@@ -302,11 +413,26 @@ pub async fn download_and_replace(
     dest: &Path,
     egress: &GeodataEgress,
 ) -> Result<(), anyhow::Error> {
+    download_and_replace_with_cache(url, dest, egress, None).await
+}
+
+pub(crate) async fn download_and_replace_with_cache(
+    url: &str,
+    dest: &Path,
+    egress: &GeodataEgress,
+    startup_cache: Option<&StartupGeoCache>,
+) -> anyhow::Result<()> {
     if let GeodataEgress::Rejected(name) = egress {
         return Err(anyhow!(
             "not fetching {url}: the config routes geodata downloads to {name}"
         ));
     }
+    // Scheduled refreshes can reuse a target from an earlier config
+    // generation. Check that it still belongs to the host's directory.
+    let managed_target = crate::managed_desktop()
+        .then(|| resolve_managed_target(dest))
+        .transpose()?;
+    let dest = managed_target.as_deref().unwrap_or(dest);
     // Unique scratch, not `with_extension("tmp")` — same-stem targets
     // (`Country.mmdb`/`Country.yaml` → `Country.tmp`) and concurrent
     // downloaders (auto-update vs rebuild-time `ensure_geodata`) must not
@@ -338,8 +464,6 @@ pub async fn download_and_replace(
         })
         .await;
     }
-    let tmp = crate::unique_scratch_path(dest);
-
     let fetched = match egress {
         GeodataEgress::Proxy {
             proxy,
@@ -366,27 +490,29 @@ pub async fn download_and_replace(
         }
     };
     let bytes = fetched.map_err(|e| anyhow!("fetching {url}: {e}"))?;
+    check_managed_target(dest)?;
+    let len = bytes.len();
+    if let Some(cache) = startup_cache {
+        cache.install(dest.to_owned(), bytes).await?;
+    } else {
+        let tmp = crate::unique_scratch_path(dest);
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&tmp, &bytes).await?;
 
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        if let Err(e) = tokio::fs::rename(&tmp, dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(anyhow!(
+                "atomic rename {} → {}: {}",
+                tmp.display(),
+                dest.display(),
+                e
+            ));
+        }
     }
-    tokio::fs::write(&tmp, &bytes).await?;
 
-    if let Err(e) = tokio::fs::rename(&tmp, dest).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(anyhow!(
-            "atomic rename {} → {}: {}",
-            tmp.display(),
-            dest.display(),
-            e
-        ));
-    }
-
-    info!(
-        "auto-update: {} updated ({} bytes)",
-        dest.display(),
-        bytes.len()
-    );
+    info!("auto-update: {} updated ({} bytes)", dest.display(), len);
     Ok(())
 }
 
@@ -637,6 +763,7 @@ impl GeoDataFiles {
                 continue;
             }
             let target = path.clone().unwrap_or_else(default);
+            check_managed_target(&target)?;
             let parent = target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -653,6 +780,7 @@ impl GeoDataFiles {
                 }
                 Err(err) => return Err(err.into()),
             };
+            check_managed_target(&target)?;
             if staged.iter().any(|file| same_target(&file.target, &target)) {
                 return Err(anyhow!(
                     "GeoData databases share target {}",
@@ -679,6 +807,10 @@ impl GeoDataFiles {
     fn install(mut self) -> anyhow::Result<()> {
         use anyhow::Context as _;
 
+        for db in &self.staged {
+            check_managed_target(&db.target)?;
+            check_managed_target(&db.candidate())?;
+        }
         for db in &mut self.staged {
             db.backup_existing()
                 .with_context(|| format!("backing up {}", db.target.display()))?;
@@ -1092,6 +1224,91 @@ mod tests {
     // ── download_and_replace (geodata-only direct fallback) ────────────
 
     use crate::test_support::{serve_body, Dial, ScriptedProxy};
+
+    #[tokio::test]
+    async fn startup_geo_cache_drains_a_started_rename_after_its_future_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Country.mmdb");
+        std::fs::write(&dest, b"original").unwrap();
+
+        let cache = StartupGeoCache::default();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let cache = cache.clone();
+            let dest = dest.clone();
+            tokio::spawn(async move {
+                cache
+                    .install_with(dest, b"accepted".to_vec(), move |scratch, dest| {
+                        entered.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        scratch.persist(dest)?;
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+
+        entered_rx.await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+
+        let drain = cache.cancel_and_drain();
+        tokio::pin!(drain);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(drain.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        release.send(()).unwrap();
+        drain.await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"accepted");
+
+        StartupGeoCache::default()
+            .install(dest.clone(), b"next".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"next");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_geo_cache_skips_a_cancelled_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Country.mmdb");
+        std::fs::write(&dest, b"current").unwrap();
+        let cache = StartupGeoCache::default();
+        cache.cancel_and_drain().await;
+
+        let err = cache
+            .install(dest.clone(), b"obsolete".to_vec())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"current");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_geo_cache_replaces_the_old_cache_on_success() {
+        let (addr, hits) = serve_body(b"downloaded").await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("geosite.dat");
+        std::fs::write(&dest, b"old").unwrap();
+        download_and_replace_with_cache(
+            &format!("http://{addr}/geosite.dat"),
+            &dest,
+            &GeodataEgress::Direct,
+            Some(&StartupGeoCache::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"downloaded");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     /// Integration pin for the geodata-only opt-in: an implied download
     /// proxy whose connect phase fails must NOT sink the download — the

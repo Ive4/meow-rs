@@ -569,16 +569,20 @@ mod fd {
         if fd < 0 {
             bail!("Invalid VPN file descriptor");
         }
+        // SAFETY: The platform owns this borrowed descriptor until the attach call returns.
         let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if duplicate < 0 {
             return Err(io::Error::last_os_error().into());
         }
+        // SAFETY: The successful fcntl just created this unique duplicate.
         let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        // SAFETY: owned keeps the file description alive for both fcntl calls.
         let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-                < 0
-        {
+        if flags < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: Use the live duplicate and preserve all original status flags.
+        if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error().into());
         }
         // SAFETY: The private OwnedFd keeps the duplicate open for the registration.
@@ -704,6 +708,14 @@ mod fd {
         stop_locked(&mut *ACTIVE.lock().await).await
     }
 
+    pub(crate) async fn is_active() -> bool {
+        ACTIVE
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
+    }
+
     pub async fn validate_routes(document: &serde_json::Value) -> crate::protocol::Result<()> {
         let active = ACTIVE.lock().await;
         if let Some(running) = active
@@ -716,6 +728,8 @@ mod fd {
     }
 }
 
+#[cfg(unix)]
+pub(crate) use fd::is_active;
 #[cfg(target_os = "android")]
 pub(crate) use fd::start_with_activation;
 #[cfg(unix)]

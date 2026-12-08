@@ -1,3 +1,4 @@
+use crate::sniffer::SniffDecision;
 use crate::{ConnType, DnsMode, InboundRouteOverride, Network};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
@@ -61,6 +62,9 @@ pub struct Metadata {
     pub dst_geo_ip: Vec<SmolStr>,
     #[serde(rename = "sniffHost")]
     pub sniff_host: SmolStr,
+    /// Inbound sniffing decision for the tunnel's destination preparation.
+    #[serde(skip)]
+    pub sniff_decision: SniffDecision,
     #[serde(rename = "inboundName")]
     pub in_name: SmolStr,
     #[serde(rename = "inboundPort")]
@@ -312,6 +316,7 @@ impl Default for Metadata {
             src_geo_ip: Vec::new(),
             dst_geo_ip: Vec::new(),
             sniff_host: SmolStr::default(),
+            sniff_decision: SniffDecision::Default,
             in_name: SmolStr::default(),
             in_port: 0,
             in_user: None,
@@ -450,9 +455,8 @@ impl Metadata {
     }
 
     /// The copy the connection table keeps for `/connections`. Who opened
-    /// the flow (`process` / `processPath` / `uid`) and the DSCP its
-    /// packets carried stay, as upstream reports them; inbound details and
-    /// per-match extras are dropped.
+    /// the flow (`process` / `processPath` / `uid`), its DSCP and the
+    /// sniffed hostname are reported alongside the destination.
     pub fn pure(&self) -> Self {
         Self {
             network: self.network,
@@ -469,7 +473,8 @@ impl Metadata {
             dscp: self.dscp,
             src_geo_ip: Vec::new(),
             dst_geo_ip: Vec::new(),
-            sniff_host: SmolStr::default(),
+            sniff_host: self.sniff_host.clone(),
+            sniff_decision: SniffDecision::Default,
             in_name: SmolStr::default(),
             in_port: 0,
             in_user: None,

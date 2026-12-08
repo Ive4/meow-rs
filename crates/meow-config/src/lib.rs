@@ -123,6 +123,7 @@ pub struct Config {
     /// upstream.
     pub provider_dns_cell: meow_dns::DnsOutboundCell,
     pub rules: Vec<Box<dyn Rule>>,
+    pub local_application_rules: Vec<Box<dyn Rule>>,
     /// The `sub-rules:` blocks `listeners[].rule` selects by name —
     /// published into the route table in the same snapshot as `rules` so
     /// a listener's named scan never observes a block and a route that
@@ -2198,7 +2199,18 @@ pub fn set_external_plugins_allowed(allowed: bool) {
 }
 
 pub fn external_plugins_allowed() -> bool {
-    EXTERNAL_PLUGINS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+    !managed_desktop() && EXTERNAL_PLUGINS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub use meow_common::{enable_managed_desktop, managed_desktop};
+
+/// Resource root selected by the host's `-d` argument for a managed process.
+pub fn managed_desktop_resource_root() -> Option<PathBuf> {
+    if managed_desktop() {
+        meow_common::meow_home_dir()
+    } else {
+        None
+    }
 }
 
 pub async fn load_config(path: &str) -> Result<Config, anyhow::Error> {
@@ -2451,6 +2463,13 @@ static READ_ONLY_CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock
 /// Path-based cache resolution still uses the original file location.
 pub fn protect_config_write_back(path: PathBuf) {
     let _ = READ_ONLY_CONFIG_PATH.set(path);
+}
+
+/// Check whether a startup source is protected by the age configuration policy.
+pub fn config_write_back_protected(path: &Path) -> bool {
+    READ_ONLY_CONFIG_PATH
+        .get()
+        .is_some_and(|protected| protected == path)
 }
 
 /// Save a RawConfig atomically and keep a best-effort .bak copy of the
@@ -2709,6 +2728,7 @@ mod save_scratch_tests {
 pub struct RebuildResult {
     pub proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
     pub rules: Vec<Box<dyn Rule>>,
+    pub local_application_rules: Vec<Box<dyn Rule>>,
     /// The `sub-rules:` blocks this build parsed — passed through to
     /// `Tunnel::update_routing`/`reload_routing` so a listener's `rule:`
     /// override publishes in the same route snapshot as `rules`.
@@ -3502,8 +3522,8 @@ fn reject_declared_group_cycles(raw_groups: &[raw::RawProxyGroup]) -> Result<(),
 /// holding every registry entry — modelling declared membership before the
 /// build would miss both.
 ///
-/// Conservative over-approximations, all fail-closed: `include-all-proxies`
-/// expands to the successfully parsed top-level `proxies:` entries; relay
+/// Conservative over-approximations, all fail-closed: the static expansion
+/// considers the successfully parsed top-level `proxies:` entries; relay
 /// members are all
 /// treated as reachable heads (only the first member's dialer can actually
 /// fire); provider-slot members (`use:` / `include-all`) are dead ends —
@@ -3522,25 +3542,30 @@ fn reject_group_membership_cycles(
     }
     let mut members_of: HashMap<&str, Vec<&str>> = HashMap::new();
     for group in raw_groups {
-        if !proxies.contains_key(group.name.as_str()) {
-            // Never built — its entry is absent, so it contributes no
-            // membership edges at runtime.
+        if !proxies.contains_key(group.name.as_str())
+            || (global_auto_created && group.name == "GLOBAL")
+        {
+            // This declaration never built, so it supplies no runtime edges.
             continue;
         }
+        let static_filter =
+            proxy_parser::StaticGroupFilter::from_group(group).map_err(anyhow::Error::msg)?;
         let mut members: Vec<&str> = group
             .proxies
             .as_deref()
             .unwrap_or(&[])
             .iter()
             .map(String::as_str)
-            .filter(|m| proxies.contains_key(*m))
+            .filter(|m| proxies.contains_key(*m) && static_filter.keep_explicit(m))
             .collect();
-        if group.include_all_proxies.unwrap_or(false) {
+        if static_filter.expand {
             members.extend(
                 include_all_proxy_names
                     .iter()
-                    .filter(|name| proxies.contains_key(name.as_str()))
-                    .map(SmolStr::as_str),
+                    .map(SmolStr::as_str)
+                    .filter(|name| {
+                        proxies.contains_key(*name) && static_filter.keep_expanded(name)
+                    }),
             );
         }
         members_of
@@ -3549,13 +3574,8 @@ fn reject_group_membership_cycles(
             .extend(members);
     }
     if global_auto_created {
-        // `or_default().extend` also covers the corner where a GLOBAL
-        // group was declared but failed to build: its declared members
-        // merged with this all-registry list. Those phantom edges are
-        // safe — they can only point at the filtered built-ins
-        // (PASS/REJECT-DROP/COMPATIBLE), which are dead ends in this
-        // graph (built-ins are never dialer sources and have no
-        // members), so the merge cannot produce a false-positive cycle.
+        // A declared GLOBAL that failed to build is replaced by the
+        // generated selector, including when its filter failed to compile.
         members_of
             .entry("GLOBAL")
             .or_default()
@@ -4054,10 +4074,8 @@ fn parse_dialered_leaf(
     }
 }
 
-/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`
-/// (`proxy.name()` only as fallback — `DirectAdapter::name()` is hardcoded to
-/// "DIRECT" and would overwrite the built-in, hiding a user-named direct proxy
-/// from groups). `static_proxy_names` collects the same keys so the caller can
+/// Parse every `proxies:` leaf entry into `proxies`, keyed by its YAML `name:`.
+/// `static_proxy_names` collects the same keys so the caller can
 /// distinguish static leaves from group/provider members when modelling
 /// `include-all-proxies` and membership cycles. Factored out of
 /// `build_proxy_layer` so the key derivation lives in exactly one place.
@@ -4291,6 +4309,7 @@ fn materialize_proxy_providers(
         let mut inherited = None;
         if let Some(provider) = live.get(name) {
             if provider.matches_def(def, ipv6, global_fp)
+                && provider.can_reuse_with_strictness(strict)
                 && provider.dialer_prefix.as_deref() == prefix
             {
                 out.insert(name.to_owned(), Arc::clone(provider));
@@ -4304,7 +4323,8 @@ fn materialize_proxy_providers(
             // otherwise serve until the detached post-commit fetch lands
             // (issue #974 review). `None` when nothing was ever committed:
             // the provider starts empty and retries, same as today.
-            if provider.matches_def_modulo_fingerprint(def, ipv6)
+            if !provider.is_local_vehicle()
+                && provider.matches_def_modulo_fingerprint(def, ipv6)
                 && provider.dialer_prefix.as_deref() == prefix
             {
                 inherited = provider.retained_payload();
@@ -4322,7 +4342,7 @@ fn materialize_proxy_providers(
         ) {
             Ok(provider) => {
                 let provider = provider.with_legacy_dialer_prefix(prefix);
-                // A new `file:` provider's payload is local content —
+                // The candidate controls a new local provider's payload.
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400
                 // leaving live state untouched). The load stays
@@ -4333,9 +4353,11 @@ fn materialize_proxy_providers(
                 // the commit's detached acquisition retries the read.
                 // Reused providers above are never reloaded; remote
                 // providers never load on this path.
-                if raw.flclash_require_provider_payloads == Some(true) {
+                if raw.flclash_require_provider_payloads == Some(true)
+                    && !provider.is_inline_vehicle()
+                {
                     provider.require_runtime_cache_blocking()?;
-                } else if provider.is_file_vehicle() {
+                } else if provider.is_local_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 } else if let Some(content) = inherited {
                     // Remote bytes degrade rather than reject — the same
@@ -4343,13 +4365,16 @@ fn materialize_proxy_providers(
                     // re-parse the new one rejects (e.g. a REALITY node
                     // left without a profile) is a feed defect, not a
                     // config defect: the commit's detached fetch retries.
-                    if let Err(e) = provider.adopt_transferred_payload(content) {
+                    if let Err(e) = provider.adopt_transferred_payload(&content) {
                         warn!(provider = %name, error = %e,
                             "inherited proxy-provider payload failed to re-parse under \
                              the new client fingerprint; starting empty until a fetch succeeds");
                     }
                 }
                 out.insert(name.to_owned(), Arc::new(provider));
+            }
+            Err(e) if def.provider_type == "inline" => {
+                return Err(proxy_provider::InlineProxyProviderRejection::new(name, e).into());
             }
             Err(e) if strict => {
                 return Err(anyhow::anyhow!(
@@ -4365,14 +4390,12 @@ fn materialize_proxy_providers(
     Ok(out)
 }
 
-/// The registry map one `build_proxy_layer` produces plus the names it
-/// bound to unavailable placeholders — [`check_ntp_dialer_target`] needs
-/// the set: `contains_key` alone cannot tell a placeholder (every dial
-/// fails) from a live leaf.
-type BuiltProxyLayer = (
-    HashMap<SmolStr, Arc<dyn Proxy>>,
-    std::collections::HashSet<SmolStr>,
-);
+struct BuiltProxyLayer {
+    proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+    /// A registry lookup alone cannot distinguish these from live leaves.
+    placeholder_names: std::collections::HashSet<SmolStr>,
+    global_auto_created: bool,
+}
 
 /// Build the complete proxy layer for one config: built-ins, `proxies:` leaf
 /// adapters, `dialer-proxy` chains, proxy groups and the auto-created GLOBAL
@@ -4930,7 +4953,11 @@ fn build_proxy_layer(
 
     seed_chain_owners(&dialer_edges.declared, &proxies);
 
-    Ok((proxies, placeholder_names))
+    Ok(BuiltProxyLayer {
+        proxies,
+        placeholder_names,
+        global_auto_created,
+    })
 }
 
 /// Tell each automatic group used as a `dialer-proxy` which outbounds dial
@@ -4998,10 +5025,13 @@ impl CandidateProviderRoutes {
                 )
                 .map_err(anyhow::Error::msg)?
                 .with_legacy_dialer_prefix(prefix);
+                if provider.is_inline_vehicle() {
+                    provider.initial_load_blocking(true)?;
+                }
                 Ok((name.to_owned(), Arc::new(provider)))
             })
             .collect::<anyhow::Result<_>>()?;
-        let (proxies, _) =
+        let BuiltProxyLayer { proxies, .. } =
             build_proxy_layer(raw, None, &providers, None, &registry, &dns_cell, true)?;
         registry.publish(Arc::new(proxies.clone()));
         Ok(Self {
@@ -5047,6 +5077,7 @@ impl CandidateProviderRoutes {
             &scan_lines,
             Some(&self.proxies),
             &chained_provider_names(&self.providers),
+            None,
         )
         .await;
         build_parser_context_with_geo_async(raw.clone(), geo, payloads).await
@@ -5108,7 +5139,7 @@ fn prefetch_proxy_map(
     // cycle) hard-fails the real build with the same error; surface it
     // now instead of letting default-proxy provider/geodata fetches
     // egress direct on a config that intends chained egress.
-    let (map, _) = build_proxy_layer(
+    let BuiltProxyLayer { proxies: map, .. } = build_proxy_layer(
         raw,
         None,
         providers,
@@ -5284,7 +5315,11 @@ fn rebuild_from_raw_impl(
         provider_dns_cell,
         &mut dropped,
     )?;
-    let (proxies, placeholder_names) = build_proxy_layer(
+    let BuiltProxyLayer {
+        proxies,
+        placeholder_names,
+        global_auto_created,
+    } = build_proxy_layer(
         raw,
         resolver,
         &candidate_providers,
@@ -5438,7 +5473,6 @@ fn rebuild_from_raw_impl(
         }
         _ => HashMap::new(),
     };
-
     let strict_key_present =
         rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
     let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
@@ -5452,6 +5486,17 @@ fn rebuild_from_raw_impl(
         |name| proxies.contains_key(name),
     )
     .map_err(|e| rule_admission_err(&e))?;
+
+    let mut local_application_rules = rule_parser::parse_rules(
+        raw.local_application_rules.as_deref().unwrap_or_default(),
+        &meow_rules::ParserContext::empty(),
+        true,
+    )
+    .map_err(|error| rule_admission_err(&anyhow::anyhow!("local-application-rules: {error}")))?;
+    if global_auto_created {
+        // A synthetic GLOBAL cannot stand in for a declared application target.
+        local_application_rules.retain(|rule| rule.adapter() != "GLOBAL");
+    }
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
     // defined block — plain, conditional or fallback form alike (issue
@@ -5478,6 +5523,14 @@ fn rebuild_from_raw_impl(
             }
         }
     }
+    check_declared_rule_targets(
+        raw,
+        &proxies,
+        &candidate_providers,
+        &ruleset_map,
+        ctx,
+        &sub_rules,
+    )?;
 
     // A rematch node's `target-sub-rule` names a block by reference only —
     // like `SUB-RULE` references, a miss falls back to the main rule list
@@ -5514,6 +5567,7 @@ fn rebuild_from_raw_impl(
     Ok(RebuildResult {
         proxies,
         rules,
+        local_application_rules,
         sub_rules,
         dialer_registry: registry.clone(),
         rule_providers,
@@ -5682,6 +5736,77 @@ pub fn sniffer_config_from_raw(raw: &raw::RawConfig) -> Result<SnifferConfig, an
     parse_sniffer_config(raw, raw.strict.unwrap_or(false))
 }
 
+/// Resolve an address filter against the provider generation currently
+/// published by the app or controller.
+pub fn sniffer_rule_set_lookup(
+    providers: Arc<parking_lot::RwLock<HashMap<String, Arc<rule_provider::RuleProvider>>>>,
+) -> impl Fn(&str, IpAddr) -> bool + Send + Sync {
+    use meow_rules::{RuleSet, RuleSetBehavior};
+
+    move |name, ip| {
+        let provider = providers.read().get(name).cloned();
+        provider.is_some_and(|provider| {
+            provider.behavior != RuleSetBehavior::Domain
+                && provider.matches(
+                    &meow_common::Metadata {
+                        dst_ip: Some(ip),
+                        ..Default::default()
+                    },
+                    &meow_common::RuleMatchHelper,
+                )
+        })
+    }
+}
+
+fn parse_sniffer_address_filter(
+    raw: &raw::RawConfig,
+    field: &str,
+    values: Option<&[String]>,
+) -> anyhow::Result<meow_common::sniffer::SnifferAddressFilter> {
+    use meow_rules::RuleSetBehavior;
+
+    let mut filter = meow_common::sniffer::SnifferAddressFilter::default();
+    for (index, entry) in values.unwrap_or_default().iter().enumerate() {
+        let entry = entry.trim();
+        if let Some((_, names)) = entry
+            .split_once(':')
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("rule-set"))
+        {
+            for name in names.split(',').map(str::trim) {
+                let provider = raw
+                    .rule_providers
+                    .as_ref()
+                    .and_then(|providers| providers.get(name))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("sniffer.{field}[{index}]: unknown rule-set '{name}'")
+                    })?;
+                let behavior = provider
+                    .behavior
+                    .parse::<RuleSetBehavior>()
+                    .map_err(|error| {
+                        anyhow::anyhow!("sniffer.{field}[{index}]: rule-set '{name}': {error}")
+                    })?;
+                if behavior == RuleSetBehavior::Domain {
+                    anyhow::bail!(
+                        "sniffer.{field}[{index}]: rule-set '{name}' must use ipcidr or classical behavior"
+                    );
+                }
+                filter.rule_sets.push(name.into());
+            }
+        } else {
+            let net = entry.parse::<ipnet::IpNet>().map_err(|error| {
+                anyhow::anyhow!("sniffer.{field}[{index}]: invalid CIDR '{entry}': {error}")
+            })?;
+            filter.cidrs.push(net.trunc());
+        }
+    }
+    filter.cidrs.sort_unstable();
+    filter.cidrs.dedup();
+    filter.rule_sets.sort_unstable();
+    filter.rule_sets.dedup();
+    Ok(filter)
+}
+
 fn parse_sniffer_config(
     raw: &raw::RawConfig,
     strict: bool,
@@ -5712,21 +5837,31 @@ fn parse_sniffer_config(
             }
 
             // Parse per-protocol port lists.
+            let override_destination = rs.override_destination.unwrap_or(false);
             let mut tls_ports: Vec<u16> = Vec::new();
             let mut http_ports: Vec<u16> = Vec::new();
             let mut quic_ports: Vec<u16> = Vec::new();
+            let mut tls_override_destination = None;
+            let mut http_override_destination = None;
+            let mut quic_override_destination = None;
             if let Some(sniff_map) = rs.sniff.as_ref() {
                 for (key, proto) in sniff_map {
+                    let local_override = proto
+                        .override_destination
+                        .filter(|value| *value != override_destination);
                     match key.to_uppercase().as_str() {
                         "TLS" => {
                             tls_ports = proto.ports.clone().unwrap_or_default();
+                            tls_override_destination = local_override;
                         }
                         "HTTP" => {
                             http_ports = proto.ports.clone().unwrap_or_default();
+                            http_override_destination = local_override;
                         }
                         "QUIC" => {
                             // Upstream's default port for QUIC.
                             quic_ports = proto.ports.clone().unwrap_or_else(|| vec![443]);
+                            quic_override_destination = local_override;
                         }
                         // An unrecognized key is a typo'd/dead declaration —
                         // a defect under strict (issue #533 review).
@@ -5791,12 +5926,25 @@ fn parse_sniffer_config(
                 enable,
                 timeout: std::time::Duration::from_millis(timeout_ms),
                 parse_pure_ip: rs.parse_pure_ip.unwrap_or(true),
-                override_destination: rs.override_destination.unwrap_or(false),
+                override_destination,
+                tls_override_destination,
+                http_override_destination,
+                quic_override_destination,
                 tls_ports,
                 http_ports,
                 quic_ports,
                 skip_domain: normalize_domains(&rs.skip_domain),
                 force_domain: normalize_domains(&rs.force_domain),
+                skip_src_address: parse_sniffer_address_filter(
+                    raw,
+                    "skip-src-address",
+                    rs.skip_src_address.as_deref(),
+                )?,
+                skip_dst_address: parse_sniffer_address_filter(
+                    raw,
+                    "skip-dst-address",
+                    rs.skip_dst_address.as_deref(),
+                )?,
             })
         }
         None if has_tproxy_sni => {
@@ -5815,6 +5963,7 @@ fn parse_sniffer_config(
                 quic_ports: Vec::new(),
                 skip_domain: Vec::new(),
                 force_domain: Vec::new(),
+                ..SnifferConfig::default()
             })
         }
         None => Ok(SnifferConfig::default()),
@@ -6208,6 +6357,7 @@ async fn ensure_geodata(
     scan_lines: &[String],
     map: Option<&HashMap<SmolStr, Arc<dyn Proxy>>>,
     chained_providers: &std::collections::HashSet<String>,
+    startup_cache: Option<&geodata::StartupGeoCache>,
 ) {
     if is_offline_validate() {
         // Validate local databases when present; missing databases use empty
@@ -6234,7 +6384,9 @@ async fn ensure_geodata(
 
     for (url, dest) in downloads {
         info!("geodata: downloading {} to {}", url, dest.display());
-        if let Err(e) = geodata::download_and_replace(url, &dest, &egress).await {
+        if let Err(e) =
+            geodata::download_and_replace_with_cache(url, &dest, &egress, startup_cache).await
+        {
             warn!("geodata: failed to download {} — {:#}", url, e);
         }
     }
@@ -6276,6 +6428,7 @@ fn ensure_geodata_blocking(
                         scan_lines,
                         Some(map),
                         chained_providers,
+                        None,
                     ));
                     Ok::<(), std::io::Error>(())
                 })
@@ -6616,12 +6769,21 @@ fn dns_policy_uses_geosite(raw: &raw::RawConfig) -> bool {
     dns_parser::dns_policy_keys(raw)
         .flat_map(dns_parser::expand_policy_keys)
         .any(|key| key.to_ascii_lowercase().starts_with("geosite:"))
+        || raw.dns.as_ref().is_some_and(|dns| {
+            dns.fake_ip_rules()
+                .iter()
+                .any(|line| line_references_geosite(line))
+        })
 }
 
 fn collect_dns_policy_geosite_categories(
     raw: &raw::RawConfig,
 ) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
+    let mut out = raw
+        .dns
+        .as_ref()
+        .map(|dns| collect_geosite_categories(dns.fake_ip_rules()))
+        .unwrap_or_default();
     for expanded in dns_parser::dns_policy_keys(raw).flat_map(dns_parser::expand_policy_keys) {
         let lower = expanded.to_ascii_lowercase();
         let Some(rest) = lower.strip_prefix("geosite:") else {
@@ -9229,6 +9391,92 @@ fn rule_admission_err(e: &anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(RuleAdmissionRejection(format!("{e:#}")))
 }
 
+/// Diagnose references to declared groups that failed to enter the route
+/// table. A group wired to a live provider may have an empty member list
+/// while that provider refreshes.
+fn check_declared_rule_targets(
+    raw: &raw::RawConfig,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    providers: &HashMap<String, Arc<ProxyProvider>>,
+    rulesets: &HashMap<String, Arc<dyn meow_rules::RuleSet>>,
+    ctx: &meow_rules::ParserContext,
+    sub_rules: &sub_rules_parser::SubRuleBlocks,
+) -> anyhow::Result<()> {
+    let unavailable: HashMap<_, _> = raw
+        .proxy_groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|group| !proxies.contains_key(group.name.as_str()))
+        .map(|group| (group.name.as_str(), group))
+        .collect();
+    if unavailable.is_empty() {
+        return Ok(());
+    }
+    let absent_provider = proxy_provider::provider_definitions(raw)
+        .map(|(name, _, _)| name)
+        .filter(|name| !providers.contains_key(*name))
+        .min();
+
+    let mut blocks: Vec<_> = raw.sub_rules.iter().flatten().collect();
+    blocks.sort_by(|a, b| a.0.cmp(b.0));
+    let sources = std::iter::once(("rules".to_owned(), raw.rules.as_deref().unwrap_or_default()))
+        .chain(blocks.into_iter().map(|(name, lines)| {
+            (
+                format!(
+                    "sub-rules.{:?}",
+                    rule_parser::diagnostic_source_component(name)
+                ),
+                lines.as_slice(),
+            )
+        }));
+    for (source, lines) in sources {
+        for (index, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Ok(rule) = rule_parser::parse_one_rule_or_subrule(line, rulesets, ctx, sub_rules)
+            else {
+                continue;
+            };
+            let fallback;
+            let target = if rule.rule_type() == meow_common::RuleType::SubRule {
+                fallback = sub_rules_parser::parse_sub_rule_reference(line)
+                    .ok()
+                    .flatten()
+                    .and_then(|reference| reference.fallback);
+                fallback.as_deref().unwrap_or_default()
+            } else {
+                rule.adapter()
+            };
+            if let Some(group) = unavailable.get(target) {
+                let target = rule_parser::input_excerpt(target);
+                let missing_provider = if group.include_all.unwrap_or(false)
+                    || group.include_all_providers.unwrap_or(false)
+                {
+                    absent_provider
+                } else {
+                    group
+                        .use_providers
+                        .iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .find(|name| !providers.contains_key(*name))
+                };
+                let provider_detail = missing_provider.map_or_else(String::new, |name| {
+                    let name = rule_parser::input_excerpt(name);
+                    format!(" (proxy-provider {name:?} did not load)")
+                });
+                return Err(rule_admission_err(&anyhow::anyhow!(
+                    "{source}[{index}]: declared proxy group {target:?} is unavailable{provider_detail}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `ntp.enable + dialer-proxy` reference gate every prospective
 /// routing publication runs (issue #974): an enabled named target must
 /// resolve to a built top-level proxy/group or `DIRECT` — provider-only
@@ -9518,7 +9766,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
     let strict = raw.strict.unwrap_or(false);
     let mut resolvable: std::collections::HashSet<&str> =
         BUILTIN_ADAPTER_NAMES.iter().copied().collect();
-    let mut landed_leaves = 0usize;
+    let mut landed_leaves = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for block in raw.proxies.as_deref().unwrap_or(&[]) {
         // Same determination the leaf pass applies: a name that can never
@@ -9535,7 +9783,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
         // the built map's slot exactly like a live adapter.
         if declared_leaf_binding(n, raw).is_some() {
             resolvable.insert(n);
-            landed_leaves += 1;
+            landed_leaves.push(n);
         }
     }
     // Only a provider that would construct supplies member slots —
@@ -9582,7 +9830,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
                 still.push(g);
                 continue;
             }
-            if declared_group_would_land(g, &resolvable, &providers, landed_leaves, strict) {
+            if declared_group_would_land(g, &resolvable, &providers, &landed_leaves, strict) {
                 landed.insert(g.name.as_str());
                 resolvable.insert(g.name.as_str());
                 progress = true;
@@ -9595,7 +9843,7 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
         }
         if !progress {
             for g in &still {
-                if declared_group_would_land(g, &resolvable, &providers, landed_leaves, strict) {
+                if declared_group_would_land(g, &resolvable, &providers, &landed_leaves, strict) {
                     landed.insert(g.name.as_str());
                     resolvable.insert(g.name.as_str());
                 }
@@ -9646,7 +9894,7 @@ fn declared_group_would_land(
     g: &raw::RawProxyGroup,
     resolvable: &std::collections::HashSet<&str>,
     providers: &std::collections::HashSet<&str>,
-    landed_leaves: usize,
+    landed_leaves: &[&str],
     strict: bool,
 ) -> bool {
     if !declared_group_type_buildable(&g.group_type) {
@@ -9656,6 +9904,9 @@ fn declared_group_would_land(
     if crate::proxy_provider::GroupFilter::from_raw_group(g).is_err() {
         return false;
     }
+    let Ok(static_filter) = proxy_parser::StaticGroupFilter::from_group(g) else {
+        return false;
+    };
     let is_relay = g.group_type == "relay";
     let proxy_names = g.proxies.as_deref().unwrap_or(&[]);
     // `parse_proxy_group_inner` consults `use:` only when include-all
@@ -9683,10 +9934,13 @@ fn declared_group_would_land(
     }
     let mut members = proxy_names
         .iter()
-        .filter(|n| resolvable.contains(n.as_str()))
+        .filter(|n| resolvable.contains(n.as_str()) && static_filter.keep_explicit(n))
         .count();
-    if g.include_all_proxies.unwrap_or(false) {
-        members += landed_leaves;
+    if static_filter.expand {
+        members += landed_leaves
+            .iter()
+            .filter(|name| static_filter.keep_expanded(name))
+            .count();
     }
     // Provider slots never supply relay members — a `use:` there is
     // inert (issue #533) — so they count only for the other types.
@@ -10296,14 +10550,12 @@ fn build_named_listeners(
                 );
             }
         }
-        for (key, set) in [("padding-scheme", raw_l.padding_scheme.is_some())] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: anytls`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
+        if raw_l.padding_scheme.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
+            warn!(
+                "listeners[{}].padding-scheme: only meaningful on `type: anytls`, ignored; \
+                 remove it to suppress this warning",
+                raw_l.name
+            );
         }
         // VLESS-only fields set on another listener type warn — same
         // shape. (`type: vless` validates these keys inside its own
@@ -10524,8 +10776,17 @@ fn build_named_listeners(
 /// [`resource_cache_dir_for_config_path`] of the config file, or `None`
 /// for a document with no backing file (`--config-string`).
 pub async fn build_config(
+    raw: raw::RawConfig,
+    cache_dir: Option<&Path>,
+) -> Result<Config, anyhow::Error> {
+    build_config_with_geo_cache(raw, cache_dir, None).await
+}
+
+/// Build with Geo publication tracked across cancellation of the startup future.
+pub async fn build_config_with_geo_cache(
     mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
+    startup_cache: Option<&geodata::StartupGeoCache>,
 ) -> Result<Config, anyhow::Error> {
     let base_profile = profile_modules::apply(&mut raw)?;
     dns_parser::validate_node_policy_sources(&raw)?;
@@ -10544,7 +10805,7 @@ pub async fn build_config(
     // live (issue #974 review).
     let previous_ua = meow_common::global_ua();
     meow_common::set_global_ua(validate_global_ua(raw.global_ua.as_deref())?);
-    let mut built = build_config_inner(raw, cache_dir).await;
+    let mut built = build_config_inner(raw, cache_dir, startup_cache).await;
     match &mut built {
         Ok(config) => {
             if let Some(profile) = base_profile {
@@ -10563,6 +10824,7 @@ pub async fn build_config(
 async fn build_config_inner(
     mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
+    startup_cache: Option<&geodata::StartupGeoCache>,
 ) -> Result<Config, anyhow::Error> {
     // Local shape/range gates BEFORE any candidate network work (issue
     // #974): a defect in `ntp:`/`keep-alive-*`/`tcp-*`/`listeners:`/`tun:`
@@ -10792,6 +11054,7 @@ async fn build_config_inner(
         &geo_scan_lines,
         prefetch_proxies.as_deref().map(|p| &p.map),
         &chained_provider_names(&proxy_providers),
+        startup_cache,
     )
     .await;
     drop(geo_scan_lines);
@@ -10875,7 +11138,7 @@ async fn build_config_inner(
     // re-asserts the same object on every later install (issue #974).
     *provider_dns_cell.write() = Some(Arc::clone(&dns_config.resolver_slot));
 
-    let (proxies, rules, sub_rules, _) = {
+    let (proxies, rules, local_application_rules, sub_rules) = {
         let res = rebuild_from_raw_impl_async(
             raw.clone(),
             cache_dir_buf.clone(),
@@ -10893,7 +11156,12 @@ async fn build_config_inner(
             Some(rule_providers.clone()),
         )
         .await?;
-        (res.proxies, res.rules, res.sub_rules, res.dialer_registry)
+        (
+            res.proxies,
+            res.rules,
+            res.local_application_rules,
+            res.sub_rules,
+        )
     };
 
     // Listener config — `named_listeners`, `tcp_keepalive` and `lan_acl`
@@ -11013,6 +11281,7 @@ async fn build_config_inner(
         provider_dialer_registry,
         provider_dns_cell,
         rules,
+        local_application_rules,
         sub_rules,
         rule_providers,
         dropped_providers,
@@ -12264,18 +12533,50 @@ mod dialer_proxy_tests {
         );
     }
 
-    /// `include-all-proxies` expands to every top-level proxy — same self-route.
+    /// Both static expansion switches can close a dialer cycle. The
+    /// expanded name filter can keep the dialer source out of that cycle.
     #[test]
-    fn include_all_proxies_group_is_a_config_error() {
-        let mut proxies = registry(&["A", "B"]);
-        let mut g = raw_group("G", &[]);
-        g.include_all_proxies = Some(true);
-        let err = apply_chains_with_groups(&mut proxies, &[raw_proxy("A", Some("G"))], &[g])
-            .expect_err("an include-all-proxies dialer must be rejected");
-        assert!(
-            err.to_string().contains("through group membership"),
-            "unexpected: {err}"
-        );
+    fn include_all_group_dialer_cycle_respects_static_filter() {
+        for flag in ["include-all", "include-all-proxies"] {
+            let raw = |filter| {
+                parse_raw_yaml(&format!(
+                    "strict: true\nproxies:\n\
+                       - {{name: A, type: http, server: 127.0.0.1, port: 12345, dialer-proxy: G}}\n\
+                       - {{name: B, type: direct}}\n\
+                     proxy-groups:\n\
+                       - {{name: G, type: select, {flag}: true{filter}}}\n"
+                ))
+                .unwrap()
+            };
+            let err = rebuild_from_raw(&raw(""))
+                .err()
+                .expect("static expansion into the dialer source must be rejected");
+            assert!(
+                err.to_string().contains("through group membership"),
+                "unexpected: {err}"
+            );
+            let config = rebuild_from_raw(&raw(", filter: '^B$'")).unwrap();
+            assert_eq!(config.proxies["G"].members().unwrap(), ["B"]);
+        }
+    }
+
+    #[test]
+    fn declared_group_admission_uses_filtered_static_expansion() {
+        let raw = |filter| {
+            parse_raw_yaml(&format!(
+                "proxies: [{{name: node, type: direct}}]\n\
+                 proxy-groups: [{{name: G, type: select, include-all: true, filter: {filter}}}]\n"
+            ))
+            .unwrap()
+        };
+        for (filter, expected) in [("'^node$'", true), ("'^missing$'", false)] {
+            let raw = raw(filter);
+            assert_eq!(declared_group_lands("G", &raw, None), expected);
+            assert_eq!(
+                rebuild_from_raw(&raw).unwrap().proxies.contains_key("G"),
+                expected
+            );
+        }
     }
 
     /// A group-valued dialer that cannot reach back to its source is fine.
@@ -13913,7 +14214,15 @@ mod geoip_context_tests {
             "both DBs are referenced and missing"
         );
 
-        super::ensure_geodata(&raw, &geo, &scan, None, &std::collections::HashSet::new()).await;
+        super::ensure_geodata(
+            &raw,
+            &geo,
+            &scan,
+            None,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await;
 
         assert!(
             asn_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
@@ -13949,7 +14258,15 @@ mod geoip_context_tests {
             "the mmdb is referenced and missing"
         );
 
-        super::ensure_geodata(&raw, &geo, &scan, None, &std::collections::HashSet::new()).await;
+        super::ensure_geodata(
+            &raw,
+            &geo,
+            &scan,
+            None,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await;
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -13961,7 +14278,15 @@ mod geoip_context_tests {
         let geo = GeoDataConfig { proxy: None, ..geo };
         let raw = raw_with_rules(vec!["GEOIP,CN,DIRECT", "MATCH,REJECT"]);
         let scan = collect_geo_scan_lines(&raw, &rule_provider::PrefetchedPayloads::default());
-        super::ensure_geodata(&raw, &geo, &scan, None, &std::collections::HashSet::new()).await;
+        super::ensure_geodata(
+            &raw,
+            &geo,
+            &scan,
+            None,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await;
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,

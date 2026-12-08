@@ -936,6 +936,9 @@ pub struct RawConfig {
     pub proxy_providers: Option<HashMap<String, RawProxyProvider>>,
     pub delay_test_timeout: Option<u64>,
     pub rules: Option<Vec<String>>,
+    /// Local TUN application rules evaluated separately from ordinary rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_application_rules: Option<Vec<String>>,
     /// Ordered rules, Hosts and DNS overlays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_modules: Option<Vec<RawProfileModule>>,
@@ -1651,8 +1654,8 @@ pub struct RawDns {
     pub fake_ip_range: Option<String>,
     /// Optional additional IPv6 fake-IP pool (mihomo `fake-ip-range6`).
     pub fake_ip_range6: Option<String>,
-    /// Fake-IP filter mode: `blacklist` (default) or `whitelist`. Controls
-    /// how `fake_ip_filter` patterns are interpreted.
+    /// Fake-IP filter mode: `blacklist` (default), `whitelist`, or `rule`.
+    /// Rule mode interprets `fake_ip_filter` in declaration order.
     pub fake_ip_filter_mode: Option<String>,
     /// If true, the fake-IP host↔ip map is persisted to disk and survives
     /// restarts. The on-disk file is `fakeip-v4.json` / `fakeip-v6.json`
@@ -1741,6 +1744,19 @@ pub struct RawDns {
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
+}
+
+impl RawDns {
+    pub(crate) fn fake_ip_rules(&self) -> &[String] {
+        if self.enable == Some(true)
+            && self.enhanced_mode.as_deref() == Some("fake-ip")
+            && self.fake_ip_filter_mode.as_deref() == Some("rule")
+        {
+            self.fake_ip_filter.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        }
+    }
 }
 
 /// A nameserver-policy value: either a single URL string or a list of URLs.
@@ -1910,6 +1926,8 @@ impl RawProxyGroup {
 pub struct RawProxyProvider {
     #[serde(rename = "type")]
     pub provider_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Vec<HashMap<String, serde_json::Value>>>,
     pub url: Option<String>,
     pub path: Option<String>,
     pub interval: Option<u64>,
@@ -2095,6 +2113,8 @@ pub struct RawSniffer {
     pub sniff: Option<HashMap<String, RawSniffProtocol>>,
     pub force_domain: Option<Vec<String>>,
     pub skip_domain: Option<Vec<String>>,
+    pub skip_src_address: Option<Vec<String>>,
+    pub skip_dst_address: Option<Vec<String>>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
@@ -2105,6 +2125,7 @@ pub struct RawSniffer {
 pub struct RawSniffProtocol {
     #[serde(default, deserialize_with = "deserialize_port_list")]
     pub ports: Option<Vec<u16>>,
+    pub override_destination: Option<bool>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,

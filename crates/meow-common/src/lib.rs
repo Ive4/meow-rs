@@ -22,6 +22,18 @@ pub const MAX_DURATION_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 /// (Go's zero `time.Time`) — see the compat doc.
 pub const EPOCH_RFC3339: &str = "1970-01-01T00:00:00Z";
 
+static MANAGED_DESKTOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Select the host-managed process policy before loading configuration.
+pub fn enable_managed_desktop() {
+    MANAGED_DESKTOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the desktop host selected the managed process policy.
+pub fn managed_desktop() -> bool {
+    MANAGED_DESKTOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub mod acl;
 pub mod adapter;
 pub mod adapter_type;

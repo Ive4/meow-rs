@@ -50,6 +50,11 @@ impl ListenerTasks {
     }
 }
 
+#[cfg(any(
+    feature = "listener-socks5",
+    feature = "listener-shadowsocks",
+    feature = "listener-tproxy"
+))]
 pub(crate) fn spawn<F>(future: F) -> JoinHandle<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -60,6 +65,11 @@ where
     }
 }
 
+#[cfg(any(
+    feature = "listener-socks5",
+    feature = "listener-shadowsocks",
+    all(feature = "listener-tproxy", any(target_os = "linux", test))
+))]
 pub(crate) fn track<F>(future: F) -> JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
@@ -71,10 +81,10 @@ where
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(feature = "listener-tproxy", any(target_os = "linux", test)))]
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(feature = "listener-tproxy", any(target_os = "linux", test)))]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();

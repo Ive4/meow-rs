@@ -11383,23 +11383,18 @@ async fn put_configs_lan_acl_rejected_before_commit() {
         );
     }
 
-    // PATCH is not an ACL surface (the ACL is a startup snapshot): the
-    // keys are simply not modeled by the patch schema, so this is a
-    // no-op that leaves the committed document alone.
-    let resp = create_router(Arc::clone(&state))
-        .oneshot(
-            Request::builder()
-                .method("PATCH")
-                .uri("/configs")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(
-                    serde_json::json!({"lan-allowed-ips": ["1.2.3.0/24"]}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    // A requested ACL change requires a restart and rejects the whole patch.
+    let before = get_configs_json(&state).await;
+    let resp = patch_configs(
+        &state,
+        serde_json::json!({"lan-allowed-ips": ["1.2.3.0/24"], "mode": "direct"}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let body = body_json(resp).await;
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("lan-allowed-ips") && message.contains("restart"));
+    assert_eq!(get_configs_json(&state).await, before);
     {
         let raw = state.raw_config.read();
         assert_eq!(
@@ -12235,6 +12230,85 @@ async fn get_configs_json(state: &Arc<AppState>) -> serde_json::Value {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     body_json(resp).await
+}
+
+#[tokio::test]
+async fn patch_configs_tcp_ports_require_runtime_owner() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state_default();
+    let before = get_configs_json(&state).await;
+    let response = patch_configs(
+        &state,
+        serde_json::json!({"mixed-port": 7891, "mode": "direct"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(get_configs_json(&state).await, before);
+
+    let response = patch_configs(
+        &state,
+        serde_json::json!({"mixed-port": before["mixed-port"], "mode": "direct"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_configs_json(&state).await["mode"], "direct");
+}
+
+#[cfg(feature = "listener-mixed")]
+#[tokio::test]
+async fn patch_configs_rebinds_and_disables_tun_after_admission() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.mixed_port = None;
+    raw.tun = Some(serde_saphyr::from_str("enable: true\nmtu: 1500").unwrap());
+    let acl = meow_config::resolve_lan_acl(&raw).unwrap();
+    let state = test_state(raw);
+    let listeners = Arc::new(meow_api::TcpListeners::new(
+        state.tunnel.clone(),
+        Arc::new(meow_listener::SnifferRuntime::new(Default::default())),
+        Arc::new(Default::default()),
+        Arc::new(acl),
+        Default::default(),
+    ));
+    let (handle, stopped) = fake_tun_handle();
+    state.tunnel.set_tun_handle(handle).await;
+    tokio::task::yield_now().await;
+
+    let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = occupied.local_addr().unwrap();
+    let request = || {
+        Request::patch("/configs")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "mode": "direct",
+                    "tun": {"enable": false},
+                    "mixed-port": address.port()
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    let router = create_router(Arc::clone(&state)).layer(axum::Extension(Arc::clone(&listeners)));
+    let before = get_configs_json(&state).await;
+    assert_eq!(before["tun"]["enable"], true);
+    let response = router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(get_configs_json(&state).await, before);
+    assert!(!stopped.load(Ordering::SeqCst));
+
+    drop(occupied);
+    let response = router.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let after = get_configs_json(&state).await;
+    assert_eq!(after["mixed-port"], address.port());
+    assert_eq!(after["mode"], "direct");
+    assert_eq!(after["tun"]["enable"], false);
+    assert!(stopped.load(Ordering::SeqCst));
+    drop(tokio::net::TcpStream::connect(address).await.unwrap());
+    listeners.shutdown().await;
 }
 
 /// A GUI's TUN switch (Clash Party, zashboard, …) sends

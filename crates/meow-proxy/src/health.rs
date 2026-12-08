@@ -986,8 +986,15 @@ async fn probe_once(
         // Same TlsLayer the proxies dial with (BoringSSL by default). Both
         // backends memoise the TLS context per (alpn, skip_cert_verify), so
         // building a layer per probe is a hash lookup, not a root-store clone.
-        let tls = TlsLayer::new(&TlsConfig::new(parsed.host.to_string()))
-            .map_err(|e| UrlTestError::from_error("tls sni", &e))?;
+        let config = TlsConfig::new(parsed.host.to_string());
+        let tls = if cfg!(all(target_os = "linux", not(target_env = "ohos")))
+            && meow_common::managed_desktop()
+        {
+            TlsLayer::with_system_roots(&config)
+        } else {
+            TlsLayer::new(&config)
+        }
+        .map_err(|e| UrlTestError::from_error("tls sni", &e))?;
         let tls = tls
             .connect(Box::new(conn))
             .await

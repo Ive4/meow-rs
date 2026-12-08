@@ -85,6 +85,7 @@ fn required_port(
 /// Wraps a ProxyAdapter to implement the full Proxy trait
 pub struct WrappedProxy {
     adapter: Box<dyn ProxyAdapter>,
+    declared_name: Option<SmolStr>,
     route_node: Option<AppRouteNode>,
     route_dialer: Option<DialerTarget>,
     route_transport: Option<Box<ChainedRouteTransport>>,
@@ -113,6 +114,7 @@ impl WrappedProxy {
     pub fn new(adapter: Box<dyn ProxyAdapter>) -> Self {
         Self {
             adapter,
+            declared_name: None,
             route_node: None,
             route_dialer: None,
             route_transport: None,
@@ -127,6 +129,11 @@ impl WrappedProxy {
             available: false,
             ..Self::new(adapter)
         }
+    }
+
+    pub(super) fn with_declared_name(mut self, name: &str) -> Self {
+        self.declared_name = Some(SmolStr::new(name));
+        self
     }
 
     fn with_app_route_source(
@@ -235,7 +242,9 @@ impl WrappedProxy {
 #[async_trait]
 impl ProxyAdapter for WrappedProxy {
     fn name(&self) -> &str {
-        self.adapter.name()
+        self.declared_name
+            .as_deref()
+            .unwrap_or_else(|| self.adapter.name())
     }
     fn adapter_type(&self) -> AdapterType {
         self.adapter.adapter_type()
@@ -816,6 +825,7 @@ pub(crate) fn parse_static_proxy(
             let adapter = parse_direct(name, config, ipv6, Some(slot))?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
+                    .with_declared_name(name)
                     .with_node_dialer_opts(parse_node_dialer_opts(config, name)?),
             ))
         }
@@ -1036,7 +1046,8 @@ pub fn node_selects_external_plugin(config: &HashMap<String, serde_json::Value>)
 /// Without `allow_external_plugin`, an `ss` node whose `plugin:` names an
 /// external SIP003 executable is rejected: that name reaches `Command::new`
 /// during adapter construction, so provider content would select a local
-/// binary (issue #513). Built-in/in-process plugins (`obfs`,
+/// binary (issue #513). The process policy applies even when a provider
+/// opts in. Built-in/in-process plugins (`obfs`,
 /// `simple-obfs`, `v2ray-plugin`, `gost-plugin`, `shadow-tls`, `restls`, `jls`,
 /// `kcptun`, `ech-tls-tunnel`) stay allowed — mihomo
 /// implements those in-process too, so gating them would diverge.  A built-in
@@ -1077,14 +1088,17 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     provider: Option<&str>,
     effective_dialer: Option<&str>,
-) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+) -> std::result::Result<WrappedProxy, StaticProxyError> {
     #[cfg(feature = "ssh")]
     if node_has_ssh_key_path(config) {
         return Err(StaticProxyError::invalid(
             "ssh: provider-sourced private-key must be inline".to_string(),
         ));
     }
-    if !allow_external_plugin && node_selects_external_plugin(config) {
+    if !allow_external_plugin
+        && crate::external_plugins_allowed()
+        && node_selects_external_plugin(config)
+    {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
         return Err(StaticProxyError::invalid(format!(
@@ -1095,14 +1109,14 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
         )));
     }
     let adapter = parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
-    Ok(Arc::new(adapter.with_app_route_source(
+    Ok(adapter.with_app_route_source(
         config,
         ipv6,
         provider,
         dialer.as_ref(),
         effective_dialer.or_else(|| dialer.named_target().map(DialerTarget::name)),
         global_client_fingerprint,
-    )))
+    ))
 }
 
 /// String-error form of the typed provider-node parser, kept for callers
@@ -1125,6 +1139,7 @@ pub fn parse_proxy_provider_node_with_fp(
         None,
         None,
     )
+    .map(|proxy| Arc::new(proxy) as Arc<dyn Proxy>)
     .map_err(StaticProxyError::into_message)
 }
 
@@ -1528,7 +1543,16 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
-    let adapter = parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
+    let mut adapter =
+        parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
+    if adapter.adapter_type() == AdapterType::Direct {
+        // The adapter itself names the built-in DIRECT. A static leaf has
+        // its own registry name for filtering and selecting group members.
+        let name = config["name"]
+            .as_str()
+            .expect("proxy parser validated name");
+        adapter = adapter.with_declared_name(name);
+    }
     Ok(Arc::new(adapter.with_app_route_source(
         config,
         ipv6,
@@ -1638,6 +1662,12 @@ fn parse_proxy_adapter(
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) => Some(value.as_str().ok_or("ss: `plugin` must be a string")?),
             };
+            let external_plugin = is_external_sip003_plugin(plugin);
+            if external_plugin && !crate::external_plugins_allowed() {
+                return Err(StaticProxyError::invalid(format!(
+                    "ss[{name}]: external plugins are disabled by process policy"
+                )));
+            }
             let plugin_opts_str = config.get("plugin-opts").and_then(serialize_plugin_opts);
             let client_fingerprint =
                 resolve_node_client_fingerprint(config, "ss", global_client_fingerprint, false)?;
@@ -1648,7 +1678,7 @@ fn parse_proxy_adapter(
             // constructing so the chained parse never spawns a copy of the
             // plugin process the direct re-parse then spawns again, and so
             // the user learns their `dialer-proxy` has no effect here.
-            if dialer.is_proxy() && is_external_sip003_plugin(plugin) {
+            if dialer.is_proxy() && external_plugin {
                 return Err(StaticProxyError::invalid(format!(
                     "ss[{name}]: `dialer-proxy` is not supported with the external \
                      SIP003 plugin '{}' — the plugin runs as a local subprocess and \
@@ -1657,21 +1687,15 @@ fn parse_proxy_adapter(
                 )));
             }
 
-            if is_external_sip003_plugin(plugin) && !crate::external_plugins_allowed() {
-                return Err(StaticProxyError::invalid(format!(
-                    "ss[{name}]: external plugins are disabled by process policy"
-                )));
-            }
             // Validation constructs adapters, but must never execute a plugin —
             // a dry-run mirror parse suppresses the same spawn
             // (`plugin_spawn_suppressed`) for its verdict-only needs.
-            let plugin = if (crate::is_offline_validate() || plugin_spawn_suppressed())
-                && is_external_sip003_plugin(plugin)
-            {
-                None
-            } else {
-                plugin
-            };
+            let plugin =
+                if external_plugin && (crate::is_offline_validate() || plugin_spawn_suppressed()) {
+                    None
+                } else {
+                    plugin
+                };
 
             #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
             let mut adapter = ShadowsocksAdapter::new(
@@ -6572,6 +6596,55 @@ pub fn parse_proxy_group_lenient_with_store(
     )
 }
 
+/// Filters the static part of groups that expand the top-level proxy list.
+/// The positive filter applies only to expanded names. The exclusion also
+/// applies to explicit names, matching mihomo's later aggregate exclusion.
+pub(super) struct StaticGroupFilter {
+    pub(super) expand: bool,
+    filter: Option<fancy_regex::Regex>,
+    exclude: Option<fancy_regex::Regex>,
+}
+
+impl StaticGroupFilter {
+    pub(super) fn from_group(
+        config: &crate::raw::RawProxyGroup,
+    ) -> std::result::Result<Self, String> {
+        // Relay has its own fixed-chain semantics. Only its existing
+        // include-all-proxies expansion contributes hops.
+        let relay = config.group_type == "relay";
+        let expand = config.include_all_proxies.unwrap_or(false)
+            || (!relay && config.include_all.unwrap_or(false));
+        let compile = |value: Option<&str>, field: &str| {
+            value
+                .filter(|value| expand && !relay && !value.is_empty())
+                .map(fancy_regex::Regex::new)
+                .transpose()
+                .map_err(|err| format!("group '{}': {field} regex error: {err}", config.name))
+        };
+        Ok(Self {
+            expand,
+            filter: compile(config.filter.as_deref(), "filter")?,
+            exclude: compile(config.exclude_filter.as_deref(), "exclude-filter")?,
+        })
+    }
+
+    pub(super) fn keep_explicit(&self, name: &str) -> bool {
+        !self
+            .exclude
+            .as_ref()
+            .is_some_and(|re| re.is_match(name).unwrap_or(false))
+    }
+
+    pub(super) fn keep_expanded(&self, name: &str) -> bool {
+        self.expand
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|re| re.is_match(name).unwrap_or(false))
+            && self.keep_explicit(name)
+    }
+}
+
 fn parse_proxy_group_inner(
     config: &crate::raw::RawProxyGroup,
     existing_proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
@@ -6583,20 +6656,23 @@ fn parse_proxy_group_inner(
     if config.group_type == "app-route" {
         return parse_app_route(config, existing_proxies, strict);
     }
-    let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
-
-    // Match mihomo: include only top-level `proxies:` entries, not built-ins
-    // or proxy groups that happen to have entered the registry already.
-    if config.include_all_proxies.unwrap_or(false) {
-        for p in include_all_proxies {
-            proxies.push(Arc::clone(p));
-        }
+    let static_filter = StaticGroupFilter::from_group(config)?;
+    let mut expanded = Vec::new();
+    if static_filter.expand {
+        expanded.extend(
+            include_all_proxies
+                .iter()
+                .filter(|proxy| static_filter.keep_expanded(proxy.name()))
+                .map(Arc::clone),
+        );
     }
+    let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
 
     let proxy_names = config.proxies.as_deref().unwrap_or(&[]);
     for name in proxy_names {
         match existing_proxies.get(name.as_str()) {
-            Some(proxy) => proxies.push(Arc::clone(proxy)),
+            Some(proxy) if static_filter.keep_explicit(name) => proxies.push(Arc::clone(proxy)),
+            Some(_) => {}
             None if strict => {
                 return Err(format!(
                     "group '{}' references unknown proxy '{}'",
@@ -6612,10 +6688,16 @@ fn parse_proxy_group_inner(
             }
         }
     }
+    // Mihomo places explicit names before the sorted expansion and preserves
+    // repeats. Relay keeps the existing expansion-first chain order.
+    if config.group_type == "relay" {
+        expanded.append(&mut proxies);
+        proxies = expanded;
+    } else {
+        proxies.append(&mut expanded);
+    }
 
-    // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
-    // provider-sourced members only, mirroring mihomo (static `proxies:`
-    // members bypass it — upstream never filters compatible providers).
+    // Provider slots keep their own live, group-filtered member views.
     let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
         .map_err(|e| format!("group '{}': {e}", config.name))?;
     let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
@@ -6940,8 +7022,7 @@ fn provider_member_fields(config: &crate::raw::RawProxyGroup) -> [(&'static str,
 /// Warn-once for each provider-member field present on a group type that
 /// never consumes provider slots (currently only `relay` — upstream
 /// `NewRelay` takes providers; `RelayGroup` here is static-only).
-/// `filter`/`exclude-*` act on provider members only on every group type,
-/// so they are inert wherever no provider can supply members.
+/// Relay's fixed chain bypasses the membership filters.
 fn warn_dropped_provider_fields(group_type: &str, name: &str, config: &crate::raw::RawProxyGroup) {
     for (field, present) in provider_member_fields(config) {
         if present {
@@ -8538,9 +8619,11 @@ tls: true
     }
 
     #[test]
-    fn parse_direct_without_dns_ok() {
+    fn parse_direct_without_dns_keeps_its_declared_name() {
         let cfg = direct_config("name: my-direct\ntype: direct\n");
-        assert!(parse_proxy(&cfg).is_ok());
+        let proxy = parse_proxy(&cfg).unwrap();
+        assert_eq!(proxy.adapter_type(), AdapterType::Direct);
+        assert_eq!(proxy.name(), "my-direct");
     }
 
     #[test]
@@ -8821,7 +8904,7 @@ tls: true
     async fn parse_anytls_rejects_enabled_ech_opts() {
         for extra in ["ech-opts: {enable: true}\n", "ech-opts: {config: QUJD}\n"] {
             let cfg = anytls_config(&format!("{ANYTLS_BASE}{extra}"));
-            let err = parse_proxy(&cfg).err().expect("must reject").to_string();
+            let err = parse_proxy(&cfg).err().expect("must reject");
             assert!(err.contains("ech-opts"), "{err}");
         }
     }
@@ -8838,7 +8921,7 @@ tls: true
     async fn parse_anytls_rejects_client_certificate() {
         for key in ["certificate", "private-key"] {
             let cfg = anytls_config(&format!("{ANYTLS_BASE}{key}: abc\n"));
-            let err = parse_proxy(&cfg).err().expect("must reject").to_string();
+            let err = parse_proxy(&cfg).err().expect("must reject");
             assert!(err.contains(key), "{err}");
         }
     }
@@ -9953,8 +10036,7 @@ tls: true
         );
     }
 
-    // `include-all-providers` is the upstream providers-only alias — wired
-    // identically to `include-all` (ours never pulls statics).
+    // `include-all-providers` enables only the provider expansion.
     #[cfg(feature = "ss")]
     #[tokio::test]
     async fn load_balance_include_all_providers_alias_wires_slots() {
@@ -10202,6 +10284,7 @@ tls: true
         std::fs::write(path, entries).unwrap();
         let raw = crate::raw::RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             age_secret_key: None,
             url: None,
             path: Some(path.to_str().unwrap().to_string()),

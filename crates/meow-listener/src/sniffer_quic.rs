@@ -590,6 +590,9 @@ fn initial_keys<'a>(
 }
 
 #[cfg(test)]
+pub(crate) use tests::client_initial;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -724,6 +727,11 @@ mod tests {
         f.extend_from_slice(&(0x4000 | u16::try_from(data.len()).unwrap()).to_be_bytes());
         f.extend_from_slice(data);
         f
+    }
+
+    pub(crate) fn client_initial(name: &str) -> Vec<u8> {
+        let dcid = hex("8394c8f03e515708");
+        seal_v1(&dcid, 0, &crypto(0, &client_hello(name)))
     }
 
     /// End to end: a ClientHello split over two Initials — the second

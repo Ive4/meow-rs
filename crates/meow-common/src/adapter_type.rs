@@ -111,6 +111,8 @@ pub enum ConnType {
     TProxy,
     Trojan,
     Tun,
+    /// Flow admitted through the native desktop capture owner's transport.
+    ManagedApplication,
     Tunnel,
     Tuic,
     Hysteria2,
@@ -141,6 +143,7 @@ impl fmt::Display for ConnType {
             ConnType::TProxy => write!(f, "TProxy"),
             ConnType::Trojan => write!(f, "Trojan"),
             ConnType::Tun => write!(f, "Tun"),
+            ConnType::ManagedApplication => write!(f, "ManagedApplication"),
             ConnType::Tunnel => write!(f, "Tunnel"),
             ConnType::Tuic => write!(f, "Tuic"),
             ConnType::Hysteria2 => write!(f, "Hysteria2"),

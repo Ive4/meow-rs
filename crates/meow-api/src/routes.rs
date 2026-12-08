@@ -1611,6 +1611,32 @@ fn reported_inet4(raw: Option<serde_json::Value>) -> Option<serde_json::Value> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct TcpPortPatch {
+    port: Option<u16>,
+    socks_port: Option<u16>,
+    mixed_port: Option<u16>,
+}
+
+impl TcpPortPatch {
+    fn changes(&self, raw: &RawConfig) -> bool {
+        self.port.is_some_and(|port| port != raw.port.unwrap_or(0))
+            || self
+                .socks_port
+                .is_some_and(|port| port != raw.socks_port.unwrap_or(0))
+            || self
+                .mixed_port
+                .is_some_and(|port| port != raw.mixed_port.unwrap_or(0))
+    }
+
+    fn merge_into(&self, raw: &mut RawConfig) {
+        raw.port = self.port.or(raw.port);
+        raw.socks_port = self.socks_port.or(raw.socks_port);
+        raw.mixed_port = self.mixed_port.or(raw.mixed_port);
+    }
+}
+
+#[derive(Deserialize)]
 struct UpdateConfigRequest {
     mode: Option<String>,
     #[serde(rename = "log-level")]
@@ -1646,10 +1672,55 @@ struct UpdateConfigRequest {
     #[serde(rename = "disable-keep-alive")]
     disable_keep_alive: Option<bool>,
     tun: Option<TunFields>,
+    #[serde(flatten)]
+    tcp_ports: TcpPortPatch,
+    #[serde(flatten)]
+    startup_fields: HashMap<String, serde_json::Value>,
+}
+
+fn changed_startup_patch_field<'a>(
+    raw: &RawConfig,
+    fields: &'a HashMap<String, serde_json::Value>,
+) -> Option<&'a str> {
+    use serde_json::to_value;
+
+    fields.iter().find_map(|(field, requested)| {
+        if requested.is_null() {
+            return None;
+        }
+        let current = match field.as_str() {
+            "authentication" => to_value(raw.authentication.as_deref().unwrap_or_default()),
+            "skip-auth-prefixes" => to_value(raw.skip_auth_prefixes.as_deref().unwrap_or_default()),
+            "lan-allowed-ips" => to_value(&raw.lan_allowed_ips),
+            "lan-disallowed-ips" => to_value(&raw.lan_disallowed_ips),
+            "sniffer" => to_value(&raw.sniffer),
+            "sniffing" => to_value(raw.sniffer.as_ref().map_or_else(
+                || raw.tproxy_sni.unwrap_or(false),
+                |sniffer| sniffer.enable.unwrap_or(false),
+            )),
+            "tproxy-sni" => to_value(raw.tproxy_sni.unwrap_or(false)),
+            "tcp-keepalive" => to_value(raw.tcp_keepalive),
+            "tcp-keepalive-idle" => to_value(raw.tcp_keepalive_idle),
+            "tcp-keepalive-interval" => to_value(raw.tcp_keepalive_interval),
+            "tcp-keepalive-probes" => to_value(raw.tcp_keepalive_probes),
+            "tproxy-port" => to_value(raw.tproxy_port.unwrap_or(0)),
+            "redir-port" => to_value(raw.redir_port.unwrap_or(0)),
+            "external-controller" => to_value(&raw.external_controller),
+            "external-controller-tls" => to_value(&raw.external_controller_tls),
+            "external-controller-unix" => to_value(&raw.external_controller_unix),
+            "external-controller-pipe" => to_value(&raw.external_controller_pipe),
+            "external-controller-cors" => to_value(&raw.external_controller_cors),
+            "secret" => to_value(raw.secret.as_deref().unwrap_or_default()),
+            "tls" => to_value(&raw.tls),
+            _ => return None,
+        };
+        (current.as_ref().ok() != Some(requested)).then_some(field.as_str())
+    })
 }
 
 async fn update_configs(
     State(state): State<Arc<AppState>>,
+    #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
     Json(mut body): Json<UpdateConfigRequest>,
 ) -> Response {
     // Validate every field first so we never partially apply on error.
@@ -1674,6 +1745,16 @@ async fn update_configs(
     // `raw_config.write()` here would race a concurrent PUT /configs,
     // whose candidate swap would clobber the patched fields (issue #514).
     let mutation = CONFIG_MUTATION.lock().await;
+    let ports_changed = {
+        let raw = state.raw_config.read();
+        if let Some(field) = changed_startup_patch_field(&raw, &body.startup_fields) {
+            return msg_err(
+                StatusCode::CONFLICT,
+                &format!("changing '{field}' requires a restart"),
+            );
+        }
+        body.tcp_ports.changes(&raw)
+    };
     // The routing-mark refusal gate runs before ANY mutation below —
     // under pinned managed tproxy rules a change rejects the whole PATCH
     // rather than partially apply it (same refusal `PUT /configs`
@@ -1799,6 +1880,42 @@ async fn update_configs(
             (raw.tun.as_ref() != Some(&tun)).then_some(tun)
         }
     };
+    // Hold replacements before reconciling TUN or publishing any fields.
+    // A failed admission drops the candidate sockets and leaves the live
+    // listeners and all other PATCH fields alone.
+    let unavailable = || {
+        msg_err(
+            StatusCode::CONFLICT,
+            "controller does not manage TCP listener ports",
+        )
+    };
+    #[cfg(not(feature = "listener-mixed"))]
+    if ports_changed {
+        return unavailable();
+    }
+    #[cfg(feature = "listener-mixed")]
+    let tcp_listeners = if ports_changed {
+        let Some(axum::Extension(listeners)) = tcp else {
+            return unavailable();
+        };
+        let mut candidate = state.raw_config.read().clone();
+        body.tcp_ports.merge_into(&mut candidate);
+        let desired = match meow_config::resolve_named_listeners(&candidate) {
+            Ok(desired) => desired,
+            Err(err) => {
+                return msg_err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("listeners config error: {err}"),
+                );
+            }
+        };
+        match prepare_tcp_listener_update(&state, &listeners, &candidate, &desired).await {
+            Ok(update) => update,
+            Err((status, message)) => return msg_err(status, &message),
+        }
+    } else {
+        None
+    };
     // The remaining writes share one commit shape — packaged so the TUN
     // arm can carry the identical tail inside the owned task.
     let tail = PatchTail {
@@ -1810,6 +1927,9 @@ async fn update_configs(
         tcp_concurrent: body.tcp_concurrent,
         find_process_mode: body.find_process_mode,
         keepalive,
+        tcp_ports: ports_changed.then_some(body.tcp_ports),
+        #[cfg(feature = "listener-mixed")]
+        tcp_listeners,
     };
     // Apply the fallible sides first — committing mode before a failed
     // step would partially apply the PATCH (issue #514). TUN goes first:
@@ -1864,13 +1984,20 @@ async fn update_configs(
                 )
                     .into_response();
             }
-            finish_patch_writes(&state, tail)
+            finish_patch_writes(&state, tail).await
         })
         .await;
         let _mutation = lane;
         return response;
     }
-    finish_patch_writes(&state, tail)
+    if ports_changed {
+        let (_lane, response) = run_owned_mutation(&state, mutation, |state| async move {
+            finish_patch_writes(&state, tail).await
+        })
+        .await;
+        return response;
+    }
+    finish_patch_writes(&state, tail).await
 }
 
 /// The PATCH fields `finish_patch_writes` installs and writes into the
@@ -1886,12 +2013,15 @@ struct PatchTail {
     tcp_concurrent: Option<bool>,
     find_process_mode: Option<meow_common::ProcessLookupMode>,
     keepalive: Option<(RawConfig, meow_common::OutboundTcpKeepalive)>,
+    tcp_ports: Option<TcpPortPatch>,
+    #[cfg(feature = "listener-mixed")]
+    tcp_listeners: Option<TcpListenerUpdate>,
 }
 
 /// Write `tail`'s fields into the committed document and the live
 /// process-globals — the PATCH's own commit point, run after every
 /// fallible step (the TUN reconcile, when present, already landed).
-fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
+async fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
     if let Some(level) = tail.log_level.as_deref() {
         if let Err(e) = crate::log_stream::reload_log_level(level) {
             return (
@@ -1900,6 +2030,10 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
             )
                 .into_response();
         }
+    }
+    #[cfg(feature = "listener-mixed")]
+    if let Some(update) = &tail.tcp_listeners {
+        update.stop_replaced().await;
     }
     let mut raw = state.raw_config.write();
     if let Some(parsed_mode) = tail.mode {
@@ -1956,6 +2090,13 @@ fn finish_patch_writes(state: &AppState, tail: PatchTail) -> Response {
         raw.keep_alive_idle = merged.keep_alive_idle;
         raw.keep_alive_interval = merged.keep_alive_interval;
         raw.disable_keep_alive = merged.disable_keep_alive;
+    }
+    if let Some(ports) = tail.tcp_ports {
+        ports.merge_into(&mut raw);
+    }
+    #[cfg(feature = "listener-mixed")]
+    if let Some(update) = tail.tcp_listeners {
+        update.publish();
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -2194,75 +2335,33 @@ async fn dns_query_get(
     } else {
         format!("{}.", params.name)
     };
-    let question = serde_json::json!({
+    let Ok(query_name) = fqdn.parse::<hickory_proto::rr::Name>() else {
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "DNS query failed");
+    };
+    let Some(message) = resolver
+        .forward_generic(&params.name, &query_name, record_type)
+        .await
+    else {
+        return msg_err(StatusCode::INTERNAL_SERVER_ERROR, "DNS query failed");
+    };
+    let question = serde_json::json!([{
         "Name": fqdn,
         "Qtype": u16::from(record_type),
         "Qclass": 1,
-    });
-
-    let mut response = serde_json::Map::new();
-    response.insert("Status".into(), 0.into());
-    response.insert("Question".into(), serde_json::Value::Array(vec![question]));
-    response.insert("TC".into(), false.into());
-    response.insert("RD".into(), true.into());
-    response.insert("RA".into(), true.into());
-    response.insert("AD".into(), false.into());
-    response.insert("CD".into(), false.into());
-
-    if matches!(record_type, RecordType::A | RecordType::AAAA) {
-        let ips = resolver
-            .resolve_ips(&params.name)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let answers: Vec<_> = ips
-            .into_iter()
-            .filter(|ip| {
-                matches!(record_type, RecordType::A) && ip.is_ipv4()
-                    || matches!(record_type, RecordType::AAAA) && ip.is_ipv6()
-            })
-            .map(|ip| {
-                serde_json::json!({
-                    "name": fqdn,
-                    "type": u16::from(record_type),
-                    "TTL": 60,
-                    "data": ip.to_string(),
-                })
-            })
-            .collect();
-        if !answers.is_empty() {
-            response.insert("Answer".into(), serde_json::Value::Array(answers));
-        }
-    } else if let Some(message) = {
-        let Ok(query_name) = fqdn.parse::<hickory_proto::rr::Name>() else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"message": "DNS query failed"})),
-            )
-                .into_response();
-        };
-        resolver
-            .forward_generic(&params.name, &query_name, record_type)
-            .await
-    } {
-        let metadata = &message.metadata;
-        response.insert("Status".into(), u16::from(metadata.response_code).into());
-        response.insert("TC".into(), metadata.truncation.into());
-        response.insert("RD".into(), metadata.recursion_desired.into());
-        response.insert("RA".into(), metadata.recursion_available.into());
-        response.insert("AD".into(), metadata.authentic_data.into());
-        response.insert("CD".into(), metadata.checking_disabled.into());
-        insert_dns_records(&mut response, "Answer", &message.answers);
-        insert_dns_records(&mut response, "Authority", &message.authorities);
-        insert_dns_records(&mut response, "Additional", &message.additionals);
-    } else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": "DNS query failed"})),
-        )
-            .into_response();
-    }
+    }]);
+    let metadata = &message.metadata;
+    let mut response = serde_json::Map::from_iter([
+        ("Status".into(), u16::from(metadata.response_code).into()),
+        ("Question".into(), question),
+        ("TC".into(), metadata.truncation.into()),
+        ("RD".into(), metadata.recursion_desired.into()),
+        ("RA".into(), metadata.recursion_available.into()),
+        ("AD".into(), metadata.authentic_data.into()),
+        ("CD".into(), metadata.checking_disabled.into()),
+    ]);
+    insert_dns_records(&mut response, "Answer", &message.answers);
+    insert_dns_records(&mut response, "Authority", &message.authorities);
+    insert_dns_records(&mut response, "Additional", &message.additionals);
 
     Json(serde_json::Value::Object(response)).into_response()
 }
@@ -2336,16 +2435,20 @@ fn backing_config_path(state: &AppState) -> Result<&str, (StatusCode, String)> {
         })
 }
 
-fn config_cache_dir(raw: &RawConfig, path: &str) -> std::path::PathBuf {
+fn config_cache_dir(raw: &RawConfig, path: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(home) = meow_config::managed_desktop_resource_root() {
+        return Some(home);
+    }
+    let path = path.filter(|path| !path.is_empty())?;
     if raw.flclash_require_provider_payloads == Some(true) {
         if let Some(home) = std::path::Path::new(path)
             .parent()
             .filter(|home| home.is_absolute())
         {
-            return home.to_path_buf();
+            return Some(home.to_path_buf());
         }
     }
-    meow_config::resource_cache_dir_for_config_path(path)
+    Some(meow_config::resource_cache_dir_for_config_path(path))
 }
 
 async fn save_config(
@@ -2433,11 +2536,7 @@ async fn apply_raw_to_tunnel(
     // follow-up). A `--config-string` run has no backing file and gets the
     // same `None` startup used — reloads cannot admit paths startup would
     // have rejected (issue #717).
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(|path| config_cache_dir(&raw, path));
+    let cache_dir = config_cache_dir(&raw, state.config_path.as_deref());
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -2459,6 +2558,7 @@ async fn apply_raw_to_tunnel(
         proxies,
         rules,
         sub_rules,
+        local_application_rules,
         dialer_registry,
         rule_providers,
         proxy_providers,
@@ -2520,6 +2620,7 @@ async fn apply_raw_to_tunnel(
                 proxies,
                 rules,
                 sub_rules,
+                local_application_rules,
                 dialer_registry,
                 rule_providers,
                 proxy_providers,
@@ -3288,9 +3389,7 @@ pub async fn reconcile_dns_config(
     if unchanged {
         return Ok(None);
     }
-    let cache_dir = config_path
-        .filter(|p| !p.is_empty())
-        .map(|path| config_cache_dir(candidate, path));
+    let cache_dir = config_cache_dir(candidate, config_path);
     meow_config::parse_dns_from_raw(
         candidate,
         cache_dir.as_deref(),
@@ -4619,7 +4718,7 @@ async fn get_chain_health(
 /// until the commit section runs).
 #[cfg(feature = "listener-tun")]
 async fn spawn_tun_from_raw(
-    tunnel: &Tunnel,
+    state: &AppState,
     raw: &RawConfig,
     binding: Option<OutboundBinding>,
     setup_resolver: &meow_dns::Resolver,
@@ -4639,10 +4738,11 @@ async fn spawn_tun_from_raw(
     }
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let mut listener = crate::new_tun_listener(tunnel.clone(), &tun_cfg, "meow-tun".to_string())
-        .with_readiness_signal(ready_tx)
-        .with_tcp_dns_hijack(tun_cfg.dns_hijack)
-        .with_setup_resolver(Some(setup_resolver));
+    let mut listener =
+        crate::new_tun_listener(state.tunnel.clone(), &tun_cfg, "meow-tun".to_string())
+            .with_readiness_signal(ready_tx)
+            .with_tcp_dns_hijack(tun_cfg.dns_hijack)
+            .with_setup_resolver(Some(setup_resolver));
     // A broken `sniffer:` section is a parse error like `tun:`'s above,
     // not a warn-and-continue — silently spawning a snifferless TUN while
     // the API still reports success hides the defect (review #887).
@@ -4652,7 +4752,11 @@ async fn spawn_tun_from_raw(
             return Err(format!("sniffer config parse error: {e}"));
         }
     };
-    listener = listener.with_sniffer(Arc::new(meow_listener::SnifferRuntime::new(sniffer_cfg)));
+    listener = listener.with_sniffer(Arc::new(
+        meow_listener::SnifferRuntime::new(sniffer_cfg).with_address_rule_lookup(
+            meow_config::sniffer_rule_set_lookup(Arc::clone(&state.rule_providers)),
+        ),
+    ));
     if let Some(binding) = binding {
         listener = listener.with_outbound_binding(binding);
     }
@@ -4713,7 +4817,7 @@ async fn spawn_tun_from_raw(
 
 #[cfg(not(feature = "listener-tun"))]
 async fn spawn_tun_from_raw(
-    _tunnel: &Tunnel,
+    _state: &AppState,
     raw: &RawConfig,
     _binding: Option<OutboundBinding>,
     _setup_resolver: &meow_dns::Resolver,
@@ -4799,6 +4903,7 @@ struct PendingRouting {
     proxies: HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
     rules: Vec<Box<dyn meow_common::Rule>>,
     sub_rules: meow_config::sub_rules_parser::SubRuleBlocks,
+    local_application_rules: Vec<Box<dyn meow_common::Rule>>,
     dialer_registry: meow_proxy::dialer::ProxyRegistry,
     rule_providers: HashMap<String, Arc<RuleProvider>>,
     proxy_providers: HashMap<String, Arc<ProxyProvider>>,
@@ -5078,9 +5183,7 @@ async fn swap_config_and_reconcile_tun(
             state.tunnel.stop_tun().await;
             let binding = preinstalled.take_binding();
             let adopted = binding.is_some();
-            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
-                .await
-            {
+            match spawn_tun_from_raw(state, &candidate, binding, setup_resolver.as_ref()).await {
                 Ok(Some(handle)) => {
                     tun_handle = Some(handle);
                     adopted_binding = adopted.then(|| preinstalled.interface_changed());
@@ -5122,8 +5225,7 @@ async fn swap_config_and_reconcile_tun(
         state.tunnel.stop_tun().await;
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
-        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
-        {
+        match spawn_tun_from_raw(state, &candidate, binding, setup_resolver.as_ref()).await {
             Ok(Some(handle)) => {
                 tun_handle = Some(handle);
                 adopted_binding = adopted.then(|| preinstalled.interface_changed());
@@ -5286,21 +5388,23 @@ async fn swap_config_and_reconcile_tun(
             // generation answering (issue #974 review).
             dropped = match routing.install {
                 RouteInstall::KeepTrackedTcp => {
-                    state.tunnel.update_routing(
+                    state.tunnel.update_routing_with_local_applications(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         routing.dialer_registry,
+                        routing.local_application_rules,
                     );
                     0
                 }
                 RouteInstall::CancelTrackedTcp { mode } => {
-                    let n = state.tunnel.reload_routing(
+                    let n = state.tunnel.reload_routing_with_local_applications(
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
                         mode,
                         routing.dialer_registry,
+                        routing.local_application_rules,
                     );
                     if n > 0 {
                         tracing::warn!(
@@ -5512,6 +5616,8 @@ fn outbound_binding_adopted(
 struct PutConfigsBody {
     path: Option<String>,
     payload: Option<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 #[cfg(feature = "listener-mixed")]
@@ -5551,6 +5657,36 @@ fn startup_listener_change(
 }
 
 #[cfg(feature = "listener-mixed")]
+async fn prepare_tcp_listener_update(
+    state: &AppState,
+    listeners: &Arc<TcpListeners>,
+    candidate: &RawConfig,
+    desired: &[NamedListener],
+) -> Result<Option<TcpListenerUpdate>, (StatusCode, String)> {
+    let before = {
+        let current = state.raw_config.read();
+        let before = meow_config::resolve_named_listeners(&current).map_err(|err| {
+            (
+                StatusCode::CONFLICT,
+                format!("resolving the running listener configuration failed: {err}"),
+            )
+        })?;
+        if let Some(setting) = startup_listener_change(&current, candidate, &before, desired) {
+            return Err((StatusCode::CONFLICT, format!("{setting} require a restart")));
+        }
+        before
+    };
+    listeners.prepare(&before, desired).await.map_err(|err| {
+        let status = match err.kind() {
+            std::io::ErrorKind::AddrInUse => StatusCode::CONFLICT,
+            std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        (status, err.to_string())
+    })
+}
+
+#[cfg(feature = "listener-mixed")]
 fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
     // Raw DNS/Hosts maps retain an order that JSON object equality ignores.
     if !dns_inputs_equal(old, candidate) {
@@ -5577,12 +5713,15 @@ fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
         .is_some_and(|(old, new)| old == new)
 }
 
-fn decode_config_payload(payload: &str) -> Result<String, &'static str> {
+fn decode_config_payload(payload: String, raw_yaml_allowed: bool) -> Result<String, &'static str> {
     use base64::prelude::*;
 
-    let bytes = BASE64_STANDARD
-        .decode(payload)
-        .map_err(|_| "payload is not valid base64")?;
+    // A valid Base64 encoding selects the decoded bytes for validation.
+    let bytes = match BASE64_STANDARD.decode(&payload) {
+        Ok(bytes) => bytes,
+        Err(_) if raw_yaml_allowed => return Ok(payload),
+        Err(_) => return Err("payload is not valid base64"),
+    };
     String::from_utf8(bytes).map_err(|_| "payload is not valid UTF-8")
 }
 
@@ -5599,7 +5738,7 @@ async fn preview_profile_modules(Json(body): Json<ProfileModulesPreviewBody>) ->
         )
             .into_response()
     };
-    let yaml = match decode_config_payload(&body.payload) {
+    let yaml = match decode_config_payload(body.payload, false) {
         Ok(yaml) => yaml,
         Err(err) => return rejected(err),
     };
@@ -5627,13 +5766,38 @@ async fn put_configs(
 ) -> Response {
     let force_requested = params.get("force").is_some_and(|v| v == "true");
 
-    let yaml = match (body.path, body.payload) {
-        (Some(p), _) => match tokio::fs::read_to_string(&p).await {
-            Ok(s) => s,
+    if meow_config::managed_desktop() && (body.path.is_some() || body.payload.is_none()) {
+        return reload_rejected(
+            StatusCode::BAD_REQUEST,
+            "managed desktop requires a config payload",
+        );
+    }
+    let mut startup_mutation = None;
+    let path = match body.path {
+        None if body.payload.is_none() && body.extra.is_empty() => {
+            let path = match backing_config_path(&state) {
+                Ok(path) => path,
+                Err((status, message)) => return reload_rejected(status, &message),
+            };
+            if meow_config::config_write_back_protected(std::path::Path::new(path)) {
+                return reload_rejected(
+                    StatusCode::BAD_REQUEST,
+                    "age-protected startup configuration cannot be reloaded from disk",
+                );
+            }
+            // Keep the startup read and the commit in the same mutation lane.
+            startup_mutation = Some(CONFIG_MUTATION.lock().await);
+            Some(path.to_owned())
+        }
+        path => path,
+    };
+    let document = match (path, body.payload) {
+        (Some(p), _) => match tokio::fs::read(&p).await {
+            Ok(bytes) => bytes,
             Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
         },
-        (_, Some(b64)) => match decode_config_payload(&b64) {
-            Ok(yaml) => yaml,
+        (_, Some(payload)) => match decode_config_payload(payload, true) {
+            Ok(yaml) => yaml.into_bytes(),
             Err(err) => return reload_rejected(StatusCode::BAD_REQUEST, err),
         },
         _ => {
@@ -5643,16 +5807,26 @@ async fn put_configs(
             )
         }
     };
+    if meow_config::is_age_payload(&document) {
+        return reload_rejected(
+            StatusCode::BAD_REQUEST,
+            "encrypted configuration must be decrypted before reload",
+        );
+    }
 
     // YAML syntax check — always 400 even with force=true (per spec).
-    // `parse_raw_yaml` applies the nesting-depth guard and merge-key
+    // The config parser applies the nesting-depth guard and merge-key
     // expansion the file-load path gets (issue #648 review).
-    let mut raw_config: RawConfig = match meow_config::parse_raw_yaml(&yaml) {
-        Ok(c) => c,
-        Err(e) => {
-            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"))
-        }
-    };
+    let mut raw_config: RawConfig =
+        match meow_config::parse_raw_config_bytes(&document, "config payload") {
+            Ok(c) => c,
+            Err(e) => {
+                return reload_rejected(
+                    StatusCode::BAD_REQUEST,
+                    &format!("config parse error: {e}"),
+                )
+            }
+        };
 
     let http_actions = match meow_config::resolve_http_actions(&raw_config).await {
         Ok(actions) => actions,
@@ -5691,7 +5865,10 @@ async fn put_configs(
     // fetches, which dominate it. (The warm-path writers — subscription
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
-    let mutation = CONFIG_MUTATION.lock().await;
+    let mutation = match startup_mutation {
+        Some(mutation) => mutation,
+        None => CONFIG_MUTATION.lock().await,
+    };
     // A module edit, including removal of the last module, must commit
     // both the composed rules and resolver or leave the last version live.
     let has_modules = |raw: &RawConfig| {
@@ -5801,37 +5978,9 @@ async fn put_configs(
     }
     #[cfg(feature = "listener-mixed")]
     let mut tcp_listeners = if let Some(axum::Extension(listeners)) = tcp {
-        let before = {
-            let current = state.raw_config.read();
-            let before = match meow_config::resolve_named_listeners(&current) {
-                Ok(before) => before,
-                Err(err) => {
-                    return reload_rejected(
-                        StatusCode::CONFLICT,
-                        &format!("resolving the running listener configuration failed: {err}"),
-                    )
-                }
-            };
-            if let Some(setting) =
-                startup_listener_change(&current, &raw_config, &before, &named_listeners)
-            {
-                return reload_rejected(
-                    StatusCode::CONFLICT,
-                    &format!("{setting} require a restart"),
-                );
-            }
-            before
-        };
-        match listeners.prepare(&before, &named_listeners).await {
+        match prepare_tcp_listener_update(&state, &listeners, &raw_config, &named_listeners).await {
             Ok(update) => update,
-            Err(err) => {
-                let status = match err.kind() {
-                    std::io::ErrorKind::AddrInUse => StatusCode::CONFLICT,
-                    std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-                    _ => StatusCode::BAD_REQUEST,
-                };
-                return reload_rejected(status, &err.to_string());
-            }
+            Err((status, message)) => return reload_rejected(status, &message),
         }
     } else {
         None
@@ -6092,7 +6241,7 @@ async fn put_configs(
         .as_deref()
         .filter(|p| !p.is_empty())
         .or(embedded_path);
-    let cache_dir = resource_context.map(|path| config_cache_dir(&raw_config, path));
+    let cache_dir = config_cache_dir(&raw_config, resource_context);
     // When the strict rebuild fails and `force` retries leniently, the
     // DNS reconcile below must parse with the SAME effective strictness —
     // a `#name` reference to a proxy the lenient build dropped is a hard
@@ -6112,6 +6261,9 @@ async fn put_configs(
     .await
     {
         Ok(r) => Some(r),
+        Err(e) if e.is::<meow_config::proxy_provider::InlineProxyProviderRejection>() => {
+            return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
+        }
         Err(e) => {
             if force {
                 // `force` overrides `strict`: retry the rebuild leniently so
@@ -6174,6 +6326,11 @@ async fn put_configs(
                     Ok(r) => {
                         dns_raw = Some(lenient);
                         Some(r)
+                    }
+                    Err(e)
+                        if e.is::<meow_config::proxy_provider::InlineProxyProviderRejection>() =>
+                    {
+                        return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
                     }
                     Err(e2) => {
                         tracing::error!(
@@ -6287,12 +6444,26 @@ async fn put_configs(
             // #974 review).
             let fpm_changed = committed.find_process_mode.unwrap_or_default()
                 != raw_config.find_process_mode.unwrap_or_default();
-            if profile_changed || keepalive_changed || ntp_changed || tun_changed || fpm_changed {
+            let application_rules_changed = committed
+                .local_application_rules
+                .as_deref()
+                .unwrap_or_default()
+                != raw_config
+                    .local_application_rules
+                    .as_deref()
+                    .unwrap_or_default();
+            if profile_changed
+                || keepalive_changed
+                || ntp_changed
+                || tun_changed
+                || fpm_changed
+                || application_rules_changed
+            {
                 return reload_rejected(
                     StatusCode::BAD_REQUEST,
                     "config validation failed under force, and the candidate \
                      changes an effective profile/ntp/outbound-keepalive/tun/\
-                     find-process-mode policy — the fallback would claim a \
+                     find-process-mode/local-application-rules policy — the fallback would claim a \
                      switch it cannot apply; fix the defect and retry",
                 );
             }
@@ -6608,6 +6779,7 @@ async fn put_configs(
         proxies,
         rules,
         sub_rules,
+        local_application_rules,
         dialer_registry,
         rule_providers,
         proxy_providers,
@@ -6812,6 +6984,7 @@ async fn put_configs(
             proxies,
             rules,
             sub_rules,
+            local_application_rules,
             dialer_registry,
             rule_providers,
             proxy_providers,
@@ -6894,11 +7067,7 @@ async fn update_geodata(
             .map(|(name, _)| name.clone())
             .collect(),
     );
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .map(|path| config_cache_dir(&raw, path))
+    let cache_dir = config_cache_dir(&raw, state.config_path.as_deref())
         .or_else(|| embedded.map(|axum::Extension(root)| root.0));
     let embedded_payloads = raw.flclash_require_provider_payloads == Some(true);
     let rule_providers = state.rule_providers.read().clone();
@@ -8318,6 +8487,7 @@ mod tests {
         std::fs::write(&path, "proxies: []\n").unwrap();
         let raw = RawProxyProvider {
             provider_type: "file".to_string(),
+            payload: None,
             age_secret_key: None,
             url: None,
             path: Some("p.yaml".to_string()),

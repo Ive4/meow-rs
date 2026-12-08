@@ -3,6 +3,12 @@
 //! Mixed, HTTP, SOCKS5, and TProxy acceptors, plus an optional TUN device
 //! inbound (feature `listener-tun`).
 
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub mod managed_application;
 pub mod sniffer;
 pub mod task_scope;
 pub use task_scope::ListenerTasks;

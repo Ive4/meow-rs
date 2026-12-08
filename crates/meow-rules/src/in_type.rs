@@ -8,6 +8,7 @@
 //!   SOCKS5 → ConnType::Socks5
 //!   TPROXY → ConnType::TProxy
 //!   TUN    → ConnType::Tun
+//!   MANAGED-APPLICATION → ConnType::ManagedApplication
 //!   INNER  → ConnType::Inner
 //!   ANYTLS → ConnType::Anytls
 //!   VLESS  → ConnType::Vless
@@ -28,6 +29,7 @@ pub struct InTypeRule {
     match_socks5: bool,
     match_tproxy: bool,
     match_tun: bool,
+    match_managed_application: bool,
     match_inner: bool,
     match_anytls: bool,
     match_vless: bool,
@@ -46,6 +48,7 @@ impl InTypeRule {
             match_socks5: false,
             match_tproxy: false,
             match_tun: false,
+            match_managed_application: false,
             match_inner: false,
             match_anytls: false,
             match_vless: false,
@@ -59,12 +62,13 @@ impl InTypeRule {
             "SOCKS5" => r.match_socks5 = true,
             "TPROXY" => r.match_tproxy = true,
             "TUN" => r.match_tun = true,
+            "MANAGED-APPLICATION" => r.match_managed_application = true,
             "INNER" => r.match_inner = true,
             "ANYTLS" => r.match_anytls = true,
             "VLESS" => r.match_vless = true,
             other => {
                 return Err(format!(
-                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, TUN, INNER, ANYTLS, or VLESS \
+                "unknown IN-TYPE value '{other}'; expected HTTP, HTTPS, SOCKS5, TPROXY, TUN, MANAGED-APPLICATION, INNER, ANYTLS, or VLESS \
                      (Class A per ADR-0002, upstream: rules/common/inbound.go)"
             ))
             }
@@ -85,6 +89,7 @@ impl Rule for InTypeRule {
             ConnType::Socks5 => self.match_socks5,
             ConnType::TProxy => self.match_tproxy,
             ConnType::Tun => self.match_tun,
+            ConnType::ManagedApplication => self.match_managed_application,
             ConnType::Inner => self.match_inner,
             ConnType::Anytls => self.match_anytls,
             ConnType::Vless => self.match_vless,

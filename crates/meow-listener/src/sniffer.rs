@@ -1,20 +1,35 @@
-use meow_common::sniffer::{sniff_http, sniff_tls, SnifferConfig};
+use meow_common::sniffer::{
+    sniff_http, sniff_tls, SniffDecision, SnifferAddressFilter, SnifferConfig,
+};
 use meow_common::Metadata;
 use meow_trie::DomainTrie;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use tokio::net::TcpStream;
 use tracing::debug;
 
-enum Proto {
+#[derive(Clone, Copy)]
+pub(crate) enum SniffProtocol {
     Tls,
     Http,
+    #[cfg(feature = "listener-tun")]
+    Quic,
 }
+
+#[derive(Clone, Copy, Default)]
+struct TcpProtocols {
+    tls: bool,
+    http: bool,
+}
+
+type AddressRuleLookup = dyn Fn(&str, IpAddr) -> bool + Send + Sync;
 
 pub struct SnifferRuntime {
     cfg: SnifferConfig,
     skip: DomainTrie<()>,
     force: DomainTrie<()>,
-    port_map: HashMap<u16, Proto>,
+    port_map: HashMap<u16, TcpProtocols>,
+    address_rule_lookup: Option<Box<AddressRuleLookup>>,
 }
 
 /// Whether `buf` is the start of a TLS handshake record not yet complete:
@@ -53,19 +68,28 @@ impl SnifferRuntime {
         for d in &cfg.force_domain {
             force.insert(d, ());
         }
-        let mut port_map = HashMap::new();
+        let mut port_map = HashMap::<u16, TcpProtocols>::new();
         for &p in &cfg.tls_ports {
-            port_map.insert(p, Proto::Tls);
+            port_map.entry(p).or_default().tls = true;
         }
         for &p in &cfg.http_ports {
-            port_map.insert(p, Proto::Http);
+            port_map.entry(p).or_default().http = true;
         }
         Self {
             cfg,
             skip,
             force,
             port_map,
+            address_rule_lookup: None,
         }
+    }
+
+    pub fn with_address_rule_lookup(
+        mut self,
+        lookup: impl Fn(&str, IpAddr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.address_rule_lookup = Some(Box::new(lookup));
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -78,7 +102,7 @@ impl SnifferRuntime {
     /// failure, skip-domain discard) collapse to a silent no-op that leaves
     /// `metadata` unchanged.
     pub async fn sniff(&self, stream: &TcpStream, metadata: &mut Metadata) {
-        let Some(proto) = self.wanted_proto(metadata) else {
+        let Some(protocols) = self.wanted_tcp(metadata) else {
             return;
         };
 
@@ -101,9 +125,8 @@ impl SnifferRuntime {
                         // filters junk that happens to start with 0x16),
                         // and a short or incomplete header/record.
                         // Anything else parses on the first chunk.
-                        let need_more = matches!(proto, Proto::Tls)
-                            && n < buf.len()
-                            && tls_record_incomplete(&buf[..n]);
+                        let need_more =
+                            protocols.tls && n < buf.len() && tls_record_incomplete(&buf[..n]);
                         if !need_more {
                             return Some(n);
                         }
@@ -122,44 +145,65 @@ impl SnifferRuntime {
             return;
         };
 
-        let sniffed = match proto {
-            Proto::Tls => sniff_tls(&buf[..n]),
-            Proto::Http => sniff_http(&buf[..n]),
-        };
-
-        if let Some(host) = sniffed {
-            self.maybe_apply_sniff(&host, metadata);
-        }
+        self.sniff_tcp(protocols, &buf[..n], metadata);
     }
 
-    /// The protocol to sniff `metadata`'s flow for, or `None` when the
+    /// The protocols to try for `metadata`'s flow, or `None` when the
     /// sniffer is off, the flow already has a domain (`parse-pure-ip`), or
-    /// its port is not listed.
-    fn wanted_proto(&self, metadata: &Metadata) -> Option<&Proto> {
-        if !self.cfg.enable || !self.is_sniff_eligible(metadata) {
+    /// its port or addresses exclude sniffing.
+    fn wanted_tcp(&self, metadata: &mut Metadata) -> Option<TcpProtocols> {
+        if !self.cfg.enable
+            || self.mark_address_exclusion(metadata)
+            || !self.is_host_eligible(metadata)
+        {
             return None;
         }
-        self.port_map.get(&metadata.dst_port)
+        self.port_map.get(&metadata.dst_port).copied()
     }
 
     /// Whether a UDP flow to `metadata` is to be sniffed as QUIC.
     pub fn wants_quic(&self, metadata: &Metadata) -> bool {
         self.cfg.enable
             && self.cfg.quic_ports.contains(&metadata.dst_port)
-            && self.is_sniff_eligible(metadata)
+            && !self.skips_address(metadata)
+            && self.is_host_eligible(metadata)
     }
 
-    /// `parse-pure-ip` gate, shared by the TCP and QUIC paths so they can
-    /// never diverge: a flow whose host is already a non-IP domain name
+    /// `parse-pure-ip` gate shared by the TCP and QUIC paths:
+    /// a flow whose host is already a non-IP domain name
     /// is not sniffed, unless that domain is in the force list. The IP
     /// test is the same `metadata_ip_literal` the apply side uses — an
     /// `IpAddr::parse` check would miss bracketed IPv6 (`[::1]` reads as
     /// a "domain" and the destination would never be sniffed).
-    fn is_sniff_eligible(&self, metadata: &Metadata) -> bool {
+    fn is_host_eligible(&self, metadata: &Metadata) -> bool {
         !(self.cfg.parse_pure_ip
             && !metadata.host.is_empty()
             && meow_common::metadata_ip_literal(&metadata.host).is_none()
             && self.force.search(&metadata.host).is_none())
+    }
+
+    fn skips_address(&self, metadata: &Metadata) -> bool {
+        self.matches_address(metadata.src_ip, &self.cfg.skip_src_address)
+            || self.matches_address(metadata.dst_ip, &self.cfg.skip_dst_address)
+    }
+
+    pub(crate) fn mark_address_exclusion(&self, metadata: &mut Metadata) -> bool {
+        let excluded = self.cfg.enable && self.skips_address(metadata);
+        if excluded {
+            metadata.sniff_decision = SniffDecision::Skip;
+        }
+        excluded
+    }
+
+    fn matches_address(&self, ip: Option<IpAddr>, filter: &SnifferAddressFilter) -> bool {
+        let Some(ip) = ip else { return false };
+        let canonical = ip.to_canonical();
+        filter.cidrs.iter().any(|network| {
+            network.contains(&canonical) || (ip != canonical && network.contains(&ip))
+        }) || self
+            .address_rule_lookup
+            .as_ref()
+            .is_some_and(|lookup| filter.rule_sets.iter().any(|name| lookup(name, canonical)))
     }
 
     /// The sniff deadline from the config (`sniffer.timeout`).
@@ -170,21 +214,43 @@ impl SnifferRuntime {
     /// [`Self::sniff`] over bytes the inbound already read (the TUN lwIP
     /// path's sniff-window prefix).
     pub fn sniff_bytes(&self, buf: &[u8], metadata: &mut Metadata) {
-        let Some(proto) = self.wanted_proto(metadata) else {
-            return;
-        };
-        let sniffed = match proto {
-            Proto::Tls => sniff_tls(buf),
-            Proto::Http => sniff_http(buf),
-        };
-        if let Some(host) = sniffed {
-            self.maybe_apply_sniff(&host, metadata);
+        if let Some(protocols) = self.wanted_tcp(metadata) {
+            self.sniff_tcp(protocols, buf, metadata);
         }
     }
 
+    fn sniff_tcp(&self, protocols: TcpProtocols, buf: &[u8], metadata: &mut Metadata) {
+        if protocols.tls {
+            if let Some(host) = sniff_tls(buf) {
+                self.maybe_apply_sniff_for(SniffProtocol::Tls, &host, metadata);
+                return;
+            }
+        }
+        if protocols.http {
+            if let Some(host) = sniff_http(buf) {
+                self.maybe_apply_sniff_for(SniffProtocol::Http, &host, metadata);
+            }
+        }
+    }
+
+    pub(crate) fn maybe_apply_sniff_for(
+        &self,
+        protocol: SniffProtocol,
+        host: &str,
+        metadata: &mut Metadata,
+    ) {
+        let override_destination = match protocol {
+            SniffProtocol::Tls => self.cfg.tls_override_destination,
+            SniffProtocol::Http => self.cfg.http_override_destination,
+            #[cfg(feature = "listener-tun")]
+            SniffProtocol::Quic => self.cfg.quic_override_destination,
+        }
+        .unwrap_or(self.cfg.override_destination);
+        self.apply_sniff(host, metadata, override_destination);
+    }
+
     /// Apply a pre-extracted hostname to `metadata`, honouring `skip-domain`
-    /// and `override-destination`. Used for the HTTP proxy plain-request path
-    /// where headers are already read into a buffer rather than peeked.
+    /// and the global `override-destination` for callers without a protocol.
     ///
     /// Priority: an explicit domain authority already in `metadata.host` —
     /// a CONNECT target, an absolute-form URI authority, a SOCKS5 domain,
@@ -202,13 +268,17 @@ impl SnifferRuntime {
     /// authority hides), and `override-destination: true`, which rewrites
     /// `host` itself so rules and dial stay consistent.
     pub fn maybe_apply_sniff(&self, host: &str, metadata: &mut Metadata) {
-        if !self.cfg.enable {
+        self.apply_sniff(host, metadata, self.cfg.override_destination);
+    }
+
+    fn apply_sniff(&self, host: &str, metadata: &mut Metadata, override_destination: bool) {
+        if !self.cfg.enable || self.mark_address_exclusion(metadata) {
             return;
         }
         if self.skip.search(host).is_some() {
             return;
         }
-        if !self.cfg.override_destination
+        if !override_destination
             && !metadata.host.is_empty()
             && meow_common::metadata_ip_literal(&metadata.host).is_none()
             && self.force.search(&metadata.host).is_none()
@@ -217,8 +287,9 @@ impl SnifferRuntime {
         }
         debug!("sniffer: {} → {}", metadata, host);
         metadata.sniff_host = host.into();
-        if self.cfg.override_destination {
+        if override_destination {
             metadata.host = host.into();
+            metadata.sniff_decision = SniffDecision::OverrideDestination;
         }
     }
 }

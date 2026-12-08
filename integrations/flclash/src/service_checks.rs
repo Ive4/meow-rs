@@ -307,7 +307,8 @@ pub fn normalize_region(code: &str) -> String {
         return code;
     }
     if code.len() == 3 {
-        for entry in ISO3166.as_bytes().chunks_exact(5) {
+        let (entries, _) = ISO3166.as_bytes().as_chunks::<5>();
+        for entry in entries {
             if &entry[..3] == code.as_bytes() {
                 return String::from_utf8_lossy(&entry[3..]).into();
             }

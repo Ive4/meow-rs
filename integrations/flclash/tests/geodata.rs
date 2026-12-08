@@ -265,7 +265,11 @@ async fn bundled_geodata_loads_and_reloads_without_country_alias_or_profile_rewr
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = [0; 4096];
-        stream.read(&mut request).await.unwrap();
+        let received = stream.read(&mut request).await.unwrap();
+        assert!(
+            received > 0,
+            "the update client closed before sending a request"
+        );
         stream
             .write_all(
                 format!(

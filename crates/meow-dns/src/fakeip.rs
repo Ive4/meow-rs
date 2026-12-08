@@ -11,9 +11,6 @@
 //!   sentinel survive restart) are identical.
 //! - `Skipper` uses our `DomainTrie` (which already supports `+.suffix`,
 //!   `*.suffix`, exact match) rather than the upstream `DomainMatcher` slice.
-//! - The full "rules-mode" skipper (`UseFakeIP` / `UseRealIP` action constants)
-//!   is not implemented — the BlackList domain-trie path is what every real
-//!   config uses. WhiteList mode is supported.
 //!
 //! Invariants preserved from upstream:
 //! - `.0` (network), `.1` (gateway), `.2`, `.3` reserved; first allocatable
@@ -25,6 +22,7 @@
 //! - All public `Pool` operations are mutex-serialised.
 //! - Host is lowercased before any cache or allocation work.
 
+use meow_common::Metadata;
 use meow_trie::DomainTrie;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -741,14 +739,22 @@ pub enum SkipperMode {
 /// Decides whether a hostname should bypass fake-IP synthesis and resolve
 /// normally instead.
 pub struct Skipper {
-    trie: DomainTrie<()>,
-    mode: SkipperMode,
-    /// `+.*` covers any single-label apex and all its subdomains.
-    match_all: bool,
-    /// True if no patterns were configured. WhiteList with an empty trie is
-    /// a foot-gun (would bypass everything) — we treat empty WhiteList as
-    /// "skip nothing" and emit a warn at construction time.
-    empty: bool,
+    filter: Filter,
+}
+
+enum Filter {
+    Patterns {
+        trie: DomainTrie<()>,
+        mode: SkipperMode,
+        match_all: bool,
+        empty: bool,
+    },
+    Rules(Vec<FakeIpFilterRule>),
+}
+
+pub struct FakeIpFilterRule {
+    pub matcher: Box<dyn Fn(&Metadata) -> bool + Send + Sync>,
+    pub use_real_ip: bool,
 }
 
 impl Skipper {
@@ -788,24 +794,51 @@ impl Skipper {
             );
         }
         Self {
-            trie,
-            mode,
-            match_all,
-            empty,
+            filter: Filter::Patterns {
+                trie,
+                mode,
+                match_all,
+                empty,
+            },
+        }
+    }
+
+    /// The first matching rule selects the answer kind for both families.
+    pub fn with_rules(rules: Vec<FakeIpFilterRule>) -> Self {
+        Self {
+            filter: Filter::Rules(rules),
         }
     }
 
     /// True if `host` should bypass fake-IP and go to a real resolver.
     pub fn should_skip(&self, host: &str) -> bool {
-        if self.empty {
-            // Empty filter ⇒ never skip (BlackList semantics by default).
-            return false;
-        }
-        let matched = (self.match_all && !host.trim_end_matches('.').is_empty())
-            || self.trie.search(host).is_some();
-        match self.mode {
-            SkipperMode::BlackList => matched,
-            SkipperMode::WhiteList => !matched,
+        match &self.filter {
+            Filter::Rules(rules) => {
+                let metadata = Metadata {
+                    host: host.trim_end_matches('.').into(),
+                    ..Metadata::default()
+                };
+                rules
+                    .iter()
+                    .find(|rule| (rule.matcher)(&metadata))
+                    .is_some_and(|rule| rule.use_real_ip)
+            }
+            Filter::Patterns {
+                trie,
+                mode,
+                match_all,
+                empty,
+            } => {
+                if *empty {
+                    return false;
+                }
+                let matched = (*match_all && !host.trim_end_matches('.').is_empty())
+                    || trie.search(host).is_some();
+                match mode {
+                    SkipperMode::BlackList => matched,
+                    SkipperMode::WhiteList => !matched,
+                }
+            }
         }
     }
 }

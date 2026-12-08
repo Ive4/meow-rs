@@ -104,7 +104,10 @@ For the full implementation, see [the C exports](../integrations/flclash/src/oho
 
 ```c
 char *FlClashRun(const char *settings);
+char *FlClashRunH1(const char *settings, int (*cancelled)(const void *), const void *context);
 char *FlClashStartTun(int fd, const char *settings);
+char *FlClashStartTunH1(int fd, const char *settings);
+int FlClashTunActiveH1(void);
 void FlClashStopTun(void);
 void FlClashStopCore(void);
 void FlClashTrimMemory(void);
@@ -132,6 +135,23 @@ void FlClashFree(char *value);
 - For owner lookup, resolve each `{id, protocol, local, remote}` from
   `FlClashTakeOwners` through NetworkKit and return the result with the same
   id. A negative uid denotes an unknown owner.
+- For a Harmony session without owner lookups, resolve all three H1 exports
+  before starting. Use `FlClashRunH1` and `FlClashStartTunH1` together. H1 TCP
+  and UDP proceed without the ownership broker. The existing run and TUN
+  functions retain their owner lookup behavior.
+- The `FlClashRunH1` callback returns nonzero if startup has been cancelled.
+  Keep its context alive for the blocking run call. On stop, set the flag before
+  calling `FlClashStopCore`. The callback is checked after the controller becomes
+  visible to `FlClashStopCore` and before the first connection. The Harmony H1
+  host applies its initial configuration before creating and attaching the system
+  VPN. An H1 stop or disconnect cancels provider preparation and the first
+  engine build. An in-flight Geo cache write remains owned through publication
+  or cleanup. The core waits for it before returning from the old session.
+  The initial engine installs the configured TCP idle timeout. The live reload
+  path retains its rebuild and rollback behavior.
+  `FlClashTunActiveH1` returns
+  nonzero while the H1 packet loop is active. The H1 exports use the same error
+  ownership and descriptor borrowing rules as the original exports.
 
 ## Desktop and verification
 
@@ -157,3 +177,37 @@ needed to prove VPN authorization, native fd ownership and socket protection.
 For the opt-in bundled geodata tests, set `FLCLASH_TEST_GEODATA_DIR` to
 FlClash's `assets/data` directory and run
 `cargo test --locked --test geodata -- --ignored --test-threads=1`.
+
+## Native desktop application capture
+
+The native host prepares a `ManagedApplicationIngress` against its current
+`Tunnel`, using the activation attempt's UUID and a monotonic deadline.
+It retains the owner and installs the returned transport in
+`ManagedApplicationListener`. The listener takes an OS peer verifier and
+accepts streams supplied by the native host. The adapter verifies each
+flow's original socket tuple and image using platform evidence. Restricted
+scope requires an image, and all-apps scope may supply unknown ownership.
+The owner activates once after setup and revokes on failed activation,
+scope change, protection, transport loss, shutdown, or core transfer. The
+host bounds its accepts and drains its flow tasks during native teardown.
+
+The private, ordered flow stream starts with `MAF1`, the 16 raw UUID bytes,
+and a byte of protocol (`6` for TCP or `17` for UDP). The source endpoint
+comes first, followed by the destination. Each endpoint carries a family
+byte (`4` or `6`), raw address bytes, and a big-endian `u16` port. A
+big-endian `u32` bounds the UTF-8 image bytes at 128 KiB, with length zero
+for unknown ownership. Scoped IPv6 addresses need an ingress that can
+retain their zones and are rejected here. IPv4 and unscoped IPv6 are
+supported. After the header, TCP carries the original byte stream. UDP
+carries bidirectional big-endian `u16` lengths and payloads for this one
+tuple. The adapter restores the original destination as the source of UDP
+replies. A truncated header or datagram ends its stream.
+
+The UUID fences activation attempts. The owner-authorized IPC peer and
+its matching in-process transport capability provide authentication.
+Neither YAML nor the controller API can create this listener. Only an
+admitted flow with a verified image can match the private managed table
+under `IN-TYPE,MANAGED-APPLICATION`. The image stays outside ordinary
+subscription metadata and public diagnostics. This is an embedding
+contract for native hosts. The existing command-line and mixed listeners
+remain ordinary ingress.

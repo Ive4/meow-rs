@@ -226,7 +226,7 @@ async fn app_route_udp_literal_retry_keeps_the_first_round_robin_member() {
     );
     let inner = tunnel.inner();
     let view = inner.routing_view();
-    for expected in [b'A', b'B'] {
+    for expected in *b"AB" {
         let mut metadata = Metadata {
             network: Network::Udp,
             host: "retry.fixture.test".into(),
@@ -251,18 +251,27 @@ async fn app_route_udp_literal_retry_keeps_the_first_round_robin_member() {
 async fn app_route_probe_results_are_isolated_and_timeout_threshold_matches_legacy() {
     let tunnel = tunnel();
     let node = Peer::new("A-node");
-    let ordinary: Arc<dyn Proxy> = Arc::new(SelectorGroup::new("source", vec![node.clone()]));
+    let ordinary: Arc<dyn Proxy> = Arc::new(SelectorGroup::new(
+        "source",
+        vec![Arc::<Peer>::clone(&node)],
+    ));
     let timeout_url = "http://timeout.fixture.test/204";
     let success_url = "http://success.fixture.test/204";
-    let failing = route("failing", ordinary.clone(), timeout_url);
-    let succeeding = route("succeeding", ordinary.clone(), success_url);
+    let failing = route("failing", Arc::clone(&ordinary), timeout_url);
+    let succeeding = route("succeeding", Arc::clone(&ordinary), success_url);
     let reason = |route: &AppRouteGroup| route.snapshot(&meta(Network::Tcp)).reason;
     assert_eq!(reason(&failing), RouteReason::Selected);
 
     tunnel.update_routing(
         [
-            (failing.name().into(), failing.clone() as Arc<dyn Proxy>),
-            (succeeding.name().into(), succeeding.clone()),
+            (
+                failing.name().into(),
+                Arc::clone(&failing) as Arc<dyn Proxy>,
+            ),
+            (
+                succeeding.name().into(),
+                Arc::<AppRouteGroup>::clone(&succeeding),
+            ),
             (ordinary.name().into(), ordinary),
         ]
         .into(),
@@ -308,8 +317,11 @@ async fn app_route_probe_results_are_isolated_and_timeout_threshold_matches_lega
 #[tokio::test]
 async fn app_route_dial_failures_leave_shared_node_and_other_route_health_alone() {
     let node = Peer::new("A-node");
-    let source: Arc<dyn Proxy> = Arc::new(SelectorGroup::new("source", vec![node.clone()]));
-    let a = route("app-a", source.clone(), "http://127.0.0.1/204");
+    let source: Arc<dyn Proxy> = Arc::new(SelectorGroup::new(
+        "source",
+        vec![Arc::<Peer>::clone(&node)],
+    ));
+    let a = route("app-a", Arc::clone(&source), "http://127.0.0.1/204");
     let b = route("app-b", source, "http://127.0.0.1/204");
     let tcp = meta(Network::Tcp);
     node.refuse_traffic.store(true, Ordering::SeqCst);
@@ -330,7 +342,10 @@ async fn app_route_dial_failures_leave_shared_node_and_other_route_health_alone(
 #[tokio::test]
 async fn app_route_status_rejection_breaks_timeout_streak_and_only_success_revives() {
     let node = Peer::new("A-node");
-    let source = Arc::new(SelectorGroup::new("source", vec![node.clone()]));
+    let source = Arc::new(SelectorGroup::new(
+        "source",
+        vec![Arc::<Peer>::clone(&node)],
+    ));
     let app = route("application", source, "http://success.fixture.test/204");
     let reason = || app.snapshot(&meta(Network::Tcp)).reason;
     let probe = || app.probe(Duration::from_millis(250));
@@ -374,7 +389,7 @@ rules: ['MATCH,application']
     let raw = serde_saphyr::from_str(yaml).unwrap();
     let tunnel = tunnel();
     let initial = meow_config::rebuild_from_raw(&raw).unwrap();
-    let route = initial.proxies["application"].clone();
+    let route = Arc::clone(&initial.proxies["application"]);
     tunnel.update_routing(
         initial.proxies,
         initial.rules,
@@ -399,7 +414,7 @@ rules: ['MATCH,application']
     assert_eq!(selected(&route), "flclash-32-node");
 
     let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
-    let new = rebuilt.proxies["application"].clone();
+    let new = Arc::clone(&rebuilt.proxies["application"]);
     tunnel.reload_routing(
         rebuilt.proxies,
         rebuilt.rules,
@@ -490,8 +505,8 @@ rules: ['MATCH,application']
         let config = meow_config::load_config(profile.to_str().unwrap())
             .await
             .unwrap();
-        let provider = config.proxy_providers["flclash-12-pool"].clone();
-        let route = config.proxies["application"].clone();
+        let provider = Arc::clone(&config.proxy_providers["flclash-12-pool"]);
+        let route = Arc::clone(&config.proxies["application"]);
         tunnel.update_routing(
             config.proxies,
             config.rules,
@@ -672,7 +687,11 @@ async fn app_route_raced_refresh_keeps_tcp_telemetry_and_open_flow_on_the_dialed
         reads: AtomicUsize::new(0),
         health: ProxyHealth::new(),
     });
-    let app = route("application", source.clone(), "http://127.0.0.1/204");
+    let app = route(
+        "application",
+        Arc::<RefreshDuringRead>::clone(&source),
+        "http://127.0.0.1/204",
+    );
     tunnel.update_routing(
         [("application".into(), app as Arc<dyn Proxy>)].into(),
         vec![Box::new(meow_rules::final_rule::FinalRule::new(
@@ -727,7 +746,11 @@ async fn app_route_raced_refresh_keeps_udp_counters_and_open_flow_on_the_dialed_
         reads: AtomicUsize::new(0),
         health: ProxyHealth::new(),
     });
-    let app = route("application", source.clone(), "http://127.0.0.1/204");
+    let app = route(
+        "application",
+        Arc::<RefreshDuringRead>::clone(&source),
+        "http://127.0.0.1/204",
+    );
     tunnel.update_routing(
         [("application".into(), app as Arc<dyn Proxy>)].into(),
         vec![Box::new(meow_rules::final_rule::FinalRule::new(
@@ -746,7 +769,7 @@ async fn app_route_raced_refresh_keeps_udp_counters_and_open_flow_on_the_dialed_
         .unwrap();
     let mut marker = [0];
     conn.read_packet(&mut marker).await.unwrap();
-    let name = if marker == [b'A'] { "A-node" } else { "B-node" };
+    let name = if marker == *b"A" { "A-node" } else { "B-node" };
     assert_eq!(
         tunnel.statistics().proxy_traffic().get(name),
         Some(&(0, 1)),

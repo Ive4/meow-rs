@@ -63,11 +63,86 @@ pub fn uid_info_available() -> bool {
     cfg!(target_os = "linux") || INBOUND_PROCESS_INFO.load(Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub name: String,
     pub path: String,
     pub uid: Option<u32>,
+}
+
+/// Current owner evidence for a captured desktop TUN socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedProcess {
+    pub pid: u32,
+    pub socket: Option<u64>,
+    pub process: ProcessInfo,
+}
+
+/// Resolve only an unambiguous owner from live OS tables. The ordinary
+/// process lookup and its caches are independent of this evidence.
+pub async fn find_managed_process(
+    network: Network,
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> Option<ManagedProcess> {
+    if !PROCESS_LOOKUP_SUPPORTED
+        || cfg!(target_env = "ohos")
+        || local.port() == 0
+        || remote.port() == 0
+    {
+        return None;
+    }
+    let local = canonical_endpoint(local);
+    let remote = canonical_endpoint(remote);
+    tokio::task::spawn_blocking(move || platform::find_managed_process(network, local, remote))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn canonical_endpoint(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
+// A wildcard bind can be a competing candidate but cannot prove that an
+// original source address arriving at the TUN belongs to this computer.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn unique_owner<T: Copy + Eq>(matches: impl IntoIterator<Item = (T, bool)>) -> Option<T> {
+    unique_inspected_owner(matches.into_iter().map(|owner| Ok(Some(owner))))
+}
+
+// An incomplete inspection could hide a competing owner even after a match.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn unique_inspected_owner<T: Copy + Eq>(
+    observations: impl IntoIterator<Item = Result<Option<(T, bool)>, ()>>,
+) -> Option<T> {
+    let mut matched = None;
+    let mut exact = false;
+    for observation in observations {
+        let Some((candidate, exact_address)) = observation.ok()? else {
+            continue;
+        };
+        if matched.is_some_and(|owner| owner != candidate) {
+            return None;
+        }
+        matched = Some(candidate);
+        exact |= exact_address;
+    }
+    if exact {
+        matched
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn owner_with_image<T: Copy + Eq, I>(
+    mut lookup: impl FnMut() -> Option<T>,
+    image: impl FnOnce(T) -> Option<I>,
+) -> Option<I> {
+    let owner = lookup()?;
+    let identity = image(owner)?;
+    (lookup()? == owner).then_some(identity)
 }
 
 /// Look up the process that owns the socket bound to `local_addr`. `local_addr`
@@ -304,7 +379,11 @@ impl FlowLookup {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Network, ProcessInfo, SocketAddr};
+    use super::unique_inspected_owner;
+    use super::{
+        canonical_endpoint, owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo,
+        SocketAddr,
+    };
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::fs;
@@ -403,6 +482,275 @@ mod platform {
             path: exe,
             uid: Some(uid),
         })
+    }
+
+    pub fn find_managed_process(
+        network: Network,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        owner_with_image(
+            || {
+                let (inode, uid) = live_socket(network, local, remote)?;
+                Some((inode, uid, unique_pid_for_socket(inode)?))
+            },
+            |(inode, uid, pid)| {
+                let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+                let name = path.file_name()?.to_str()?.to_owned();
+                let path = path.to_str()?;
+                if path.ends_with(" (deleted)") {
+                    return None;
+                }
+                Some(ManagedProcess {
+                    pid,
+                    socket: Some(inode),
+                    process: ProcessInfo {
+                        name,
+                        path: path.to_owned(),
+                        uid: Some(uid),
+                    },
+                })
+            },
+        )
+    }
+
+    fn live_socket(network: Network, local: SocketAddr, remote: SocketAddr) -> Option<(u64, u32)> {
+        let (v4, v6) = match network {
+            Network::Tcp => ("/proc/net/tcp", "/proc/net/tcp6"),
+            Network::Udp => ("/proc/net/udp", "/proc/net/udp6"),
+        };
+        let ipv6 = fs::read_to_string(v6).ok()?;
+        let ipv4 = if local.is_ipv4() {
+            fs::read_to_string(v4).ok()?
+        } else {
+            String::new()
+        };
+        let rows = ipv4
+            .lines()
+            .skip(1)
+            .map(|line| (line, false))
+            .chain(ipv6.lines().skip(1).map(|line| (line, true)));
+        unique_owner(
+            rows.filter_map(|(line, ipv6)| managed_row(line, ipv6, network, local, remote)),
+        )
+        .filter(|(inode, _)| *inode != 0)
+    }
+
+    fn managed_row(
+        line: &str,
+        ipv6: bool,
+        network: Network,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<((u64, u32), bool)> {
+        let mut columns = line.split_whitespace();
+        let bound = parse_endpoint(columns.nth(1)?, ipv6)?;
+        if bound.port() != local.port() || !addr_matches(bound.ip(), local.ip()) {
+            return None;
+        }
+        let peer = canonical_endpoint(parse_endpoint(columns.next()?, ipv6)?);
+        if peer != remote
+            && !(network == Network::Udp && peer.port() == 0 && peer.ip().is_unspecified())
+        {
+            return None;
+        }
+        let uid = columns.nth(4)?.parse().ok()?;
+        let inode = columns.nth(1)?.parse().ok()?;
+        Some(((inode, uid), canonical_endpoint(bound) == local))
+    }
+
+    fn parse_endpoint(text: &str, ipv6: bool) -> Option<SocketAddr> {
+        let (ip, port) = text.split_once(':')?;
+        let ip = if ipv6 {
+            parse_hex_ipv6(ip)?
+        } else {
+            parse_hex_ipv4(ip)?
+        };
+        Some(SocketAddr::new(ip, u16::from_str_radix(port, 16).ok()?))
+    }
+
+    fn unique_pid_for_socket(inode: u64) -> Option<u32> {
+        if !proc_processes_visible(&fs::read_to_string("/proc/self/mountinfo").ok()?) {
+            return None;
+        }
+        unique_pid_in_proc(std::path::Path::new("/proc"), inode)
+    }
+
+    fn unique_pid_in_proc(root: &std::path::Path, inode: u64) -> Option<u32> {
+        let needle = format!("socket:[{inode}]");
+        unique_inspected_owner(fs::read_dir(root).ok()?.map(|entry| {
+            let entry = entry.map_err(|_| ())?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                return Ok(None);
+            };
+            Ok(process_holds_socket(&entry.path(), &needle)?.then_some((pid, true)))
+        }))
+    }
+
+    fn proc_processes_visible(mountinfo: &str) -> bool {
+        let mut found = false;
+        for (mount, filesystem) in mountinfo.lines().filter_map(|line| line.split_once(" - ")) {
+            let mut fields = mount.split_whitespace();
+            let root = fields.nth(3);
+            if fields.next() != Some("/proc") {
+                continue;
+            }
+            let mut filesystem = filesystem.split_whitespace();
+            if root != Some("/") || filesystem.next() != Some("proc") {
+                return false;
+            }
+            let hidden = fields
+                .next()
+                .into_iter()
+                .chain(filesystem.nth(1))
+                .any(|options| {
+                    options.split(',').any(|option| {
+                        option
+                            .strip_prefix("hidepid=")
+                            .is_some_and(|value| !matches!(value, "0" | "off"))
+                    })
+                });
+            if hidden {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
+    fn process_holds_socket(process: &std::path::Path, needle: &str) -> Result<bool, ()> {
+        let Some(tasks) = task_ids(process)? else {
+            return Ok(false);
+        };
+        let task_dir = process.join("task");
+        let mut found = false;
+        // A task can unshare its FD table. Inspect the entire thread group
+        // and report one process owner even if several of its tasks match.
+        for tid in &tasks {
+            let fds = fs::read_dir(task_dir.join(tid).join("fd")).map_err(|_| ())?;
+            for fd in fds {
+                match fs::read_link(fd.map_err(|_| ())?.path()) {
+                    Ok(link) => found |= link.as_os_str() == needle,
+                    // A vanished descriptor has no target to inspect.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+        match task_ids(process)? {
+            Some(current) if current == tasks => Ok(found),
+            None => Ok(false),
+            // A changed list cannot establish coverage of all live task tables.
+            Some(_) => Err(()),
+        }
+    }
+
+    fn task_ids(process: &std::path::Path) -> Result<Option<Vec<std::ffi::OsString>>, ()> {
+        let entries = match fs::read_dir(process.join("task")) {
+            Ok(entries) => entries,
+            // A missing task directory alone does not prove the group exited:
+            // the group leader may have exited before its worker threads.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && fs::symlink_metadata(process)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err(()),
+        };
+        let mut ids = entries
+            .map(|entry| entry.map(|entry| entry.file_name()).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Err(());
+        }
+        ids.sort_unstable();
+        Ok(Some(ids))
+    }
+
+    #[cfg(test)]
+    fn mock_fd_table(root: &std::path::Path, location: &str, socket: bool) {
+        let dir = root.join(location);
+        fs::create_dir_all(&dir).unwrap();
+        if socket {
+            std::os::unix::fs::symlink("socket:[551]", dir.join("3")).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_finds_a_socket_held_only_by_a_nonleader_task() {
+        let proc = tempfile::tempdir().unwrap();
+        mock_fd_table(proc.path(), "41/fd", false);
+        mock_fd_table(proc.path(), "41/task/41/fd", false);
+        mock_fd_table(proc.path(), "41/task/42/fd", true);
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), Some(41));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_rejects_an_apparent_owner_when_a_nonleader_competes() {
+        let proc = tempfile::tempdir().unwrap();
+        mock_fd_table(proc.path(), "41/fd", true);
+        mock_fd_table(proc.path(), "41/task/41/fd", true);
+        mock_fd_table(proc.path(), "60/fd", false);
+        mock_fd_table(proc.path(), "60/task/60/fd", false);
+        mock_fd_table(proc.path(), "60/task/61/fd", true);
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_deduplicates_threads_and_rejects_incomplete_task_coverage() {
+        let proc = tempfile::tempdir().unwrap();
+        mock_fd_table(proc.path(), "41/fd", true);
+        mock_fd_table(proc.path(), "41/task/41/fd", true);
+        mock_fd_table(proc.path(), "41/task/42/fd", true);
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), Some(41));
+
+        let task = proc.path().join("41/task/43");
+        fs::create_dir(&task).unwrap();
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), None);
+        fs::write(task.join("fd"), "").unwrap();
+        assert_eq!(unique_pid_in_proc(proc.path(), 551), None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_lookup_rejects_a_proc_mount_that_hides_processes() {
+        assert!(proc_processes_visible(
+            "36 24 0:32 / /proc rw - proc proc rw,hidepid=off"
+        ));
+        assert!(!proc_processes_visible(
+            "36 24 0:32 / /proc rw - proc proc rw,hidepid=2"
+        ));
+        assert!(!proc_processes_visible(
+            "36 24 0:32 /1 /proc rw - proc proc rw"
+        ));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_proc_rows_distinguish_peers_and_reject_overlapping_sockets() {
+        let local = "127.0.0.1:40000".parse().unwrap();
+        let remote = "203.0.113.9:53".parse().unwrap();
+        let selected = "0: 0100007F:9C40 097100CB:0035 01 0:0 0:0 0 1000 0 31";
+        let different_peer = "1: 0100007F:9C40 087100CB:0035 01 0:0 0:0 0 1000 0 32";
+        let wildcard = "2: 00000000:9C40 00000000:0000 07 0:0 0:0 0 1000 0 42";
+        let select = |rows: &[&str]| {
+            unique_owner(
+                rows.iter()
+                    .filter_map(|line| managed_row(line, false, Network::Udp, local, remote)),
+            )
+        };
+        assert_eq!(select(&[different_peer, selected]), Some((31, 1000)));
+        assert_eq!(select(&[different_peer, selected, wildcard]), None);
+        assert_eq!(select(&[wildcard]), None);
     }
 
     /// Return the socket table for `(network, family)`, refreshing it from
@@ -581,7 +929,10 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{Network, ProcessInfo, SocketAddr};
+    use super::{
+        canonical_endpoint, owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo,
+        SocketAddr,
+    };
     use libproc::libproc::bsd_info::BSDInfo;
     use libproc::libproc::file_info::{pidfdinfo, ListFDs, ProcFDType};
     use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind};
@@ -640,6 +991,127 @@ mod platform {
             }
         }
         None
+    }
+
+    pub fn find_managed_process(
+        network: Network,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        owner_with_image(
+            || live_socket(network, local, remote),
+            |(pid, socket, uid)| {
+                let path = pidpath(pid).ok()?;
+                let name = std::path::Path::new(&path)
+                    .file_name()?
+                    .to_str()?
+                    .to_owned();
+                Some(ManagedProcess {
+                    pid: pid as u32,
+                    socket: Some(socket),
+                    process: ProcessInfo {
+                        name,
+                        path,
+                        uid: Some(uid),
+                    },
+                })
+            },
+        )
+    }
+
+    fn live_socket(
+        network: Network,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<(i32, u64, u32)> {
+        let mut matches = Vec::new();
+        for pid in pids_by_type(ProcFilter::All).ok()? {
+            if pid == 0 {
+                continue;
+            }
+            let pid = pid as i32;
+            let Some(info) = inspect_live_process(pid, pidinfo::<BSDInfo>(pid, 0).ok()).ok()?
+            else {
+                continue;
+            };
+            let Some(fds) =
+                inspect_live_process(pid, pid_fds(pid, info.pbi_nfiles as usize)).ok()?
+            else {
+                continue;
+            };
+            if fds.len() == PID_FD_CAP {
+                return None;
+            }
+            for fd in fds
+                .iter()
+                .filter(|fd| fd.proc_fdtype == ProcFDType::Socket as u32)
+            {
+                let Some(socket) =
+                    inspect_live_process(pid, pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd).ok())
+                        .ok()?
+                else {
+                    break;
+                };
+                let ini = unsafe {
+                    match (network, SocketInfoKind::from(socket.psi.soi_kind)) {
+                        (Network::Tcp, SocketInfoKind::Tcp) => {
+                            &socket.psi.soi_proto.pri_tcp.tcpsi_ini
+                        }
+                        (Network::Udp, SocketInfoKind::In) => &socket.psi.soi_proto.pri_in,
+                        _ => continue,
+                    }
+                };
+                if !sock_matches(local, ini.insi_lport, ini) {
+                    continue;
+                }
+                let is_v6 = ini.insi_vflag & 0x2 != 0;
+                let (local_ip, remote_ip) = unsafe {
+                    if is_v6 {
+                        (
+                            IpAddr::from(ini.insi_laddr.ina_6.s6_addr),
+                            IpAddr::from(ini.insi_faddr.ina_6.s6_addr),
+                        )
+                    } else {
+                        (
+                            IpAddr::from(Ipv4Addr::from(u32::from_be(
+                                ini.insi_laddr.ina_46.i46a_addr4.s_addr,
+                            ))),
+                            IpAddr::from(Ipv4Addr::from(u32::from_be(
+                                ini.insi_faddr.ina_46.i46a_addr4.s_addr,
+                            ))),
+                        )
+                    }
+                };
+                let peer = SocketAddr::new(
+                    remote_ip.to_canonical(),
+                    (ini.insi_fport as u16).swap_bytes(),
+                );
+                if peer == remote
+                    || (network == Network::Udp && peer.ip().is_unspecified() && peer.port() == 0)
+                {
+                    matches.push((
+                        (pid, socket.psi.soi_so, info.pbi_uid),
+                        local_ip.to_canonical() == local.ip(),
+                    ));
+                }
+            }
+        }
+        unique_owner(matches).filter(|(_, cookie, _)| *cookie != 0)
+    }
+
+    fn inspect_live_process<T>(pid: i32, result: Option<T>) -> Result<Option<T>, ()> {
+        if result.is_some() {
+            return Ok(result);
+        }
+        // libproc returns formatted errors. EACCES and other lookup failures
+        // leave the process in the candidate set. Only ESRCH proves exit.
+        let exited = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if exited {
+            Ok(None)
+        } else {
+            Err(())
+        }
     }
 
     /// Upper bound on the fd-list buffer in [`pid_fds`] — 64 Ki entries is
@@ -736,7 +1208,15 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod platform {
-    use super::{Network, ProcessInfo, SocketAddr};
+    use super::{ManagedProcess, Network, ProcessInfo, SocketAddr};
+
+    pub fn find_managed_process(
+        _: Network,
+        _: SocketAddr,
+        _: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        None
+    }
 
     pub fn find_process(_network: Network, _local: SocketAddr) -> Option<ProcessInfo> {
         // Process lookup is not yet implemented for this platform. PROCESS-NAME,
@@ -747,7 +1227,10 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{Network, ProcessInfo, SocketAddr};
+    use super::{
+        canonical_endpoint, owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo,
+        SocketAddr,
+    };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use tracing::trace;
     use windows_sys::Win32::Foundation::{
@@ -755,7 +1238,8 @@ mod platform {
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        MIB_TCP_STATE_LAST_ACK, MIB_TCP_STATE_SYN_SENT, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -774,6 +1258,97 @@ mod platform {
     pub fn find_process(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
         let pid = socket_owner(network, local)?;
         identify_process(pid, process_path(pid), || socket_owner(network, local))
+    }
+
+    pub fn find_managed_process(
+        network: Network,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        owner_with_image(
+            || managed_owner(network, local, remote),
+            |pid| {
+                // Keep the process object open until the endpoint is rechecked.
+                let process = ProcessHandle::open(pid).ok()?;
+                let path = process.image_path(String::from_utf16).ok()?.ok()?;
+                let identity = managed_image(pid, path)?;
+                Some((identity, process))
+            },
+        )
+        .map(|(identity, _process)| identity)
+    }
+
+    fn managed_image(pid: u32, path: String) -> Option<ManagedProcess> {
+        let name = std::path::Path::new(&path)
+            .file_name()?
+            .to_str()?
+            .to_owned();
+        Some(ManagedProcess {
+            pid,
+            socket: None,
+            process: ProcessInfo {
+                name,
+                path,
+                uid: None,
+            },
+        })
+    }
+
+    fn managed_owner(network: Network, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+        let v6 = read_table(network, AF_INET6)?;
+        let mut candidates = Vec::new();
+        if local.is_ipv4() {
+            let v4 = read_table(network, AF_INET)?;
+            match network {
+                Network::Tcp => append_managed_rows::<MIB_TCPROW_OWNER_PID>(
+                    &v4,
+                    local,
+                    remote,
+                    &mut candidates,
+                )?,
+                Network::Udp => append_managed_rows::<MIB_UDPROW_OWNER_PID>(
+                    &v4,
+                    local,
+                    remote,
+                    &mut candidates,
+                )?,
+            }
+        }
+        match network {
+            Network::Tcp => {
+                append_managed_rows::<MIB_TCP6ROW_OWNER_PID>(&v6, local, remote, &mut candidates)?
+            }
+            Network::Udp => {
+                append_managed_rows::<MIB_UDP6ROW_OWNER_PID>(&v6, local, remote, &mut candidates)?
+            }
+        }
+        unique_owner(candidates).filter(|pid| *pid != 0)
+    }
+
+    fn append_managed_rows<R: RowAccess>(
+        buf: &[u8],
+        local: SocketAddr,
+        remote: SocketAddr,
+        out: &mut Vec<(u32, bool)>,
+    ) -> Option<()> {
+        let count = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+        let size = std::mem::size_of::<R>();
+        let bytes = buf.get(4..)?.get(..count.checked_mul(size)?)?;
+        for row in bytes.chunks_exact(size) {
+            // SAFETY: the table layout is documented and size checked.
+            let row = unsafe { std::ptr::read_unaligned(row.as_ptr().cast::<R>()) };
+            let ip = row.local_addr().to_canonical();
+            if row.is_current()
+                && row.local_port() == local.port()
+                && addr_matches(ip, local.ip())
+                && row
+                    .remote_endpoint()
+                    .is_none_or(|peer| canonical_endpoint(peer) == remote)
+            {
+                out.push((row.owning_pid(), ip == local.ip()));
+            }
+        }
+        Some(())
     }
 
     fn socket_owner(network: Network, local: SocketAddr) -> Option<u32> {
@@ -823,68 +1398,32 @@ mod platform {
     // ── Unified table walk ──────────────────────────────────────────────
 
     fn walk_tcp_table<R: RowAccess>(family: u32, target: SocketAddr) -> Option<u32> {
-        for _ in 0..MAX_RETRIES {
-            let mut buf_size: u32 = 0;
-            unsafe {
-                GetExtendedTcpTable(
-                    std::ptr::null_mut(),
-                    &mut buf_size,
-                    0,
-                    family,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                );
-            }
-            let mut buf: Vec<u8> = vec![0u8; buf_size as usize];
-            let ret = unsafe {
-                GetExtendedTcpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut buf_size,
-                    0,
-                    family,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            };
-            if ret == 0 {
-                return parse_table::<R>(&buf, target);
-            }
-            if ret != ERROR_INSUFFICIENT_BUFFER {
-                return None;
-            }
-        }
-        None
+        parse_table::<R>(&read_table(Network::Tcp, family)?, target)
     }
 
     fn walk_udp_table<R: RowAccess>(family: u32, target: SocketAddr) -> Option<u32> {
+        parse_table::<R>(&read_table(Network::Udp, family)?, target)
+    }
+
+    fn read_table(network: Network, family: u32) -> Option<Vec<u8>> {
+        let query = |buffer, size| unsafe {
+            match network {
+                Network::Tcp => {
+                    GetExtendedTcpTable(buffer, size, 0, family, TCP_TABLE_OWNER_PID_ALL, 0)
+                }
+                Network::Udp => {
+                    GetExtendedUdpTable(buffer, size, 0, family, UDP_TABLE_OWNER_PID, 0)
+                }
+            }
+        };
         for _ in 0..MAX_RETRIES {
-            let mut buf_size: u32 = 0;
-            unsafe {
-                GetExtendedUdpTable(
-                    std::ptr::null_mut(),
-                    &mut buf_size,
-                    0,
-                    family,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                );
-            }
-            let mut buf: Vec<u8> = vec![0u8; buf_size as usize];
-            let ret = unsafe {
-                GetExtendedUdpTable(
-                    buf.as_mut_ptr() as *mut _,
-                    &mut buf_size,
-                    0,
-                    family,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                )
-            };
-            if ret == 0 {
-                return parse_table::<R>(&buf, target);
-            }
-            if ret != ERROR_INSUFFICIENT_BUFFER {
-                return None;
+            let mut size = 0;
+            query(std::ptr::null_mut(), &mut size);
+            let mut buf = vec![0u8; size as usize];
+            match query(buf.as_mut_ptr().cast(), &mut size) {
+                0 => return Some(buf),
+                ERROR_INSUFFICIENT_BUFFER => {}
+                _ => return None,
             }
         }
         None
@@ -896,14 +1435,33 @@ mod platform {
         fn local_addr(&self) -> IpAddr;
         fn local_port(&self) -> u16;
         fn owning_pid(&self) -> u32;
+        fn remote_endpoint(&self) -> Option<SocketAddr> {
+            None
+        }
+        fn is_current(&self) -> bool {
+            true
+        }
+    }
+
+    fn active_tcp_state(state: u32) -> bool {
+        (MIB_TCP_STATE_SYN_SENT as u32..=MIB_TCP_STATE_LAST_ACK as u32).contains(&state)
     }
 
     impl RowAccess for MIB_TCPROW_OWNER_PID {
+        fn is_current(&self) -> bool {
+            active_tcp_state(self.dwState)
+        }
         fn local_addr(&self) -> IpAddr {
             IpAddr::V4(Ipv4Addr::from(u32::from_be(self.dwLocalAddr)))
         }
         fn local_port(&self) -> u16 {
             u16::from_be(self.dwLocalPort as u16)
+        }
+        fn remote_endpoint(&self) -> Option<SocketAddr> {
+            Some(SocketAddr::new(
+                IpAddr::from(Ipv4Addr::from(u32::from_be(self.dwRemoteAddr))),
+                u16::from_be(self.dwRemotePort as u16),
+            ))
         }
         fn owning_pid(&self) -> u32 {
             self.dwOwningPid
@@ -911,11 +1469,20 @@ mod platform {
     }
 
     impl RowAccess for MIB_TCP6ROW_OWNER_PID {
+        fn is_current(&self) -> bool {
+            active_tcp_state(self.dwState)
+        }
         fn local_addr(&self) -> IpAddr {
             IpAddr::V6(Ipv6Addr::from(self.ucLocalAddr))
         }
         fn local_port(&self) -> u16 {
             u16::from_be(self.dwLocalPort as u16)
+        }
+        fn remote_endpoint(&self) -> Option<SocketAddr> {
+            Some(SocketAddr::new(
+                IpAddr::from(self.ucRemoteAddr),
+                u16::from_be(self.dwRemotePort as u16),
+            ))
         }
         fn owning_pid(&self) -> u32 {
             self.dwOwningPid
@@ -992,24 +1559,39 @@ mod platform {
     /// Per MSDN, this API is *documented* to work with a limited handle
     /// (unlike `GetModuleFileNameExW` which requires `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`).
     fn process_path(pid: u32) -> Result<String, u32> {
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return Err(GetLastError());
-            }
+        ProcessHandle::open(pid)?.image_path(String::from_utf16_lossy)
+    }
 
+    struct ProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+    impl ProcessHandle {
+        fn open(pid: u32) -> Result<Self, u32> {
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return Err(GetLastError());
+                }
+                Ok(Self(handle))
+            }
+        }
+
+        fn image_path<T>(&self, decode: impl FnOnce(&[u16]) -> T) -> Result<T, u32> {
             let mut buf = [0u16; 1024];
             let mut size = buf.len() as u32;
-            let ok =
-                QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size);
-
-            let result = if ok == 0 {
-                Err(GetLastError())
-            } else {
-                Ok(String::from_utf16_lossy(&buf[..size as usize]))
+            let ok = unsafe {
+                QueryFullProcessImageNameW(self.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size)
             };
-            let _ = CloseHandle(handle);
-            result
+            if ok == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                Ok(decode(&buf[..size as usize]))
+            }
+        }
+    }
+
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
         }
     }
 
@@ -1045,6 +1627,31 @@ mod platform {
 
     #[cfg(test)]
     #[test]
+    fn managed_lookup_rechecks_owner_after_reading_image() {
+        let mut observations = [41, 42].into_iter();
+        let path = String::from(r"C:\selected.exe");
+        assert!(owner_with_image(|| observations.next(), |pid| managed_image(pid, path)).is_none());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn managed_windows_udp_rejects_distinct_owners_with_the_same_local_endpoint() {
+        let local = "127.0.0.1:41000".parse().unwrap();
+        let remote = "203.0.113.9:53".parse().unwrap();
+        let mut rows = 2u32.to_ne_bytes().to_vec();
+        for (address, pid) in [(Ipv4Addr::LOCALHOST, 21u32), (Ipv4Addr::UNSPECIFIED, 22u32)] {
+            rows.extend_from_slice(&u32::from(address).to_be().to_ne_bytes());
+            rows.extend_from_slice(&u32::from(41000u16.to_be()).to_ne_bytes());
+            rows.extend_from_slice(&pid.to_ne_bytes());
+        }
+        let mut candidates = Vec::new();
+        append_managed_rows::<MIB_UDPROW_OWNER_PID>(&rows, local, remote, &mut candidates).unwrap();
+        assert_eq!(parse_table::<MIB_UDPROW_OWNER_PID>(&rows, local), Some(21));
+        assert_eq!(unique_owner(candidates), None);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn denied_image_path_uses_live_basename_only_for_the_same_owner() {
         let pid = std::process::id();
         let executable = std::env::current_exe().unwrap();
@@ -1062,6 +1669,37 @@ mod platform {
 ))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_lookup_rejects_incomplete_ownership_scan() {
+        let selected = Ok(Some((41, true)));
+        let exited_or_unrelated = Ok(None);
+        let inaccessible = Err(());
+        assert_eq!(
+            unique_inspected_owner([selected, exited_or_unrelated]),
+            Some(41)
+        );
+        assert_eq!(unique_inspected_owner([selected, inaccessible]), None);
+        assert_eq!(unique_inspected_owner([inaccessible, selected]), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn managed_tcp_lookup_requires_original_remote_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(remote).await.unwrap();
+        let (_stream, _) = listener.accept().await.unwrap();
+        let local = client.local_addr().unwrap();
+        let found = find_managed_process(Network::Tcp, local, remote)
+            .await
+            .unwrap();
+        assert_eq!(found.pid, std::process::id());
+        let different_remote = "127.0.0.2:7".parse().unwrap();
+        assert!(find_managed_process(Network::Tcp, local, different_remote)
+            .await
+            .is_none());
+    }
 
     /// Regression for the dependent-crate full-run flake (seen on macOS in
     /// `meow-tunnel`'s process-enrichment tests): `pbi_nfiles` is a

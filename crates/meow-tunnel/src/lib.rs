@@ -7,6 +7,21 @@ mod app_lookup;
 #[cfg(test)]
 mod app_route_tests;
 pub mod health_check;
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub mod managed_application;
+#[cfg(all(
+    test,
+    any(
+        windows,
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+mod managed_application_tests;
 pub mod match_engine;
 pub mod nftset;
 pub mod relay;
@@ -18,6 +33,8 @@ pub mod statistics;
 pub mod tcp;
 pub mod tunnel;
 pub mod udp;
+#[doc(hidden)]
+pub mod udp_route;
 
 /// Scoped WARN capture — `with_default` is thread-local, so parallel tests
 /// in this binary don't see each other's lines; see

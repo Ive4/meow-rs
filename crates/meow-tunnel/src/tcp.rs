@@ -448,7 +448,33 @@ pub async fn route_inbound_tcp<C>(
     let notes = inner.connection_notes();
     ConnNotes::scope(
         notes,
-        route_inbound_tcp_scoped(inner, conn, metadata, prefix),
+        route_inbound_tcp_scoped(inner, conn, metadata, prefix, RoutingIngress::Ordinary),
+    )
+    .await;
+}
+
+#[cfg(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub(crate) async fn route_application_tcp<C>(
+    inner: &TunnelInner,
+    conn: &mut C,
+    metadata: Metadata,
+    image: Option<String>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    ConnNotes::scope(
+        inner.connection_notes(),
+        route_inbound_tcp_scoped(
+            inner,
+            conn,
+            metadata,
+            &[],
+            RoutingIngress::Application(image),
+        ),
     )
     .await;
 }
@@ -471,11 +497,22 @@ fn inbound_write_bytes_view<C: 'static>(conn: &mut C) -> Option<&mut dyn WriteBy
         .and_then(|c| c.write_bytes())
 }
 
+enum RoutingIngress {
+    Ordinary,
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    Application(Option<String>),
+}
+
 async fn route_inbound_tcp_scoped<C>(
     inner: &TunnelInner,
     conn: &mut C,
     mut metadata: Metadata,
     prefix: &[u8],
+    ingress: RoutingIngress,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -488,7 +525,19 @@ async fn route_inbound_tcp_scoped<C>(
     // is dropped — dialing it loops back into a fake-IP-routed inbound
     // (issue #618).
     let admission = inner.tcp_admission();
-    let routing = inner.routing_view();
+    let routing = match ingress {
+        RoutingIngress::Ordinary => {
+            let mut routing = inner.routing_view();
+            inner.capture_tun_tcp_owner(&mut routing, &metadata).await;
+            routing
+        }
+        #[cfg(any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        ))]
+        RoutingIngress::Application(image) => inner.routing_view().with_application_image(image),
+    };
     if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
         return;
     }

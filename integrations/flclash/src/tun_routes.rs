@@ -140,14 +140,16 @@ pub fn validate(document: &Value) -> protocol::Result<()> {
         )
         .details(json!({"path":"tun.route-address"})));
     }
-    if lists.configured() && document["tun"]["enable"] == true {
-        if !cfg!(target_env = "ohos") && document["tun"]["auto-route"] == false {
-            return Err(MethodError::new(
-                "unsupported_config",
-                "TUN route lists require tun.auto-route",
-            )
-            .details(json!({"path":"tun.auto-route","value":false})));
-        }
+    if lists.configured()
+        && document["tun"]["enable"] == true
+        && !cfg!(target_env = "ohos")
+        && document["tun"]["auto-route"] == false
+    {
+        return Err(MethodError::new(
+            "unsupported_config",
+            "TUN route lists require tun.auto-route",
+        )
+        .details(json!({"path":"tun.auto-route","value":false})));
     }
     Ok(())
 }

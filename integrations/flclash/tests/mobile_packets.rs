@@ -32,9 +32,10 @@ fn ipv4(protocol: u8, target: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&[0, 0, 0, 0, 64, protocol, 0, 0]);
     frame.extend_from_slice(&[10, 0, 0, 2]);
     frame.extend_from_slice(&target.octets());
-    let mut sum: u32 = frame
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]) as u32)
+    let (words, _) = frame.as_chunks::<2>();
+    let mut sum: u32 = words
+        .iter()
+        .map(|word| u32::from(u16::from_be_bytes(*word)))
         .sum();
     while sum > 65535 {
         sum = (sum & 65535) + (sum >> 16);
@@ -100,7 +101,7 @@ async fn packet(session: &mut PacketSession, protocol: u8, version: u8) -> Vec<u
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_packets_forward_udp_tcp_dns_and_restart_without_stale_stack() {
+async fn harmony_core_h1_skips_connection_owner_wait() {
     let _serial = PACKET_TESTS.lock().await;
     let home = &*TEST_HOME;
     let (logs, _) = broadcast::channel(16);
@@ -111,10 +112,24 @@ async fn raw_packets_forward_udp_tcp_dns_and_restart_without_stale_stack() {
         r#"{"mtu":1500}"#,
     )
     .unwrap();
+    let owner_watch = tokio::spawn(async {
+        loop {
+            let raw = flclash::ohos::FlClashTakeOwners();
+            // The C ABI returns one owned string until FlClashFree.
+            let requests = unsafe {
+                let requests = std::ffi::CStr::from_ptr(raw).to_bytes() == b"[]";
+                flclash::ohos::FlClashFree(raw);
+                requests
+            };
+            assert!(requests, "H1 queued an owner request");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let started = std::time::Instant::now();
     let mut session = PacketSession::start(
         engine.state.tunnel.clone(),
         options.clone(),
-        Arc::new(NoOwner),
+        flclash::ohos::h1_owners(),
     )
     .unwrap();
 
@@ -135,6 +150,10 @@ async fn raw_packets_forward_udp_tcp_dns_and_restart_without_stale_stack() {
     assert_eq!(&received[12..16], &[127, 0, 0, 1]);
     assert_eq!(&received[16..20], &[10, 0, 0, 2]);
     udp_echo.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "UDP waited for the broker timeout"
+    );
     assert_eq!(engine.state.tunnel.statistics().snapshot(), (11, 11));
 
     let query =
@@ -225,6 +244,7 @@ async fn raw_packets_forward_udp_tcp_dns_and_restart_without_stale_stack() {
     assert_eq!(echoed6, b"v6-tcp-echo");
     tcp6_echo.await.unwrap();
 
+    let started = std::time::Instant::now();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let tcp_echo = tokio::spawn(async move {
@@ -271,6 +291,12 @@ async fn raw_packets_forward_udp_tcp_dns_and_restart_without_stale_stack() {
     .unwrap();
     assert_eq!(echoed, b"fd-tcp-echo");
     tcp_echo.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "TCP waited for the broker timeout"
+    );
+    owner_watch.abort();
+    assert!(owner_watch.await.unwrap_err().is_cancelled());
     session.stop().await.unwrap();
     assert!(session.is_finished());
     let mut restarted =

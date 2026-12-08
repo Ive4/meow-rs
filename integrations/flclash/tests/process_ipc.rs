@@ -165,7 +165,74 @@ async fn socks_tcp_echo(port: u16, target: std::net::SocketAddrV4, payload: &[u8
         assert_eq!(echo, payload);
     })
     .await
-    .expect("SOCKS5 TCP echo through WireGuard");
+    .expect("SOCKS5 TCP echo");
+}
+
+#[tokio::test]
+async fn core_process_applies_sniffer_address_rule_sets() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use tokio::net::TcpListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let provider = directory.path().join("local-sources.yaml");
+    std::fs::write(&provider, "payload:\n  - '127.0.0.1/32'\n").unwrap();
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, origin.local_addr().unwrap().port());
+    let mixed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = json!({
+        "mixed-port": mixed,
+        "mode": "rule",
+        "rule-providers": { "LOCAL": { "type": "file", "behavior": "ipcidr", "path": provider } },
+        "sniffer": {
+            "enable": true,
+            "skip-src-address": ["rule-set:LOCAL"],
+            "sniff": { "HTTP": { "ports": [target.port()] } },
+        },
+        "rules": ["DOMAIN,sni.example.test,REJECT", "MATCH,DIRECT"],
+    });
+    std::fs::write(directory.path().join("config.yaml"), config.to_string()).unwrap();
+
+    let (mut host, mut child) = start_core(directory.path()).await;
+    let init = request(
+        &mut host,
+        "init",
+        "initClash",
+        json!({"home-dir":directory.path(),"version":1}),
+    )
+    .await;
+    assert_eq!(init["result"], true, "{init}");
+    let applied = request(&mut host, "setup", "setupConfig", json!({})).await;
+    assert_eq!(applied["result"], "", "{applied}");
+    let started = request(&mut host, "listen", "startListener", Value::Null).await;
+    assert_eq!(started["result"], true, "{started}");
+
+    let echo = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let (mut reader, mut writer) = stream.split();
+        tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+    });
+    socks_tcp_echo(
+        mixed,
+        target,
+        b"GET / HTTP/1.1\r\nHost: sni.example.test\r\n\r\n",
+    )
+    .await;
+    let stopped = request(&mut host, "shutdown", "shutdown", Value::Null).await;
+    assert_eq!(stopped["result"], true, "{stopped}");
+    drop(host);
+    let exit = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.success(), "{exit}");
+    tokio::time::timeout(Duration::from_secs(10), echo)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

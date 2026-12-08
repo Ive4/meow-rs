@@ -78,12 +78,11 @@ fn address(value: &str) -> Option<SocketAddr> {
         )),
         32 => {
             let mut bytes = [0; 16];
-            for (index, word) in bytes.chunks_exact_mut(4).enumerate() {
-                word.copy_from_slice(
-                    &u32::from_str_radix(ip.get(index * 8..index * 8 + 8)?, 16)
-                        .ok()?
-                        .to_le_bytes(),
-                );
+            let (words, _) = bytes.as_chunks_mut::<4>();
+            for (index, word) in words.iter_mut().enumerate() {
+                *word = u32::from_str_radix(ip.get(index * 8..index * 8 + 8)?, 16)
+                    .ok()?
+                    .to_le_bytes();
             }
             IpAddr::V6(Ipv6Addr::from(bytes))
         }

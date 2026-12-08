@@ -150,6 +150,9 @@ meow-proxy = { workspace = true, optional = true }
 parking_lot.workspace = true
 anyhow = { workspace = true }
 
+[target.'cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+uuid = { workspace = true }
+
 [dev-dependencies]
 hickory-proto = { workspace = true }
 meow-config = { workspace = true }

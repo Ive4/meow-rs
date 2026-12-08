@@ -36,6 +36,7 @@ use tokio::{
     sync::{broadcast, Mutex},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
@@ -190,7 +191,7 @@ impl Engine {
         home: &Path,
         logs: broadcast::Sender<LogMessage>,
     ) -> Result<Arc<Self>> {
-        Self::create_with_storage(document, home, logs, false).await
+        Self::create_with_storage(document, home, logs, false, None).await
     }
 
     pub(crate) async fn create_with_storage(
@@ -198,6 +199,7 @@ impl Engine {
         home: &Path,
         logs: broadcast::Sender<LogMessage>,
         ephemeral_rewrite: bool,
+        h1_stop: Option<&CancellationToken>,
     ) -> Result<Arc<Self>> {
         let process_lookup = process_lookup_mode(document)?;
         crate::direct_dns::validate(document)?;
@@ -209,18 +211,38 @@ impl Engine {
         let interface_binding = outbound_binding(document)?;
         let raw = meow_config::parse_raw_yaml(&engine_yaml(document.clone(), home)?)?;
         let managed_providers = raw.flclash_require_provider_payloads == Some(true);
-        let config = meow_config::build_config(raw, Some(home)).await?;
+        let config = if let Some(stop) = h1_stop {
+            let previous_ua = meow_common::global_ua();
+            let geo_cache = meow_config::geodata::StartupGeoCache::default();
+            let build = tokio::select! {
+                biased;
+                _ = stop.cancelled() => None,
+                result = meow_config::build_config_with_geo_cache(raw, Some(home), Some(&geo_cache)) => Some(result),
+            };
+            let Some(config) = build else {
+                // Network waits can be dropped. Geo file publication outlives its
+                // waiting future and must finish before another generation can start.
+                geo_cache.cancel_and_drain().await;
+                meow_common::set_global_ua(previous_ua.as_deref());
+                bail!("H1 engine preparation cancelled");
+            };
+            config?
+        } else {
+            meow_config::build_config(raw, Some(home)).await?
+        };
         let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
         tunnel.set_http_actions(Arc::clone(&config.http_actions));
         tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
         tunnel.set_mode(config.general.mode);
         tunnel.set_connection_notes(config.general.connection_notes);
+        tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
         tunnel.set_process_lookup_mode(process_lookup);
-        tunnel.update_routing(
+        tunnel.update_routing_with_local_applications(
             config.proxies,
             config.rules,
             config.sub_rules,
             config.dialer_registry,
+            config.local_application_rules,
         );
         tunnel.spawn_background_tasks();
         if config.dns.enabled || cfg!(any(target_os = "android", target_env = "ohos")) {
@@ -376,17 +398,19 @@ impl Engine {
     }
 
     pub async fn start_listeners(&self, document: &Value) -> Result<()> {
-        let raw = meow_config::parse_raw_yaml(&serde_saphyr::to_string(document)?)?;
+        let mut raw = meow_config::parse_raw_yaml(&serde_saphyr::to_string(document)?)?;
         let named = meow_config::resolve_named_listeners(&raw)?;
         let auth = listener_auth(&raw)?;
-        let sniffer_config = meow_config::load_config_from_str(&serde_saphyr::to_string(&json!({
-            "sniffer": document["sniffer"], "tproxy-sni": document["tproxy-sni"], "strict": true,
-        }))?)
-        .await?
-        .sniffer;
+        let strict = raw.strict.replace(true);
+        let sniffer_config = meow_config::sniffer_config_from_raw(&raw)?;
+        raw.strict = strict;
         let mut staged = Tasks::default();
         let result = async {
-            let sniffer = Arc::new(SnifferRuntime::new(sniffer_config));
+            let sniffer = Arc::new(
+                SnifferRuntime::new(sniffer_config).with_address_rule_lookup(
+                    meow_config::sniffer_rule_set_lookup(Arc::clone(&self.state.rule_providers)),
+                ),
+            );
             for listener in named {
                 match Self::bind_listener(
                     &self.state.tunnel,
@@ -463,7 +487,7 @@ impl Engine {
                     ntp_reconcile: None,
                     ui_storage: state.ui_storage.clone(),
                     cors: state.cors.clone(),
-                    listener_gate: state.listener_gate.clone(),
+                    listener_gate: state.listener_gate,
                 });
                 let secret = external.secret.clone().unwrap_or_default();
                 let router = meow_api::routes::create_router(external).layer(

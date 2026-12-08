@@ -130,6 +130,10 @@ struct Args {
     #[arg(long)]
     no_external_plugins: bool,
 
+    /// Use the desktop host's configuration and resource policy.
+    #[arg(long, hide = true)]
+    managed_desktop: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -420,6 +424,9 @@ fn run_application(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
 ) -> Result<()> {
+    if args.managed_desktop {
+        meow_config::enable_managed_desktop();
+    }
     let logging = init_logging(log_target)?;
     let log_tx = logging.tx.clone();
     let result = run_application_inner(args, log_tx, shutdown, on_ready);
@@ -587,7 +594,8 @@ fn run_application_inner(
             // validate the string, not the file (issue #711).
             let (raw, _) = load_cli_config(&args, &config_path).await?;
             let config = if args.config_string.is_some() {
-                meow_config::build_config(raw, None)
+                let cache_dir = meow_config::managed_desktop_resource_root();
+                meow_config::build_config(raw, cache_dir.as_deref())
                     .await
                     .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?
             } else {
@@ -704,7 +712,8 @@ fn run_application_inner(
 
         let mut config = if args.config_string.is_some() {
             early_binding = preinstall_global_route_binding(&raw);
-            let config = meow_config::build_config(raw, None)
+            let cache_dir = meow_config::managed_desktop_resource_root();
+            let config = meow_config::build_config(raw, cache_dir.as_deref())
                 .await
                 .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?;
             info!("Config loaded from --config-string");
@@ -1881,11 +1890,12 @@ async fn run(
     // shared with the traffic ledger's app lookup (issue #974). `-t`
     // validation never reaches here; PUT/PATCH re-assert at commit.
     tunnel.set_process_lookup_mode(config.general.find_process_mode);
-    tunnel.update_routing(
+    tunnel.update_routing_with_local_applications(
         config.proxies,
         config.rules,
         config.sub_rules,
         config.dialer_registry,
+        config.local_application_rules,
     );
     tunnel.spawn_background_tasks();
 
@@ -2009,14 +2019,13 @@ async fn run(
         });
     }
 
-    // Rebuild context mirrors startup: a `--config-string` run had no
-    // backing file, so provider `path:`/fakeip resolution must see the
-    // same `cache_dir: None` here (issue #717). Geodata download targets
-    // resolve under the `-d`/XDG home independently.
-    let geodata_cache_dir = config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+    // Keep the same provider and fake-IP resource root as the startup build.
+    let geodata_cache_dir = meow_config::managed_desktop_resource_root().or_else(|| {
+        config_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(meow_config::resource_cache_dir_for_config_path)
+    });
 
     // A referenced geosite DB that `build_config` failed to download is
     // tolerated absent (its rules no-match); keep retrying it in the
@@ -2075,7 +2084,11 @@ async fn run(
     }
 
     // Build shared SnifferRuntime from config (once per startup).
-    let sniffer_runtime = Arc::new(SnifferRuntime::new(config.sniffer));
+    let sniffer_runtime = Arc::new(
+        SnifferRuntime::new(config.sniffer).with_address_rule_lookup(
+            meow_config::sniffer_rule_set_lookup(Arc::clone(&rule_providers)),
+        ),
+    );
     let auth = config.auth;
     #[cfg(feature = "listener-mixed")]
     let tcp_listeners = Arc::new(TcpListeners::new(
