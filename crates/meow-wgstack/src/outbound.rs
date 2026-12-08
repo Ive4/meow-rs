@@ -1198,10 +1198,6 @@ pub struct UdpPacketConn {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for UdpPacketConn {
-    fn supports_write_quiescence(&self) -> bool {
-        false
-    }
-
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut rx = self.rx.lock().await;
         match rx.recv().await {

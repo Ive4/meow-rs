@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_SEND_PAYLOAD: usize = 65434;
 const MAX_RECV_PAYLOAD: usize = 65508;
 const HEADER: usize = 36;
+const CLOSED_FRAME_DRAIN: Duration = Duration::from_secs(2);
 struct Packet {
     data: Bytes,
     source: SocketAddr,
@@ -30,8 +32,22 @@ struct Packet {
 
 struct Outbound {
     bytes: Bytes,
-    closed: CancellationToken,
-    _write: WritePermit,
+    writes: Arc<AssociationWrites>,
+}
+
+struct AssociationWrites {
+    closed: Mutex<bool>,
+    cancel: CancellationToken,
+    active: WriteTracker,
+}
+
+impl AssociationWrites {
+    fn start_frame(&self) -> Option<WritePermit> {
+        let closed = lock(&self.closed);
+        // Close and the writer's claim share this lock. After close a queued
+        // frame is ineligible, even if the writer cannot dequeue it yet.
+        (!*closed && !self.cancel.is_cancelled()).then(|| self.active.permit())
+    }
 }
 
 pub(crate) struct Mux {
@@ -40,6 +56,7 @@ pub(crate) struct Mux {
     send: mpsc::Sender<Outbound>,
     peers: Mutex<HashMap<SocketAddr, mpsc::Sender<Packet>>>,
     next_port: AtomicU16,
+    can_settle_writes: bool,
     pub(super) budget: Arc<Semaphore>,
     pub(super) dropped_budget: AtomicUsize,
     pub(super) dropped_unmatched: AtomicUsize,
@@ -59,6 +76,7 @@ impl Mux {
             send,
             peers: Mutex::new(HashMap::new()),
             next_port: AtomicU16::new(1024),
+            can_settle_writes: stream.supports_write_quiescence(),
             budget: Arc::new(Semaphore::new(4 * 1024 * 1024)),
             dropped_budget: AtomicUsize::new(0),
             dropped_unmatched: AtomicUsize::new(0),
@@ -73,6 +91,7 @@ impl Mux {
             let mut retirement_seen = false;
             loop {
                 let frame = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     _ = retiring.cancelled(), if !retirement_seen => {
                         // The signal stays ready after retirement: observe
@@ -88,18 +107,41 @@ impl Mux {
                 let Some(frame) = frame else {
                     break;
                 };
-                if frame.closed.is_cancelled() {
+                let Some(_active) = frame.writes.start_frame() else {
                     continue;
-                }
-                // Only mux shutdown can interrupt a frame once it starts.
-                // Stopping part-way on association close would corrupt the
-                // shared stream and every other association.
-                let result = tokio::select! {
+                };
+                // A pending first write has not emitted a prefix. Dropping
+                // it on close leaves the shared stream usable.
+                let first = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    result = writer.write_all(&frame.bytes) => result,
+                    () = frame.writes.cancel.cancelled() => continue,
+                    result = writer.write(&frame.bytes) => result,
+                };
+                let result = match first {
+                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                    Err(error) => Err(error),
+                    Ok(written) => {
+                        // After a prefix, keep the same write alive through
+                        // close. A failed drain invalidates the shared mux.
+                        let mut write = std::pin::pin!(writer.write_all(&frame.bytes[written..]));
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            result = &mut write => result,
+                            () = frame.writes.cancel.cancelled() => {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => break,
+                                    result = tokio::time::timeout(CLOSED_FRAME_DRAIN, &mut write) =>
+                                        result.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                                }
+                            },
+                        }
+                    }
                 };
                 if let Err(error) = result {
+                    cancel.cancel();
                     tracing::dispatcher::with_default(&diagnostics, || {
                         tracing::warn!(kind = ?error.kind(), "TrustTunnel UDP writer stopped");
                     });
@@ -121,6 +163,7 @@ impl Mux {
             let mut frame = BytesMut::with_capacity(8 * (HEADER + 1500));
             loop {
                 let result = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     result = async {
                         let length = reader.read_u32().await? as usize;
@@ -245,9 +288,11 @@ impl Mux {
             mux: Arc::clone(self),
             source,
             receiver: AsyncMutex::new(receiver),
-            cancel: self.cancel.child_token(),
-            closed: Mutex::new(false),
-            writes: WriteTracker::new(),
+            writes: Arc::new(AssociationWrites {
+                closed: Mutex::new(false),
+                cancel: self.cancel.child_token(),
+                active: WriteTracker::new(),
+            }),
         })
     }
 }
@@ -262,9 +307,7 @@ pub struct UdpAssociation {
     mux: Arc<Mux>,
     source: SocketAddr,
     receiver: AsyncMutex<mpsc::Receiver<Packet>>,
-    cancel: CancellationToken,
-    closed: Mutex<bool>,
-    writes: WriteTracker,
+    writes: Arc<AssociationWrites>,
 }
 
 impl UdpAssociation {
@@ -272,7 +315,7 @@ impl UdpAssociation {
         self.source
     }
     pub async fn send_to(&self, payload: &[u8], destination: SocketAddr) -> io::Result<usize> {
-        if self.cancel.is_cancelled() {
+        if self.writes.cancel.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         if payload.len() > MAX_SEND_PAYLOAD {
@@ -300,7 +343,7 @@ impl UdpAssociation {
         // Reserve a bounded queue slot before allocating/copying a frame.
         // Concurrent callers waiting for capacity retain no packet copy.
         let permit = tokio::select! {
-            _ = self.cancel.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
+            _ = self.writes.cancel.cancelled() => return Err(io::ErrorKind::BrokenPipe.into()),
             result = self.mux.send.reserve() => result.map_err(|_| io::ErrorKind::BrokenPipe)?,
         };
         let mut frame = BytesMut::with_capacity(4 + HEADER + 1 + payload.len());
@@ -311,22 +354,19 @@ impl UdpAssociation {
         // accidentally disclose the local process name.
         frame.put_u8(0);
         frame.extend_from_slice(payload);
-        // Hold close off until the queued write owns its settlement permit.
-        // A writer that lost this race must not enqueue after quiescence.
-        let closed = lock(&self.closed);
-        if *closed || self.cancel.is_cancelled() {
+        let closed = lock(&self.writes.closed);
+        if *closed || self.writes.cancel.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         permit.send(Outbound {
             bytes: frame.freeze(),
-            closed: self.cancel.clone(),
-            _write: self.writes.permit(),
+            writes: Arc::clone(&self.writes),
         });
         Ok(payload.len())
     }
     pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let mut receiver = self.receiver.lock().await;
-        let packet = tokio::select! { _ = self.cancel.cancelled() => None, packet = receiver.recv() => packet };
+        let packet = tokio::select! { _ = self.writes.cancel.cancelled() => None, packet = receiver.recv() => packet };
         let Some(packet) = packet else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
@@ -335,16 +375,20 @@ impl UdpAssociation {
         Ok((length, packet.source))
     }
     pub fn close(&self) {
-        if std::mem::replace(&mut *lock(&self.closed), true) {
+        if std::mem::replace(&mut *lock(&self.writes.closed), true) {
             return;
         }
-        self.cancel.cancel();
+        self.writes.cancel.cancel();
         lock(&self.mux.peers).remove(&self.source);
         self.mux.stop_if_retired_and_idle();
     }
 
     pub async fn writes_quiesced(&self) {
-        self.writes.quiesced().await;
+        self.writes.active.quiesced().await;
+    }
+
+    pub(crate) fn supports_write_quiescence(&self) -> bool {
+        self.mux.can_settle_writes
     }
 }
 impl Drop for UdpAssociation {

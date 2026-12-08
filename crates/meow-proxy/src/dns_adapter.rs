@@ -260,10 +260,6 @@ impl Drop for DnsPacketConn {
 
 #[async_trait]
 impl ProxyPacketConn for DnsPacketConn {
-    fn supports_write_quiescence(&self) -> bool {
-        false
-    }
-
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut rx = self.replies.lock().await;
         match rx.recv().await {

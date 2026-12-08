@@ -311,10 +311,10 @@ pub trait ProxyPacketConn: Send + Sync {
     async fn writes_quiesced(&self) {}
 
     /// Whether this association supports the close/settlement contract.
-    /// Queued transports without a settlement barrier return false.
+    /// Opt in for inline writes or an implemented settlement barrier.
     /// Forward this capability and the barrier through transparent wrappers.
     fn supports_write_quiescence(&self) -> bool {
-        true
+        false
     }
 
     /// This conn's synchronous-poll view, if it has one — a capability

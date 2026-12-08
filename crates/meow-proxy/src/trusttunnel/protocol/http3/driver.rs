@@ -285,6 +285,7 @@ struct State {
     /// [`Shared::credit`] and this driver spending it.
     queued: VecDeque<PendingOpen>,
     shared: Arc<Shared>,
+    diagnostics: tracing::Dispatch,
     /// ACK-coalescing thresholds — see [`AckCoalesce`].
     coalesce: AckCoalesce,
 }
@@ -315,6 +316,7 @@ pub(super) async fn spawn(
         streams: HashMap::new(),
         queued: VecDeque::new(),
         shared: Arc::clone(&shared),
+        diagnostics: meow_common::flow_diagnostics::shared_dispatch(),
         coalesce,
     };
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -615,7 +617,9 @@ fn poll_events(
                         io::ErrorKind::ConnectionReset,
                         "TrustTunnel endpoint reset the stream",
                     );
-                    tracing::debug!(id, code, "TrustTunnel H3 stream reset by the endpoint");
+                    tracing::dispatcher::with_default(&st.diagnostics, || {
+                        tracing::debug!(id, code, "TrustTunnel H3 stream reset by the endpoint");
+                    });
                 }
             }
             Ok((_, h3::Event::GoAway)) => {

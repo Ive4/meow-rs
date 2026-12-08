@@ -790,6 +790,10 @@ impl ProxyPacketConn for AnytlsPacketConn {
         Ok(())
     }
 
+    fn supports_write_quiescence(&self) -> bool {
+        true
+    }
+
     async fn writes_quiesced(&self) {
         // FIN commits after every accepted data frame on this stream. A
         // failed commit means the stream can no longer send its queue.

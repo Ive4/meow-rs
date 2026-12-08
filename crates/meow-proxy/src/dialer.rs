@@ -397,6 +397,10 @@ struct ConnectedUdpConn {
 
 #[async_trait]
 impl ProxyPacketConn for ConnectedUdpConn {
+    fn supports_write_quiescence(&self) -> bool {
+        true
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let n = self.socket.recv(buf).await.map_err(MeowError::Io)?;
         Ok((n, self.remote))

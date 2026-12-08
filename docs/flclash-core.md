@@ -192,9 +192,13 @@ scope change, protection, transport loss, shutdown, or core transfer. The
 host bounds its accepts and drains its flow tasks during native teardown.
 UDP flow tasks close the outbound and wait for its accepted writes to
 quiesce before returning. Aborting a task still requests outbound close.
-The managed relay refuses outbound associations that cannot settle their
-accepted writes. That gate applies to native capture flows. Ordinary UDP
-inbounds can still use these associations.
+The managed relay admits only outbound associations that implement write
+settlement. A TrustTunnel HTTP/2 association discards closed datagrams that
+have not started writing, including when the peer has no send credit.
+If a partial frame cannot finish within the two-second close deadline, the
+relay retires that CONNECT stream.
+TrustTunnel HTTP/3 still serves ordinary UDP associations and does not
+advertise managed UDP write settlement.
 
 The private, ordered flow stream starts with `MAF1`, the 16 raw UUID bytes,
 and a byte of protocol (`6` for TCP or `17` for UDP). The source endpoint

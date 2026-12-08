@@ -66,6 +66,11 @@ impl TunnelStream {
             _lease: lease,
         }
     }
+
+    pub(crate) fn supports_write_quiescence(&self) -> bool {
+        // H3 write_all only hands the bytes to another driver's Cmd queue.
+        matches!(self.backend, StreamKind::H2(_))
+    }
 }
 
 impl AsyncRead for TunnelStream {

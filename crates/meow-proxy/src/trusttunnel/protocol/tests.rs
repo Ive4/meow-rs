@@ -6,7 +6,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -34,11 +34,13 @@ struct Mock {
     maximum_udp_reply: bool,
     zero_udp_destination: bool,
     peer_stream_limit: Option<u32>,
+    udp_stream_window: Option<u32>,
     hold_udp: Option<Arc<HeldUdp>>,
 }
 
 #[derive(Default)]
 struct HeldUdp {
+    started: AtomicBool,
     received: Notify,
     release: Notify,
     datagrams: AtomicUsize,
@@ -57,14 +59,15 @@ impl StreamConnector for Mock {
         let zero_udp_destination = self.zero_udp_destination;
         let peer_stream_limit = self.peer_stream_limit;
         let held_udp = self.hold_udp.as_ref().map(Arc::clone);
+        let udp_stream_window = self.udp_stream_window.or(held_udp.is_some().then_some(64));
         let captured = Arc::clone(&self.captured);
         tokio::spawn(async move {
             let mut builder = h2::server::Builder::new();
             if let Some(limit) = peer_stream_limit {
                 builder.max_concurrent_streams(limit);
             }
-            if held_udp.is_some() {
-                builder.initial_window_size(64);
+            if let Some(window) = udp_stream_window {
+                builder.initial_window_size(window);
             }
             let mut server = builder.handshake(peer).await.unwrap();
             while let Some(Ok((request, mut response))) = server.accept().await {
@@ -156,7 +159,10 @@ impl StreamConnector for Mock {
                     let mut pending = Vec::new();
                     let mut special_reply_sent = false;
                     while let Some(Ok(data)) = recv.data().await {
-                        if let Some(held) = hold.take() {
+                        if let Some(held) = hold
+                            .take()
+                            .filter(|h| !h.started.swap(true, Ordering::Relaxed))
+                        {
                             held.received.notify_one();
                             held.release.notified().await;
                         }
@@ -1007,6 +1013,115 @@ async fn udp_writes_quiesced_fences_only_the_closed_trusttunnel_association() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_does_not_wait_for_a_queued_frame_behind_a_sibling() {
+    let held = Arc::new(HeldUdp::default());
+    let mock = Arc::new(Mock {
+        hold_udp: Some(Arc::clone(&held)),
+        ..Default::default()
+    });
+    let client = client(Arc::clone(&mock), retirement_options()).unwrap();
+    let writing = client.udp().await.unwrap();
+    let queued = super::super::PacketConn(client.udp().await.unwrap());
+    let target = "192.0.2.1:53".parse().unwrap();
+    writing.send_to(&[42; 128], target).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), held.received.notified())
+        .await
+        .unwrap();
+    queued.write_packet(b"discard", &target).await.unwrap();
+    queued.close().unwrap();
+    tokio::time::timeout(Duration::from_millis(100), queued.writes_quiesced())
+        .await
+        .expect("closed queued datagram must settle despite sibling backpressure");
+    held.release.notify_one();
+
+    let mut reply = [0; 128];
+    let (size, source) =
+        tokio::time::timeout(Duration::from_secs(1), writing.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((size, source), (128, target));
+    assert_eq!(reply, [42; 128]);
+    retirement_udp_echo(&writing).await;
+    assert_eq!(held.datagrams.load(Ordering::Relaxed), 2);
+    assert_eq!(mock.connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_retires_a_mux_after_a_partial_frame_stalls() {
+    let held = Arc::new(HeldUdp::default());
+    let mock = Arc::new(Mock {
+        hold_udp: Some(Arc::clone(&held)),
+        ..Default::default()
+    });
+    let client = client(Arc::clone(&mock), retirement_options()).unwrap();
+    let stalled = super::super::PacketConn(client.udp().await.unwrap());
+    let sibling = client.udp().await.unwrap();
+    let session = Arc::clone(&super::lock(&client.0.sessions)[0]);
+    let mux = Arc::clone(session.udp.lock().await.as_ref().unwrap());
+    let target = "192.0.2.1:53".parse().unwrap();
+    stalled.write_packet(&[42; 128], &target).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), held.received.notified())
+        .await
+        .unwrap();
+    stalled.close().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stalled.writes_quiesced())
+        .await
+        .expect("closed in-flight datagram must settle without peer release");
+    assert!(mux.is_closed(), "a partial frame makes that mux unusable");
+    assert!(sibling.send_to(b"no remainder", target).await.is_err());
+
+    // Even a late window update cannot resume the old writer. A fresh mux
+    // on the same healthy HTTP/2 connection still carries ordinary traffic.
+    held.release.notify_one();
+    let replacement = client.udp().await.unwrap();
+    retirement_udp_echo(&replacement).await;
+    assert_eq!(held.datagrams.load(Ordering::Relaxed), 1);
+    assert_eq!(mock.connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_keeps_the_mux_when_close_precedes_the_first_byte() {
+    let client = client(
+        Arc::new(Mock {
+            udp_stream_window: Some(0),
+            ..Default::default()
+        }),
+        retirement_options(),
+    )
+    .unwrap();
+    let blocked = super::super::PacketConn(client.udp().await.unwrap());
+    let sibling = client.udp().await.unwrap();
+    let session = Arc::clone(&super::lock(&client.0.sessions)[0]);
+    let mux = Arc::clone(session.udp.lock().await.as_ref().unwrap());
+    let target = "192.0.2.1:53".parse().unwrap();
+    blocked.write_packet(b"never began", &target).await.unwrap();
+    // Zero H2 capacity prevents any DATA. Wait for the writer to claim the
+    // frame, so close exercises a pending first write instead of the queue.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let mut settle = std::pin::pin!(blocked.writes_quiesced());
+            if std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(settle.as_mut(), cx).is_pending())
+            })
+            .await
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    blocked.close().unwrap();
+    tokio::time::timeout(Duration::from_millis(100), blocked.writes_quiesced())
+        .await
+        .expect("close can discard a frame that has not started");
+    assert!(!mux.is_closed());
+    assert_eq!(sibling.send_to(b"sibling", target).await.unwrap(), 7);
 }
 
 #[tokio::test]

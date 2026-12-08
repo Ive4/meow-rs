@@ -252,10 +252,6 @@ impl<W: tokio::io::AsyncWrite + Unpin> PacketWriter<W> {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for MuxPacketConn {
-    fn supports_write_quiescence(&self) -> bool {
-        false
-    }
-
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let n = self.read_datagram(buf).await?;
         Ok((n, self.destination))
