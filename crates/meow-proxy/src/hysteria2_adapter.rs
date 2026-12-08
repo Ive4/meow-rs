@@ -500,6 +500,10 @@ impl ProxyPacketConn for Hy2PacketConn {
         Ok(())
     }
 
+    fn supports_write_quiescence(&self) -> bool {
+        true
+    }
+
     async fn writes_quiesced(&self) {
         let _ = self.close();
         self.close_state.quiesced().await;

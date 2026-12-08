@@ -136,6 +136,10 @@ impl ProxyPacketConn for ArcPacketConn {
         self.0.close()
     }
 
+    fn supports_write_quiescence(&self) -> bool {
+        self.0.supports_write_quiescence()
+    }
+
     async fn writes_quiesced(&self) {
         self.0.writes_quiesced().await;
     }

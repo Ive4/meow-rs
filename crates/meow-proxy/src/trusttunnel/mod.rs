@@ -290,4 +290,11 @@ impl ProxyPacketConn for PacketConn {
         self.0.close();
         Ok(())
     }
+    async fn writes_quiesced(&self) {
+        self.0.writes_quiesced().await;
+    }
+
+    fn supports_write_quiescence(&self) -> bool {
+        self.0.supports_write_quiescence()
+    }
 }

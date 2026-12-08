@@ -192,6 +192,13 @@ scope change, protection, transport loss, shutdown, or core transfer. The
 host bounds its accepts and drains its flow tasks during native teardown.
 UDP flow tasks close the outbound and wait for its accepted writes to
 quiesce before returning. Aborting a task still requests outbound close.
+The managed relay admits only outbound associations that implement write
+settlement. A TrustTunnel HTTP/2 association discards closed datagrams that
+have not started writing, including when the peer has no send credit.
+If a partial frame cannot finish within the two-second close deadline, the
+relay retires that CONNECT stream.
+TrustTunnel HTTP/3 still serves ordinary UDP associations and does not
+advertise managed UDP write settlement.
 
 The private, ordered flow stream starts with `MAF1`, the 16 raw UUID bytes,
 and a byte of protocol (`6` for TCP or `17` for UDP). The source endpoint
@@ -204,8 +211,9 @@ supported. After the header, TCP carries the original byte stream. UDP
 carries bidirectional big-endian `u16` lengths and payloads for this one
 tuple. The adapter restores the original destination as the source of UDP
 replies. The relay filters foreign senders using the outbound's known reply
-endpoint or the original literal route when possible. A truncated header
-or datagram ends its stream.
+endpoint or the original literal route when possible. A domain reply can
+still supply a source port, which must match the original flow. A truncated
+header or datagram ends its stream.
 
 The UUID fences activation attempts. The owner-authorized IPC peer and
 its matching in-process transport capability provide authentication.
@@ -213,6 +221,9 @@ Neither YAML nor the controller API can create this listener. Only an
 admitted flow with a verified image can match the private managed table
 under `IN-TYPE,MANAGED-APPLICATION`. The image stays outside ordinary
 subscription metadata. Managed flows suppress routing logs and connection
-notes that could carry capture endpoints. This is an embedding
+notes that could carry capture endpoints. Managed route, dial and relay
+failures log the attempt UUID, failure stage and error kind. Shared
+configuration and session warnings can still record endpoint-free details.
+This is an embedding
 contract for native hosts. The existing command-line and mixed listeners
 remain ordinary ingress.

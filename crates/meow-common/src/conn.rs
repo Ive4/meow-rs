@@ -310,6 +310,13 @@ pub trait ProxyPacketConn: Send + Sync {
     /// writes synchronously to its transport and has no such queue.
     async fn writes_quiesced(&self) {}
 
+    /// Whether this association supports the close/settlement contract.
+    /// Opt in for inline writes or an implemented settlement barrier.
+    /// Forward this capability and the barrier through transparent wrappers.
+    fn supports_write_quiescence(&self) -> bool {
+        false
+    }
+
     /// This conn's synchronous-poll view, if it has one — a capability
     /// interface in the spirit of [`ProxyConn::tcp_stream`]: `Some` only
     /// where every hop between buffer and wire completes inside one

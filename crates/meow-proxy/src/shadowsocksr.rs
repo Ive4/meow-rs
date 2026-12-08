@@ -244,6 +244,14 @@ impl ProxyPacketConn for UdpRelay {
         self.conn.close()
     }
 
+    fn supports_write_quiescence(&self) -> bool {
+        self.conn.supports_write_quiescence()
+    }
+
+    async fn writes_quiesced(&self) {
+        self.conn.writes_quiesced().await;
+    }
+
     fn is_closed(&self) -> bool {
         self.conn.is_closed()
     }
@@ -251,4 +259,117 @@ impl ProxyPacketConn for UdpRelay {
 
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meow_transport::Stream;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct Front {
+        settles: bool,
+        closed: Notify,
+        released: Notify,
+    }
+
+    #[async_trait]
+    impl ProxyPacketConn for Front {
+        async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok("127.0.0.1:14000".parse().unwrap())
+        }
+
+        fn close(&self) -> Result<()> {
+            self.closed.notify_one();
+            Ok(())
+        }
+
+        fn supports_write_quiescence(&self) -> bool {
+            self.settles
+        }
+
+        async fn writes_quiesced(&self) {
+            self.released.notified().await;
+        }
+    }
+
+    struct Dialer(Arc<Front>);
+
+    #[async_trait]
+    impl TcpDialer for Dialer {
+        async fn dial(&self, _: &str, _: u16, _: bool) -> io::Result<Box<dyn Stream>> {
+            unreachable!("UDP-only test dialer")
+        }
+
+        fn supports_udp(&self) -> bool {
+            true
+        }
+
+        async fn dial_udp_conn(
+            &self,
+            remote: UdpTarget,
+            _: bool,
+        ) -> io::Result<Arc<dyn ProxyPacketConn>> {
+            assert_eq!(remote, UdpTarget::named("127.0.0.1", 14000));
+            Ok(Arc::clone(&self.0) as Arc<dyn ProxyPacketConn>)
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_writes_quiesced_follows_the_actual_ssr_front() {
+        for settles in [false, true] {
+            let front = Arc::new(Front {
+                settles,
+                closed: Notify::new(),
+                released: Notify::new(),
+            });
+            let adapter = SsrAdapter::new(
+                &SsrOptions {
+                    name: "fixture",
+                    server: "127.0.0.1",
+                    port: 14000,
+                    password: "fixture",
+                    cipher: "aes-128-cfb",
+                    protocol: "origin",
+                    protocol_param: "",
+                    obfs: "plain",
+                    obfs_param: "",
+                    udp: true,
+                },
+                Arc::new(Dialer(Arc::clone(&front))),
+            )
+            .unwrap();
+            let conn = adapter.dial_udp(&Metadata::default()).await.unwrap();
+            assert_eq!(conn.supports_write_quiescence(), settles);
+            let target = "192.0.2.1:53".parse().unwrap();
+            assert_eq!(conn.write_packet(b"ordinary", &target).await.unwrap(), 8);
+            conn.close().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), front.closed.notified())
+                .await
+                .unwrap();
+            if settles {
+                let mut settle = std::pin::pin!(conn.writes_quiesced());
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(settle.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "the wrapper must wait for the effective front");
+                front.released.notify_one();
+                tokio::time::timeout(Duration::from_secs(1), settle)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
 }
