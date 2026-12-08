@@ -5466,6 +5466,8 @@ fn outbound_binding_adopted(
 struct PutConfigsBody {
     path: Option<String>,
     payload: Option<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 #[cfg(feature = "listener-mixed")]
@@ -5590,13 +5592,32 @@ async fn put_configs(
             "managed desktop requires a config payload",
         );
     }
-    let yaml = match (body.path, body.payload) {
-        (Some(p), _) => match tokio::fs::read_to_string(&p).await {
-            Ok(s) => s,
+    let mut startup_mutation = None;
+    let path = match body.path {
+        None if body.payload.is_none() && body.extra.is_empty() => {
+            let path = match backing_config_path(&state) {
+                Ok(path) => path,
+                Err((status, message)) => return reload_rejected(status, &message),
+            };
+            if meow_config::config_write_back_protected(std::path::Path::new(path)) {
+                return reload_rejected(
+                    StatusCode::BAD_REQUEST,
+                    "age-protected startup configuration cannot be reloaded from disk",
+                );
+            }
+            // Keep the startup read and the commit in the same mutation lane.
+            startup_mutation = Some(CONFIG_MUTATION.lock().await);
+            Some(path.to_owned())
+        }
+        path => path,
+    };
+    let document = match (path, body.payload) {
+        (Some(p), _) => match tokio::fs::read(&p).await {
+            Ok(bytes) => bytes,
             Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
         },
         (_, Some(payload)) => match decode_config_payload(payload, true) {
-            Ok(yaml) => yaml,
+            Ok(yaml) => yaml.into_bytes(),
             Err(err) => return reload_rejected(StatusCode::BAD_REQUEST, err),
         },
         _ => {
@@ -5606,7 +5627,7 @@ async fn put_configs(
             )
         }
     };
-    if meow_config::is_age_payload(yaml.as_bytes()) {
+    if meow_config::is_age_payload(&document) {
         return reload_rejected(
             StatusCode::BAD_REQUEST,
             "encrypted configuration must be decrypted before reload",
@@ -5614,14 +5635,18 @@ async fn put_configs(
     }
 
     // YAML syntax check — always 400 even with force=true (per spec).
-    // `parse_raw_yaml` applies the nesting-depth guard and merge-key
+    // The config parser applies the nesting-depth guard and merge-key
     // expansion the file-load path gets (issue #648 review).
-    let mut raw_config: RawConfig = match meow_config::parse_raw_yaml(&yaml) {
-        Ok(c) => c,
-        Err(e) => {
-            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"))
-        }
-    };
+    let mut raw_config: RawConfig =
+        match meow_config::parse_raw_config_bytes(&document, "config payload") {
+            Ok(c) => c,
+            Err(e) => {
+                return reload_rejected(
+                    StatusCode::BAD_REQUEST,
+                    &format!("config parse error: {e}"),
+                )
+            }
+        };
 
     let http_actions = match meow_config::resolve_http_actions(&raw_config).await {
         Ok(actions) => actions,
@@ -5660,7 +5685,10 @@ async fn put_configs(
     // fetches, which dominate it. (The warm-path writers — subscription
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
-    let mutation = CONFIG_MUTATION.lock().await;
+    let mutation = match startup_mutation {
+        Some(mutation) => mutation,
+        None => CONFIG_MUTATION.lock().await,
+    };
     // A module edit, including removal of the last module, must commit
     // both the composed rules and resolver or leave the last version live.
     let has_modules = |raw: &RawConfig| {

@@ -47,10 +47,7 @@ impl StagedConfig {
 }
 
 fn stage_config(path: &Path, yaml: &str) -> io::Result<StagedConfig> {
-    if crate::READ_ONLY_CONFIG_PATH
-        .get()
-        .is_some_and(|protected| protected == path)
-    {
+    if crate::config_write_back_protected(path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "config write-back is disabled for age-protected configuration",

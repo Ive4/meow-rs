@@ -2473,6 +2473,13 @@ pub fn protect_config_write_back(path: PathBuf) {
     let _ = READ_ONLY_CONFIG_PATH.set(path);
 }
 
+/// Check whether a startup source is protected by the age configuration policy.
+pub fn config_write_back_protected(path: &Path) -> bool {
+    READ_ONLY_CONFIG_PATH
+        .get()
+        .is_some_and(|protected| protected == path)
+}
+
 /// Save a RawConfig atomically and keep a best-effort .bak copy of the
 /// previous regular file. On Unix, new files use owner-only permissions
 /// and preserve any stricter owner permissions on existing files.

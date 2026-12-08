@@ -716,3 +716,118 @@ rules: ['MATCH,TARGET']
     .await
     .expect("controller config payload validation timed out");
 }
+
+#[tokio::test]
+async fn empty_put_reloads_persisted_config_without_overwriting_age() {
+    timeout(loopback::DEADLINE, async {
+        let home = tempfile::tempdir().unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::udp_port();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let header = format!(
+            "external-controller: 127.0.0.1:{controller}\nmixed-port: {mixed}\nstrict: true\n"
+        );
+        let startup = format!("{header}rules: ['MATCH,DIRECT']\n");
+        let mut meow = spawn_meow(home.path(), &startup, controller).await;
+        let path = home.path().join("config.yaml");
+        let updated = format!(
+            "\u{feff}{header}proxies:
+  - {{name: UPDATED, type: http, server: 127.0.0.1, port: {port}}}
+rules: ['MATCH,UPDATED']
+"
+        );
+        std::fs::write(&path, &updated).unwrap();
+        let (unknown_status, error) =
+            api(controller, "PUT", "/configs", r#"{"unknown": true}"#).await;
+        assert_eq!(unknown_status, 400, "{error}");
+        let (file_reload_status, reply) = api(controller, "PUT", "/configs", "{}").await;
+        assert_eq!(file_reload_status, 204, "{reply}");
+        let ((), routed_reply) = tokio::join!(
+            connect_response(&upstream, b"UPDATED"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(routed_reply, b"UPDATED");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        meow.kill().await.unwrap();
+
+        for managed in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let controller = loopback::tcp_port();
+            let startup =
+                format!("external-controller: 127.0.0.1:{controller}\nrules: ['MATCH,DIRECT']\n");
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command.arg("-d").arg(home.path());
+            let expected = if managed {
+                let path = home.path().join("managed.yaml");
+                std::fs::write(&path, startup).unwrap();
+                command.arg("--managed-desktop").arg("-f").arg(path);
+                "managed desktop requires a config payload"
+            } else {
+                command
+                    .arg("--config-string")
+                    .arg(BASE64_STANDARD.encode(startup));
+                "no backing config file"
+            };
+            let mut meow = loopback::spawn_command(command, home.path(), controller).await;
+            let (managed_or_ephemeral_status, reply) =
+                api(controller, "PUT", "/configs?force=true", "{}").await;
+            assert!(managed_or_ephemeral_status >= 400, "{reply}");
+            assert!(
+                reply["message"].as_str().unwrap().contains(expected),
+                "{reply}"
+            );
+            meow.kill().await.unwrap();
+        }
+
+        #[cfg(feature = "age")]
+        {
+            use age::secrecy::ExposeSecret as _;
+            use std::io::Write as _;
+
+            let home = tempfile::tempdir().unwrap();
+            let controller = loopback::tcp_port();
+            let startup =
+                format!("external-controller: 127.0.0.1:{controller}\nrules: ['MATCH,DIRECT']\n");
+            let key = age::pq::Identity::generate();
+            let public_key = key.to_public();
+            let encryptor = age::Encryptor::with_recipients(std::iter::once(
+                &public_key as &dyn age::Recipient,
+            ))
+            .unwrap();
+            let mut writer = encryptor.wrap_output(Vec::new()).unwrap();
+            writer.write_all(startup.as_bytes()).unwrap();
+            let age_bytes_before = writer.finish().unwrap();
+            let path = home.path().join("config.age");
+            std::fs::write(&path, &age_bytes_before).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command
+                .arg("-d")
+                .arg(home.path())
+                .arg("-f")
+                .arg(&path)
+                .env("CLASH_AGE_SECRET_KEY", key.to_string().expose_secret());
+            let mut meow = loopback::spawn_command(command, home.path(), controller).await;
+            let (status, error) = api(controller, "PUT", "/configs?force=true", "{}").await;
+            assert!(matches!(status, 400 | 403), "{error}");
+            assert!(
+                error["message"].as_str().unwrap().contains("age-protected"),
+                "{error}"
+            );
+            let age_bytes_after = std::fs::read(&path).unwrap();
+            assert_eq!(age_bytes_after, age_bytes_before);
+
+            std::fs::write(&path, &startup).unwrap();
+            let (status, error) = api(controller, "PUT", "/configs", "{}").await;
+            assert!(matches!(status, 400 | 403), "{error}");
+            assert!(
+                error["message"].as_str().unwrap().contains("age-protected"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), startup);
+            meow.kill().await.unwrap();
+        }
+    })
+    .await
+    .expect("empty config reload validation timed out");
+}
