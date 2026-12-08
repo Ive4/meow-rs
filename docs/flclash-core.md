@@ -104,7 +104,10 @@ For the full implementation, see [the C exports](../integrations/flclash/src/oho
 
 ```c
 char *FlClashRun(const char *settings);
+char *FlClashRunH1(const char *settings, int (*cancelled)(const void *), const void *context);
 char *FlClashStartTun(int fd, const char *settings);
+char *FlClashStartTunH1(int fd, const char *settings);
+int FlClashTunActiveH1(void);
 void FlClashStopTun(void);
 void FlClashStopCore(void);
 void FlClashTrimMemory(void);
@@ -132,6 +135,17 @@ void FlClashFree(char *value);
 - For owner lookup, resolve each `{id, protocol, local, remote}` from
   `FlClashTakeOwners` through NetworkKit and return the result with the same
   id. A negative uid denotes an unknown owner.
+- For a Harmony session without owner lookups, resolve all three H1 exports
+  before starting. Use `FlClashRunH1` and `FlClashStartTunH1` together. H1 TCP
+  and UDP proceed without the ownership broker. The existing run and TUN
+  functions retain their owner lookup behavior.
+- The `FlClashRunH1` callback returns nonzero if startup has been cancelled.
+  Keep its context alive for the blocking run call. On stop, set the flag before
+  calling `FlClashStopCore`. The callback is checked after the controller becomes
+  visible to `FlClashStopCore` and before the first connection. Accepted H1 IPC
+  operations finish before the core shuts down. `FlClashTunActiveH1` returns
+  nonzero while the H1 packet loop is active. The H1 exports use the same error
+  ownership and descriptor borrowing rules as the original exports.
 
 ## Desktop and verification
 

@@ -34,9 +34,33 @@ pub async fn serve<S>(core: Arc<Core>, stream: S, cancel: CancellationToken) -> 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_transport(core, stream, cancel, false).await
+}
+
+pub(crate) async fn serve_embedded<S>(
+    core: Arc<Core>,
+    stream: S,
+    cancel: CancellationToken,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_transport(core, stream, cancel, true).await
+}
+
+async fn serve_transport<S>(
+    core: Arc<Core>,
+    stream: S,
+    cancel: CancellationToken,
+    drain: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    const MAX_CALLS: u32 = 64;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (responses, mut pending) = mpsc::channel::<Vec<u8>>(64);
-    let permits = Arc::new(Semaphore::new(64));
+    let permits = Arc::new(Semaphore::new(MAX_CALLS as usize));
     core.events.enabled.store(true, Ordering::Release);
     let events = Arc::clone(&core.events);
     let writer_cancel = cancel.child_token();
@@ -76,6 +100,11 @@ where
     if !delivery.is_finished() {
         delivery.abort();
         let _ = delivery.await;
+    }
+    if drain {
+        // An embedded H1 session shares the core with the next generation. Accepted
+        // mutations must finish before shutdown so they cannot resurrect stale state.
+        let _idle = permits.acquire_many(MAX_CALLS).await?;
     }
     result
 }

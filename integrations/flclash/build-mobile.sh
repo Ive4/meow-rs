@@ -53,7 +53,8 @@ set(OHOS_STL c++_shared)
 include("$sdk/build/cmake/ohos.toolchain.cmake")
 EOF
     export "BORING_BSSL_SYSROOT_$suffix=$sdk/sysroot"
-    symbols=(FlClashRun FlClashFree FlClashBackupCodec FlClashStartTun FlClashStopTun
+    symbols=(FlClashRun FlClashRunH1 FlClashFree FlClashBackupCodec FlClashStartTun FlClashStartTunH1
+             FlClashTunActiveH1 FlClashStopTun
              FlClashStopCore FlClashTrimMemory FlClashEnterLightweight FlClashTakeOwners FlClashResolveOwner)
     ;;
   *)

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
-    ffi::{c_char, c_int, c_uint, CStr, CString},
+    ffi::{c_char, c_int, c_uint, c_void, CStr, CString},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -195,6 +195,7 @@ impl RunSettings {
 }
 
 struct Controller {
+    h1: bool,
     cancel: CancellationToken,
     connected: AtomicBool,
     lightweight: AtomicBool,
@@ -302,11 +303,20 @@ async fn authenticate(stream: &mut TcpStream, token: &str) -> Result<()> {
 }
 
 pub async fn run(raw: &str) -> Result<()> {
+    run_with_startup_check(raw, None::<fn() -> bool>).await
+}
+
+async fn run_with_startup_check(raw: &str, cancelled: Option<impl FnOnce() -> bool>) -> Result<()> {
     crate::mobile::prepare();
     let settings: RunSettings = serde_json::from_str(raw)?;
     let endpoint = settings.validate()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let h1 = cancelled.is_some();
+    if h1 && !settings.control.is_empty() {
+        bail!("H1 does not support lightweight reattachment");
+    }
     let controller = Arc::new(Controller {
+        h1,
         cancel: CancellationToken::new(),
         connected: AtomicBool::new(false),
         lightweight: AtomicBool::new(false),
@@ -321,6 +331,11 @@ pub async fn run(raw: &str) -> Result<()> {
             bail!("An embedded Core controller is already running");
         }
         *current = Some(controller.clone());
+    }
+    // The host sets its flag before requesting FlClashStopCore. Once the controller
+    // is published, either this check or FlClashStopCore must see the cancellation.
+    if cancelled.is_some_and(|cancelled| cancelled()) {
+        controller.cancel.cancel();
     }
     #[cfg(target_env = "ohos")]
     {
@@ -360,6 +375,7 @@ async fn run_controller(
     endpoint: SocketAddr,
 ) -> Result<()> {
     let mut stream = tokio::select! {
+        biased;
         _ = controller.cancel.cancelled() => return Ok(()),
         result = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(endpoint)) => result??,
     };
@@ -369,12 +385,21 @@ async fn run_controller(
     }
     loop {
         controller.connected.store(true, Ordering::Release);
-        let result = crate::ipc::serve(
-            crate::shared_core(),
-            stream,
-            controller.cancel.child_token(),
-        )
-        .await;
+        let result = if controller.h1 {
+            crate::ipc::serve_embedded(
+                crate::shared_core(),
+                stream,
+                controller.cancel.child_token(),
+            )
+            .await
+        } else {
+            crate::ipc::serve(
+                crate::shared_core(),
+                stream,
+                controller.cancel.child_token(),
+            )
+            .await
+        };
         controller.connected.store(false, Ordering::Release);
         if controller.cancel.is_cancelled() || !controller.lightweight.load(Ordering::Acquire) {
             return result;
@@ -410,10 +435,34 @@ struct TunSettings {
     dns: String,
 }
 
+/// Resolver used by the H1 TUN ABI and portable packet-session fixtures.
+pub fn h1_owners() -> Arc<dyn crate::mobile_tun::OwnerResolver> {
+    struct NoOwner;
+    #[async_trait]
+    impl crate::mobile_tun::OwnerResolver for NoOwner {
+        async fn resolve(
+            &self,
+            _: u8,
+            _: SocketAddr,
+            _: SocketAddr,
+        ) -> Option<crate::mobile_tun::Owner> {
+            None
+        }
+    }
+    Arc::new(NoOwner)
+}
+
 pub async fn start_tun(fd: i32, raw: &str) -> Result<()> {
+    start_tun_with_session(fd, raw, false).await
+}
+
+async fn start_tun_with_session(fd: i32, raw: &str, h1: bool) -> Result<()> {
     let controller = CONTROLLER.read().clone().context("Core is not running")?;
     if controller.cancel.is_cancelled() || !controller.connected.load(Ordering::Acquire) {
         bail!("Core is not connected");
+    }
+    if controller.h1 != h1 {
+        bail!("TUN ABI does not match the running Core session");
     }
     let settings: TunSettings = serde_json::from_str(raw)?;
     let options = crate::mobile_tun::TunOptions::parse(&settings.address, &settings.dns, raw)?;
@@ -424,8 +473,8 @@ pub async fn start_tun(fd: i32, raw: &str) -> Result<()> {
         if controller.cancel.is_cancelled() || !controller.connected.load(Ordering::Acquire) {
             bail!("Core is not connected");
         }
-        core.attach_mobile_tunnel(fd, options, OWNERS.clone())
-            .await?;
+        let owners = if h1 { h1_owners() } else { OWNERS.clone() };
+        core.attach_mobile_tunnel(fd, options, owners).await?;
         crate::shared_core().route_changed(false);
         Ok(())
     }
@@ -462,6 +511,29 @@ pub unsafe extern "C" fn FlClashRun(settings: *const c_char) -> *mut c_char {
     ffi_result(|| crate::runtime().block_on(run(input(settings)?)))
 }
 
+/// # Safety
+/// `settings` must be a live NUL-terminated UTF-8 string. The callback and its
+/// context must be callable synchronously until this blocking function returns.
+#[no_mangle]
+pub unsafe extern "C" fn FlClashRunH1(
+    settings: *const c_char,
+    cancelled: Option<unsafe extern "C" fn(*const c_void) -> c_int>,
+    context: *const c_void,
+) -> *mut c_char {
+    ffi_result(|| {
+        let cancelled = cancelled.context("Missing H1 cancellation callback")?;
+        // SAFETY: The caller retains the NUL-terminated JSON for the blocking call.
+        let settings = unsafe { input(settings)? };
+        crate::runtime().block_on(run_with_startup_check(
+            settings,
+            Some(|| {
+                // SAFETY: The host retains the callback and context while this call is on its stack.
+                unsafe { cancelled(context) != 0 }
+            }),
+        ))
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn FlClashFree(value: *mut c_char) {
     if !value.is_null() {
@@ -487,6 +559,34 @@ pub unsafe extern "C" fn FlClashBackupCodec(request: *const c_char, length: c_in
 #[no_mangle]
 pub unsafe extern "C" fn FlClashStartTun(fd: c_int, settings: *const c_char) -> *mut c_char {
     ffi_result(|| crate::runtime().block_on(start_tun(fd, input(settings)?)))
+}
+
+/// # Safety
+/// `fd` must be a live borrowed descriptor. `settings` must be a live
+/// NUL-terminated UTF-8 string. Meow owns only its own duplicate of `fd`.
+#[no_mangle]
+pub unsafe extern "C" fn FlClashStartTunH1(fd: c_int, settings: *const c_char) -> *mut c_char {
+    ffi_result(|| {
+        // SAFETY: The caller keeps the input string and borrowed descriptor live.
+        let settings = unsafe { input(settings)? };
+        crate::runtime().block_on(start_tun_with_session(fd, settings, true))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn FlClashTunActiveH1() -> c_int {
+    std::panic::catch_unwind(|| {
+        #[cfg(unix)]
+        if CONTROLLER.read().as_ref().is_some_and(|controller| {
+            controller.h1
+                && !controller.cancel.is_cancelled()
+                && controller.connected.load(Ordering::Acquire)
+        }) {
+            return c_int::from(crate::runtime().block_on(crate::mobile_tun::is_active()));
+        }
+        0
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
