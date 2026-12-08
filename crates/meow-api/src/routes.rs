@@ -5531,12 +5531,15 @@ fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
         .is_some_and(|(old, new)| old == new)
 }
 
-fn decode_config_payload(payload: &str) -> Result<String, &'static str> {
+fn decode_config_payload(payload: String, raw_yaml_allowed: bool) -> Result<String, &'static str> {
     use base64::prelude::*;
 
-    let bytes = BASE64_STANDARD
-        .decode(payload)
-        .map_err(|_| "payload is not valid base64")?;
+    // A valid Base64 encoding selects the decoded bytes for validation.
+    let bytes = match BASE64_STANDARD.decode(&payload) {
+        Ok(bytes) => bytes,
+        Err(_) if raw_yaml_allowed => return Ok(payload),
+        Err(_) => return Err("payload is not valid base64"),
+    };
     String::from_utf8(bytes).map_err(|_| "payload is not valid UTF-8")
 }
 
@@ -5553,7 +5556,7 @@ async fn preview_profile_modules(Json(body): Json<ProfileModulesPreviewBody>) ->
         )
             .into_response()
     };
-    let yaml = match decode_config_payload(&body.payload) {
+    let yaml = match decode_config_payload(body.payload, false) {
         Ok(yaml) => yaml,
         Err(err) => return rejected(err),
     };
@@ -5592,7 +5595,7 @@ async fn put_configs(
             Ok(s) => s,
             Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
         },
-        (_, Some(b64)) => match decode_config_payload(&b64) {
+        (_, Some(payload)) => match decode_config_payload(payload, true) {
             Ok(yaml) => yaml,
             Err(err) => return reload_rejected(StatusCode::BAD_REQUEST, err),
         },
@@ -5603,6 +5606,12 @@ async fn put_configs(
             )
         }
     };
+    if meow_config::is_age_payload(yaml.as_bytes()) {
+        return reload_rejected(
+            StatusCode::BAD_REQUEST,
+            "encrypted configuration must be decrypted before reload",
+        );
+    }
 
     // YAML syntax check — always 400 even with force=true (per spec).
     // `parse_raw_yaml` applies the nesting-depth guard and merge-key

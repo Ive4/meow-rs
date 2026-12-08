@@ -615,3 +615,104 @@ rules: ['MATCH,PICK']
     .await
     .expect("managed config source validation timed out");
 }
+
+#[tokio::test]
+async fn put_configs_accepts_yaml_and_base64() {
+    use std::io::Write as _;
+
+    timeout(loopback::DEADLINE, async {
+        let home = tempfile::tempdir().unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::udp_port();
+        let raw_peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let file_peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let encoded_peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let header = format!(
+            "external-controller: 127.0.0.1:{controller}\nmixed-port: {mixed}\nstrict: true\n"
+        );
+        let config = |peer: &TcpListener| {
+            let port = peer.local_addr().unwrap().port();
+            format!(
+                "{header}proxies:
+  - {{name: TARGET, type: http, server: 127.0.0.1, port: {port}}}
+rules: ['MATCH,TARGET']
+"
+            )
+        };
+        let startup = format!("{header}rules: ['MATCH,DIRECT']\n");
+        let mut meow = spawn_meow(home.path(), &startup, controller).await;
+
+        let yaml = config(&raw_peer);
+        let body = serde_json::json!({"payload": yaml}).to_string();
+        let (raw_yaml_status, error) = api(controller, "PUT", "/configs", &body).await;
+        assert_eq!(raw_yaml_status, 204, "{error}");
+        let ((), reply) = tokio::join!(
+            connect_response(&raw_peer, b"YAML"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(reply, b"YAML");
+
+        let explicit_file = home.path().join("replacement.yaml");
+        std::fs::write(&explicit_file, config(&file_peer)).unwrap();
+        let base64_config = BASE64_STANDARD.encode(config(&encoded_peer));
+        let body = serde_json::json!({"path": explicit_file, "payload": base64_config}).to_string();
+        let (status, error) = api(controller, "PUT", "/configs", &body).await;
+        assert_eq!(status, 204, "{error}");
+        let ((), reply) = tokio::join!(
+            connect_response(&file_peer, b"FILE"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(reply, b"FILE");
+
+        let body = serde_json::json!({"payload": base64_config}).to_string();
+        let (base64_status, error) = api(controller, "PUT", "/configs", &body).await;
+        assert_eq!(base64_status, 204, "{error}");
+        let ((), reply) = tokio::join!(
+            connect_response(&encoded_peer, b"BASE64"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(reply, b"BASE64");
+
+        #[allow(deprecated, reason = "the CLI accepts classic X25519 age envelopes")]
+        let public_key = age::x25519::Identity::generate().to_public();
+        let mut armor =
+            age::armor::ArmoredWriter::wrap_output(Vec::new(), age::armor::Format::AsciiArmor)
+                .unwrap();
+        let mut writer =
+            age::Encryptor::with_recipients(std::iter::once(&public_key as &dyn age::Recipient))
+                .unwrap()
+                .wrap_output(&mut armor)
+                .unwrap();
+        writer.write_all(yaml.as_bytes()).unwrap();
+        writer.finish().unwrap();
+        let armored = String::from_utf8(armor.finish().unwrap()).unwrap();
+        let config_path = home.path().join("config.yaml");
+        let committed = std::fs::read(&config_path).unwrap();
+        for (invalid, diagnosis) in [
+            ("proxies: [".to_owned(), "config parse error"),
+            ("not a configuration!".to_owned(), "config parse error"),
+            (BASE64_STANDARD.encode([0xff]), "not valid UTF-8"),
+            (BASE64_STANDARD.encode(&armored), "must be decrypted"),
+            (armored, "must be decrypted"),
+        ] {
+            let body = serde_json::json!({"payload": invalid}).to_string();
+            let (invalid_status, error) =
+                api(controller, "PUT", "/configs?force=true", &body).await;
+            assert_eq!(invalid_status, 400, "{error}");
+            assert!(
+                error["message"].as_str().unwrap().contains(diagnosis),
+                "{error}"
+            );
+            assert!(std::fs::read(&config_path).unwrap() == committed);
+        }
+
+        let ((), fallback_reply) = tokio::join!(
+            connect_response(&encoded_peer, b"BASE64"),
+            forwarded_payload(mixed)
+        );
+        assert_eq!(fallback_reply, b"BASE64");
+        meow.kill().await.unwrap();
+    })
+    .await
+    .expect("controller config payload validation timed out");
+}
