@@ -2119,6 +2119,12 @@ impl Tunnel {
         self.inner.stats.set_connection_notes(enabled);
     }
 
+    /// Override the configured diagnostic policy for this tunnel's lifetime,
+    /// without changing the configuration or interrupting existing flows.
+    pub fn set_session_connection_notes(&self, enabled: bool) {
+        self.inner.stats.set_session_connection_notes(enabled);
+    }
+
     /// Bound how long an established TCP relay may stay silent in BOTH
     /// directions before it is torn down with a `TimedOut` error — the
     /// zombie-connection bound for the case where the peer neither sends

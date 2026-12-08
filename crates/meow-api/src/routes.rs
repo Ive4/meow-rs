@@ -561,7 +561,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/connections",
             get(get_connections).on(MethodFilter::CONNECT, get_connections),
         )
-        .route("/connections/history", get(get_connection_history))
+        .route(
+            "/connections/history",
+            get(get_connection_history).patch(set_connection_history),
+        )
         .route(
             "/connections/{id}",
             get(get_connection).delete(close_connection),
@@ -1240,6 +1243,24 @@ async fn get_connection_history(
         .statistics()
         .history_page(query.before, query.limit.unwrap_or(64));
     ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ConnectionHistoryToggle {
+    enabled: bool,
+}
+
+async fn set_connection_history(
+    State(state): State<Arc<AppState>>,
+    Json(toggle): Json<ConnectionHistoryToggle>,
+) -> Response {
+    if !state.auth_required() {
+        return msg_err(StatusCode::UNAUTHORIZED, "Unauthorized");
+    }
+    let _commit = CONFIG_MUTATION.lock().await;
+    state.tunnel.set_session_connection_notes(toggle.enabled);
+    let status = state.tunnel.statistics().history_status();
+    ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response()
 }
 
 /// One live or recently closed connection with its notes (a meow

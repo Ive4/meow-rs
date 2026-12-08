@@ -168,12 +168,17 @@ The following routes are retained and do not collide with the mihomo surface:
 - `GET /connections/history?before=<seq>&limit=<n>`: the current
   diagnostics period's completed connections, newest first, including
   failures before relay. A configured controller secret and its Bearer
-  token are required. The response has `epoch`, `entries` (each a `seq`
+  token are required. The response has `enabled`, `epoch`, `entries` (each a `seq`
   and a `connection` with the same shape as the single connection
   detail) and `next_before`. The default page size is 64 and the
   maximum is 128. `before` excludes its own sequence. Disabling
   recording or restarting discards the history. Clients discard their
   cursor and results when the epoch changes. History is held in memory.
+- `PATCH /connections/history` with `{"enabled": true}` or `{"enabled": false}`
+  changes recording for the current tunnel. It returns `enabled` and
+  `epoch` and requires a controller secret and its Bearer token.
+  The override survives configuration reloads during this run.
+  Existing connections and persisted configuration stay in place.
 - `GET /logbook` and `DELETE /logbook`: the persistent record of notable
   engine events (reloads, subscription and provider updates, group switches,
   unclean exits), newest first, kept for 7 days across restarts. Filters

@@ -7480,6 +7480,130 @@ async fn history_records_pages_and_requires_local_api_auth() {
 }
 
 #[tokio::test]
+async fn history_session_switch_keeps_existing_tcp_and_udp() {
+    use meow_common::{ConnType, Metadata, Network};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    let mut state = test_state_ephemeral(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    Arc::get_mut(&mut state).unwrap().secret = Some("test-records-token".into());
+    let app = create_router(Arc::clone(&state));
+    let switch = |enabled, token: Option<&str>| {
+        let app = app.clone();
+        let request = Request::patch("/connections/history")
+            .header("content-type", "application/json")
+            .header("authorization", token.unwrap_or_default())
+            .body(axum::body::Body::from(format!(
+                r#"{{"enabled":{enabled}}}"#
+            )))
+            .unwrap();
+        async move { app.oneshot(request).await.unwrap() }
+    };
+    assert_eq!(switch(true, None).await.status(), StatusCode::UNAUTHORIZED);
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp.local_addr().unwrap();
+    let tcp_echo = tokio::spawn(async move {
+        let (mut tcp, _) = tcp.accept().await.unwrap();
+        let (mut reader, mut writer) = tcp.split();
+        tokio::io::copy(&mut reader, &mut writer).await.unwrap();
+    });
+    let (mut client, mut inbound) = tokio::io::duplex(256);
+    let inner = Arc::clone(state.tunnel.inner());
+    let flow = tokio::spawn(async move {
+        meow_tunnel::route_inbound_tcp(
+            &inner,
+            &mut inbound,
+            Metadata {
+                network: Network::Tcp,
+                conn_type: ConnType::Socks5,
+                dst_ip: Some(tcp_addr.ip()),
+                dst_port: tcp_addr.port(),
+                ..Metadata::default()
+            },
+            &[],
+        )
+        .await;
+    });
+    let tcp_exchange = async |client: &mut tokio::io::DuplexStream| {
+        client.write_all(b"tcp").await.unwrap();
+        let mut data = [0u8; 3];
+        timeout(Duration::from_secs(2), client.read_exact(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"tcp");
+    };
+    tcp_exchange(&mut client).await;
+    let stats = state.tunnel.statistics();
+    let tcp_id = stats.active_connections()[0].id;
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp.local_addr().unwrap();
+    let source = "127.0.0.1:40240".parse::<std::net::SocketAddr>().unwrap();
+    let udp_metadata = Metadata {
+        network: Network::Udp,
+        conn_type: ConnType::Socks5,
+        src_ip: Some(source.ip()),
+        src_port: source.port(),
+        dst_ip: Some(udp_addr.ip()),
+        dst_port: udp_addr.port(),
+        ..Default::default()
+    };
+    let inner = state.tunnel.inner();
+    let udp_exchange = async || {
+        meow_tunnel::udp::handle_udp(inner, b"udp", source, udp_metadata.clone()).await;
+        let mut data = [0u8; 3];
+        timeout(Duration::from_secs(2), udp.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data, b"udp");
+    };
+    udp_exchange().await;
+    let key = (source, udp_addr);
+    let udp_session = Arc::clone(inner.nat_table.get(&key).unwrap().value());
+
+    for enabled in [true, false] {
+        let response = switch(enabled, Some("Bearer test-records-token")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["Cache-Control"], "no-store");
+        let status = body_json(response).await;
+        assert_eq!(status["enabled"], enabled);
+        assert!(uuid::Uuid::parse_str(status["epoch"].as_str().unwrap()).is_ok());
+        state.tunnel.set_connection_notes(!enabled);
+        let current = app
+            .clone()
+            .oneshot(
+                Request::get("/connections/history?limit=1")
+                    .header("authorization", "Bearer test-records-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let current = body_json(current).await;
+        assert_eq!(current["enabled"], enabled);
+        assert_eq!(current["epoch"], status["epoch"]);
+        tcp_exchange(&mut client).await;
+        udp_exchange().await;
+        assert!(stats.connection_detail(tcp_id).is_some());
+        assert!(Arc::ptr_eq(
+            inner.nat_table.get(&key).unwrap().value(),
+            &udp_session
+        ));
+    }
+    assert_eq!(state.raw_config.read().connection_notes, None);
+    drop(client);
+    flow.await.unwrap();
+    tcp_echo.await.unwrap();
+}
+
+#[tokio::test]
 async fn recent_history_has_failed_tcp_and_udp_before_relay() {
     use meow_common::{ConnType, Metadata, Network};
     use std::time::Duration;

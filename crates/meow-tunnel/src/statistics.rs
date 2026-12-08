@@ -527,6 +527,8 @@ static NEXT_NOTES_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 struct RecentHistory {
     epoch: Uuid,
+    configured: bool,
+    session_override: Option<bool>,
     sequence: u64,
     entries: VecDeque<ClosedConnection>,
 }
@@ -548,8 +550,15 @@ pub struct HistoryEntry {
 #[derive(Serialize)]
 pub struct HistoryPage {
     pub epoch: Uuid,
+    pub enabled: bool,
     pub entries: Vec<HistoryEntry>,
     pub next_before: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct HistoryStatus {
+    pub epoch: Uuid,
+    pub enabled: bool,
 }
 
 /// One connection as `GET /connections/{id}` shows it: the `/connections`
@@ -617,6 +626,8 @@ impl Statistics {
             notes_generation: AtomicU64::new(0),
             recently_closed: Mutex::new(RecentHistory {
                 epoch: Uuid::new_v4(),
+                configured: false,
+                session_override: None,
                 sequence: 0,
                 entries: VecDeque::new(),
             }),
@@ -927,6 +938,18 @@ impl Statistics {
 
     pub(crate) fn set_connection_notes(&self, enabled: bool) {
         let mut history = self.recently_closed.lock();
+        history.configured = enabled;
+        self.update_recording(&mut history);
+    }
+
+    pub(crate) fn set_session_connection_notes(&self, enabled: bool) {
+        let mut history = self.recently_closed.lock();
+        history.session_override = Some(enabled);
+        self.update_recording(&mut history);
+    }
+
+    fn update_recording(&self, history: &mut RecentHistory) {
+        let enabled = history.session_override.unwrap_or(history.configured);
         if enabled == self.notes_generation().is_some() {
             return;
         }
@@ -938,6 +961,14 @@ impl Statistics {
             0
         };
         self.notes_generation.store(generation, Ordering::Release);
+    }
+
+    pub fn history_status(&self) -> HistoryStatus {
+        let history = self.recently_closed.lock();
+        HistoryStatus {
+            epoch: history.epoch,
+            enabled: self.notes_generation().is_some(),
+        }
     }
 
     /// File a finished connection into the recently-closed ring if it
@@ -980,7 +1011,7 @@ impl Statistics {
     /// exclusive and sequence numbers are never reused within this process.
     pub fn history_page(&self, before: Option<u64>, limit: usize) -> HistoryPage {
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-        let (epoch, entries, next_before) = {
+        let (epoch, enabled, entries, next_before) = {
             let history = self.recently_closed.lock();
             let mut eligible = history
                 .entries
@@ -991,10 +1022,16 @@ impl Statistics {
             let next_before = eligible
                 .next()
                 .and_then(|_| entries.last().map(|row| row.seq));
-            (history.epoch, entries, next_before)
+            (
+                history.epoch,
+                self.notes_generation().is_some(),
+                entries,
+                next_before,
+            )
         };
         HistoryPage {
             epoch,
+            enabled,
             entries: entries
                 .into_iter()
                 .map(|row| HistoryEntry {
