@@ -2198,7 +2198,7 @@ pub fn set_external_plugins_allowed(allowed: bool) {
 }
 
 pub fn external_plugins_allowed() -> bool {
-    EXTERNAL_PLUGINS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+    !managed_desktop() && EXTERNAL_PLUGINS_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static MANAGED_DESKTOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

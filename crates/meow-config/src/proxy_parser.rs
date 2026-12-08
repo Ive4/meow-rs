@@ -1046,7 +1046,8 @@ pub fn node_selects_external_plugin(config: &HashMap<String, serde_json::Value>)
 /// Without `allow_external_plugin`, an `ss` node whose `plugin:` names an
 /// external SIP003 executable is rejected: that name reaches `Command::new`
 /// during adapter construction, so provider content would select a local
-/// binary (issue #513). Built-in/in-process plugins (`obfs`,
+/// binary (issue #513). The process policy applies even when a provider
+/// opts in. Built-in/in-process plugins (`obfs`,
 /// `simple-obfs`, `v2ray-plugin`, `gost-plugin`, `shadow-tls`, `restls`, `jls`,
 /// `kcptun`, `ech-tls-tunnel`) stay allowed — mihomo
 /// implements those in-process too, so gating them would diverge.  A built-in
@@ -1094,7 +1095,10 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
             "ssh: provider-sourced private-key must be inline".to_string(),
         ));
     }
-    if !allow_external_plugin && node_selects_external_plugin(config) {
+    if !allow_external_plugin
+        && crate::external_plugins_allowed()
+        && node_selects_external_plugin(config)
+    {
         let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
         return Err(StaticProxyError::invalid(format!(
@@ -1658,6 +1662,12 @@ fn parse_proxy_adapter(
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) => Some(value.as_str().ok_or("ss: `plugin` must be a string")?),
             };
+            let external_plugin = is_external_sip003_plugin(plugin);
+            if external_plugin && !crate::external_plugins_allowed() {
+                return Err(StaticProxyError::invalid(format!(
+                    "ss[{name}]: external plugins are disabled by process policy"
+                )));
+            }
             let plugin_opts_str = config.get("plugin-opts").and_then(serialize_plugin_opts);
             let client_fingerprint =
                 resolve_node_client_fingerprint(config, "ss", global_client_fingerprint, false)?;
@@ -1668,7 +1678,7 @@ fn parse_proxy_adapter(
             // constructing so the chained parse never spawns a copy of the
             // plugin process the direct re-parse then spawns again, and so
             // the user learns their `dialer-proxy` has no effect here.
-            if dialer.is_proxy() && is_external_sip003_plugin(plugin) {
+            if dialer.is_proxy() && external_plugin {
                 return Err(StaticProxyError::invalid(format!(
                     "ss[{name}]: `dialer-proxy` is not supported with the external \
                      SIP003 plugin '{}' — the plugin runs as a local subprocess and \
@@ -1677,21 +1687,15 @@ fn parse_proxy_adapter(
                 )));
             }
 
-            if is_external_sip003_plugin(plugin) && !crate::external_plugins_allowed() {
-                return Err(StaticProxyError::invalid(format!(
-                    "ss[{name}]: external plugins are disabled by process policy"
-                )));
-            }
             // Validation constructs adapters, but must never execute a plugin —
             // a dry-run mirror parse suppresses the same spawn
             // (`plugin_spawn_suppressed`) for its verdict-only needs.
-            let plugin = if (crate::is_offline_validate() || plugin_spawn_suppressed())
-                && is_external_sip003_plugin(plugin)
-            {
-                None
-            } else {
-                plugin
-            };
+            let plugin =
+                if external_plugin && (crate::is_offline_validate() || plugin_spawn_suppressed()) {
+                    None
+                } else {
+                    plugin
+                };
 
             #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
             let mut adapter = ShadowsocksAdapter::new(

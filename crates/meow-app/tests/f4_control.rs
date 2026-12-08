@@ -1195,3 +1195,160 @@ async fn managed_geodata_keeps_resources_in_owned_root() {
     .await
     .expect("managed GeoData verification timed out");
 }
+
+#[cfg(all(feature = "ss", feature = "ss-obfs"))]
+#[tokio::test]
+async fn managed_external_plugin_cannot_spawn() {
+    timeout(loopback::DEADLINE, async {
+        let home = tempfile::tempdir().unwrap();
+        let executable = home
+            .path()
+            .join(format!("sip003-probe{}", std::env::consts::EXE_SUFFIX));
+        let marker = home.path().join("plugin-started");
+        let controller = loopback::tcp_port();
+        let mut external = serde_json::json!({
+            "strict": true,
+            "external-controller": format!("127.0.0.1:{controller}"),
+            "proxies": [{
+                "name": "SIP003",
+                "type": "ss",
+                "server": "127.0.0.1",
+                "port": 1234,
+                "cipher": "aes-128-gcm",
+                "password": "fixture",
+                "plugin": executable
+            }],
+            "rules": ["MATCH,SIP003"]
+        });
+        let command = |config: &Value| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+            command
+                .arg("-d")
+                .arg(home.path())
+                .arg("--config-string")
+                .arg(BASE64_STANDARD.encode(config.to_string()))
+                .env("MEOW_RUNTIME_DIR", home.path().join("runtime"))
+                .env("MEOW_TEST_SIP003_MARKER", &marker)
+                .kill_on_drop(true);
+            command
+        };
+        let assert_rejected = |output: std::process::Output| {
+            assert!(
+                !output.status.success(),
+                "disabled SIP003 plugin was accepted"
+            );
+            let detail = [output.stdout, output.stderr].concat();
+            let detail = String::from_utf8_lossy(&detail);
+            assert!(detail.contains("external plugins are disabled"), "{detail}");
+        };
+        let ordinary = command(&external).arg("-t").output().await.unwrap();
+        assert!(ordinary.status.success(), "{ordinary:?}");
+        let managed = command(&external)
+            .args(["--managed-desktop", "-t"])
+            .output()
+            .await
+            .unwrap();
+        assert_rejected(managed);
+        let disabled = command(&external)
+            .args(["--no-external-plugins", "-t"])
+            .output()
+            .await
+            .unwrap();
+        assert_rejected(disabled);
+        assert!(!marker.exists());
+
+        let source = home.path().join("sip003_probe.rs");
+        std::fs::write(
+            &source,
+            r#"fn main() -> std::io::Result<()> {
+    assert!(std::env::var_os("SS_LOCAL_PORT").is_some());
+    let marker = std::env::var_os("MEOW_TEST_SIP003_MARKER").unwrap();
+    std::fs::write(std::path::PathBuf::from(marker), b"started")
+}
+"#,
+        )
+        .unwrap();
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let built = Command::new(compiler)
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+
+        let managed = command(&external)
+            .arg("--managed-desktop")
+            .output()
+            .await
+            .unwrap();
+        assert_rejected(managed);
+        let disabled = command(&external)
+            .arg("--no-external-plugins")
+            .output()
+            .await
+            .unwrap();
+        assert_rejected(disabled);
+
+        let mut builtin = external.clone();
+        builtin["proxies"][0]["plugin"] = serde_json::json!("obfs");
+        builtin["proxies"][0]["plugin-opts"] = serde_json::json!({"mode": "http"});
+        let mut builtin_command = command(&builtin);
+        builtin_command.arg("--managed-desktop");
+        let mut meow = loopback::spawn_command(builtin_command, home.path(), controller).await;
+        let (status, live) = api(controller, "GET", "/proxies/SIP003", "").await;
+        assert_eq!(status, 200, "{live}");
+
+        let mut provider = builtin.clone();
+        let mut node = external["proxies"][0].clone();
+        node["name"] = serde_json::json!("UPLOADED");
+        provider["proxy-providers"] = serde_json::json!({
+            "uploaded": {"type": "inline", "allow-external-plugin": true, "payload": [node]}
+        });
+        provider["proxy-groups"] = serde_json::json!([
+            {"name": "PICK", "type": "select", "proxies": ["SIP003"], "use": ["uploaded"]}
+        ]);
+        provider["rules"] = serde_json::json!(["MATCH,PICK"]);
+        let mut default_provider_policy = provider.clone();
+        default_provider_policy["proxy-providers"]["uploaded"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow-external-plugin");
+        for candidate in [&external, &provider, &default_provider_policy] {
+            let payload = serde_json::json!({"payload": candidate.to_string()});
+            let (status, error) = api(controller, "PUT", "/configs", &payload.to_string()).await;
+            assert_eq!(status, 400, "{error}");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("external plugins are disabled"));
+        }
+        let (status, after) = api(controller, "GET", "/proxies/SIP003", "").await;
+        assert_eq!(status, 200, "{after}");
+        assert_eq!(after["type"], live["type"]);
+        assert!(
+            !marker.exists(),
+            "a managed request executed the SIP003 probe"
+        );
+        meow.kill().await.unwrap();
+
+        // Confirm the same fixture leaves a marker when ordinary startup
+        // permits the plugin. It exits as soon as it writes the marker.
+        let ordinary_controller = loopback::tcp_port();
+        external["external-controller"] =
+            serde_json::json!(format!("127.0.0.1:{ordinary_controller}"));
+        let mut ordinary =
+            loopback::spawn_command(command(&external), home.path(), ordinary_controller).await;
+        loop {
+            if std::fs::read(&marker).is_ok_and(|value| value == b"started") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ordinary.kill().await.unwrap();
+    })
+    .await
+    .expect("SIP003 process policy verification timed out");
+}
