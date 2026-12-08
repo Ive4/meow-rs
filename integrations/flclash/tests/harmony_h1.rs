@@ -2,6 +2,7 @@ use flclash::{ipc, ohos};
 use serde_json::{json, Value};
 use std::{
     ffi::{c_char, c_int, c_void, CStr, CString},
+    path::Path,
     time::Duration,
 };
 use tokio::{
@@ -45,6 +46,34 @@ unsafe extern "C" fn starting(_: *const c_void) -> c_int {
     0
 }
 
+async fn run_h1(
+    settings: CString,
+    listener: &TcpListener,
+    token: &str,
+    home: &Path,
+) -> (tokio::task::JoinHandle<Option<String>>, TcpStream) {
+    let runner = tokio::task::spawn_blocking(move || {
+        // SAFETY: The settings are live, and the constant callback ignores its context.
+        error_string(unsafe {
+            ohos::FlClashRunH1(settings.as_ptr(), Some(starting), std::ptr::null())
+        })
+    });
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ipc::read_frame(&mut peer).await.unwrap(), token.as_bytes());
+    assert_eq!(
+        invoke(&mut peer, "init", "initClash", json!({"home-dir":home})).await["result"],
+        true
+    );
+    assert_eq!(
+        invoke(&mut peer, "listen", "startListener", Value::Null).await["result"],
+        true
+    );
+    (runner, peer)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_config() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -79,26 +108,8 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
             .is_err()
     );
 
-    let runner = tokio::task::spawn_blocking(move || {
-        // SAFETY: The settings are live, and the constant callback ignores its context.
-        error_string(unsafe {
-            ohos::FlClashRunH1(settings.as_ptr(), Some(starting), std::ptr::null())
-        })
-    });
-    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(ipc::read_frame(&mut peer).await.unwrap(), token.as_bytes());
     let home = tempfile::tempdir().unwrap();
-    assert_eq!(
-        invoke(&mut peer, "1", "initClash", json!({"home-dir":home.path()})).await["result"],
-        true
-    );
-    assert_eq!(
-        invoke(&mut peer, "2", "startListener", Value::Null).await["result"],
-        true
-    );
+    let (runner, mut peer) = run_h1(settings, &listener, &token, home.path()).await;
 
     let options = CString::new(r#"{"address":"198.18.0.1/30","mtu":1500}"#).unwrap();
     let (mismatch, active) = tokio::task::spawn_blocking(move || {
@@ -112,8 +123,8 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
     assert!(mismatch.contains("does not match"), "{mismatch}");
     assert_eq!(active, 0);
 
-    for name in ["TRUE", "1.00"] {
-        let yaml = format!("mixed-port: 0\ntun: {{enable: false}}\ndns: {{enable: false}}\nrule-providers:\n  \"{name}\": {{type: inline, behavior: domain, payload: [example.invalid]}}\nrules: ['RULE-SET,{name},DIRECT', 'MATCH,REJECT']\n");
+    for (name, idle) in [("TRUE", 7), ("1.00", 0)] {
+        let yaml = format!("tcp-idle-timeout: {idle}\nmixed-port: 0\ntun: {{enable: false}}\ndns: {{enable: false}}\nrule-providers:\n  \"{name}\": {{type: inline, behavior: domain, payload: [example.invalid]}}\nrules: ['RULE-SET,{name},DIRECT', 'MATCH,REJECT']\n");
         let prepared = home.path().join("profile-prepared.yaml");
         std::fs::write(&prepared, &yaml).unwrap();
         assert_eq!(
@@ -130,7 +141,18 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
             .await["result"],
             ""
         );
-        let active = flclash::shared_core().document().await;
+        let core = flclash::shared_core();
+        assert_eq!(
+            core.active()
+                .unwrap()
+                .state
+                .tunnel
+                .inner()
+                .tcp_idle_timeout(),
+            (idle != 0).then(|| Duration::from_secs(idle)),
+            "H1 TCP relay policy after setup of {name}"
+        );
+        let active = core.document().await;
         assert_eq!(
             active["rule-providers"]
                 .as_object()
@@ -156,33 +178,8 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
     let previous = std::fs::read(&active_path).unwrap();
     for (geo, stop_by_eof) in [(false, false), (false, true), (true, false), (true, true)] {
         let previous_ua = meow_common::global_ua();
-        let settings = reopen_settings.clone();
-        let mut worker = tokio::task::spawn_blocking(move || {
-            // SAFETY: The blocking call retains the settings and constant callback.
-            error_string(unsafe {
-                ohos::FlClashRunH1(settings.as_ptr(), Some(starting), std::ptr::null())
-            })
-        });
-        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(ipc::read_frame(&mut peer).await.unwrap(), token.as_bytes());
-        assert_eq!(
-            invoke(
-                &mut peer,
-                "init",
-                "initClash",
-                json!({"home-dir":home.path()})
-            )
-            .await["result"],
-            true
-        );
-
-        assert_eq!(
-            invoke(&mut peer, "listen", "startListener", Value::Null).await["result"],
-            true
-        );
+        let (mut worker, mut peer) =
+            run_h1(reopen_settings.clone(), &listener, &token, home.path()).await;
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = provider.local_addr().unwrap();
         let overlay = if geo {
@@ -243,5 +240,48 @@ async fn harmony_core_h1_cancels_before_dial_and_replaces_the_whole_prepared_con
         if geo {
             assert_eq!(meow_common::global_ua(), previous_ua);
         }
+    }
+
+    for idle in [Some(0), None] {
+        let (worker, mut peer) =
+            run_h1(reopen_settings.clone(), &listener, &token, home.path()).await;
+        let mut overlay = json!({
+            "proxies": [], "mixed-port": 0, "tun": {"enable":false}, "dns": {"enable":false},
+            "rules": ["MATCH,DIRECT"],
+        });
+        if let Some(idle) = idle {
+            overlay["tcp-idle-timeout"] = json!(idle);
+        }
+        assert_eq!(
+            invoke(
+                &mut peer,
+                "startup",
+                "setupConfig",
+                json!({
+                    "base":{"sources":[],"overlay":overlay.to_string()}
+                })
+            )
+            .await["result"],
+            ""
+        );
+        assert_eq!(
+            flclash::shared_core()
+                .active()
+                .unwrap()
+                .state
+                .tunnel
+                .inner()
+                .tcp_idle_timeout(),
+            None,
+            "H1 startup must keep the idle bound disabled for {idle:?}"
+        );
+        ohos::FlClashStopCore();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), worker)
+                .await
+                .unwrap()
+                .unwrap(),
+            None
+        );
     }
 }

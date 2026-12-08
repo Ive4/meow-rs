@@ -145,8 +145,10 @@ void FlClashFree(char *value);
   visible to `FlClashStopCore` and before the first connection. The Harmony H1
   host applies its initial configuration before creating and attaching the system
   VPN. An H1 stop or disconnect cancels provider preparation and the first
-  engine build. Once publication or rollback begins it finishes before the core
-  shuts down. The live reload path retains its rebuild and rollback behavior.
+  engine build. An in-flight Geo cache write remains owned through publication
+  or cleanup. The core waits for it before returning from the old session.
+  The initial engine installs the configured TCP idle timeout. The live reload
+  path retains its rebuild and rollback behavior.
   `FlClashTunActiveH1` returns
   nonzero while the H1 packet loop is active. The H1 exports use the same error
   ownership and descriptor borrowing rules as the original exports.

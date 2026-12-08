@@ -211,26 +211,31 @@ impl Engine {
         let interface_binding = outbound_binding(document)?;
         let raw = meow_config::parse_raw_yaml(&engine_yaml(document.clone(), home)?)?;
         let managed_providers = raw.flclash_require_provider_payloads == Some(true);
-        let build = meow_config::build_config(raw, Some(home));
         let config = if let Some(stop) = h1_stop {
             let previous_ua = meow_common::global_ua();
-            tokio::select! {
+            let geo_cache = meow_config::geodata::StartupGeoCache::default();
+            let build = tokio::select! {
                 biased;
-                _ = stop.cancelled() => {
-                    // build_config restores this on errors, but this branch drops the future.
-                    meow_common::set_global_ua(previous_ua.as_deref());
-                    bail!("H1 engine preparation cancelled");
-                }
-                result = build => result?,
-            }
+                _ = stop.cancelled() => None,
+                result = meow_config::build_config_with_geo_cache(raw, Some(home), Some(&geo_cache)) => Some(result),
+            };
+            let Some(config) = build else {
+                // Network waits can be dropped. Geo file publication outlives its
+                // waiting future and must finish before another generation can start.
+                geo_cache.cancel_and_drain().await;
+                meow_common::set_global_ua(previous_ua.as_deref());
+                bail!("H1 engine preparation cancelled");
+            };
+            config?
         } else {
-            build.await?
+            meow_config::build_config(raw, Some(home)).await?
         };
         let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
         tunnel.set_http_actions(Arc::clone(&config.http_actions));
         tunnel.set_dialer_registry(config.provider_dialer_registry.clone());
         tunnel.set_mode(config.general.mode);
         tunnel.set_connection_notes(config.general.connection_notes);
+        tunnel.set_tcp_idle_timeout(config.general.tcp_idle_timeout);
         tunnel.set_process_lookup_mode(process_lookup);
         tunnel.update_routing_with_local_applications(
             config.proxies,

@@ -5051,6 +5051,7 @@ impl CandidateProviderRoutes {
             &scan_lines,
             Some(&self.proxies),
             &chained_provider_names(&self.providers),
+            None,
         )
         .await;
         build_parser_context_with_geo_async(raw.clone(), geo, payloads).await
@@ -6228,6 +6229,7 @@ async fn ensure_geodata(
     scan_lines: &[String],
     map: Option<&HashMap<SmolStr, Arc<dyn Proxy>>>,
     chained_providers: &std::collections::HashSet<String>,
+    startup_cache: Option<&geodata::StartupGeoCache>,
 ) {
     if is_offline_validate() {
         // Validate local databases when present; missing databases use empty
@@ -6254,7 +6256,9 @@ async fn ensure_geodata(
 
     for (url, dest) in downloads {
         info!("geodata: downloading {} to {}", url, dest.display());
-        if let Err(e) = geodata::download_and_replace(url, &dest, &egress).await {
+        if let Err(e) =
+            geodata::download_and_replace_with_cache(url, &dest, &egress, startup_cache).await
+        {
             warn!("geodata: failed to download {} — {:#}", url, e);
         }
     }
@@ -6296,6 +6300,7 @@ fn ensure_geodata_blocking(
                         scan_lines,
                         Some(map),
                         chained_providers,
+                        None,
                     ));
                     Ok::<(), std::io::Error>(())
                 })
@@ -10544,8 +10549,17 @@ fn build_named_listeners(
 /// [`resource_cache_dir_for_config_path`] of the config file, or `None`
 /// for a document with no backing file (`--config-string`).
 pub async fn build_config(
+    raw: raw::RawConfig,
+    cache_dir: Option<&Path>,
+) -> Result<Config, anyhow::Error> {
+    build_config_with_geo_cache(raw, cache_dir, None).await
+}
+
+/// Build with Geo publication tracked across cancellation of the startup future.
+pub async fn build_config_with_geo_cache(
     mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
+    startup_cache: Option<&geodata::StartupGeoCache>,
 ) -> Result<Config, anyhow::Error> {
     let base_profile = profile_modules::apply(&mut raw)?;
     dns_parser::validate_node_policy_sources(&raw)?;
@@ -10564,7 +10578,7 @@ pub async fn build_config(
     // live (issue #974 review).
     let previous_ua = meow_common::global_ua();
     meow_common::set_global_ua(validate_global_ua(raw.global_ua.as_deref())?);
-    let mut built = build_config_inner(raw, cache_dir).await;
+    let mut built = build_config_inner(raw, cache_dir, startup_cache).await;
     match &mut built {
         Ok(config) => {
             if let Some(profile) = base_profile {
@@ -10583,6 +10597,7 @@ pub async fn build_config(
 async fn build_config_inner(
     mut raw: raw::RawConfig,
     cache_dir: Option<&Path>,
+    startup_cache: Option<&geodata::StartupGeoCache>,
 ) -> Result<Config, anyhow::Error> {
     // Local shape/range gates BEFORE any candidate network work (issue
     // #974): a defect in `ntp:`/`keep-alive-*`/`tcp-*`/`listeners:`/`tun:`
@@ -10812,6 +10827,7 @@ async fn build_config_inner(
         &geo_scan_lines,
         prefetch_proxies.as_deref().map(|p| &p.map),
         &chained_provider_names(&proxy_providers),
+        startup_cache,
     )
     .await;
     drop(geo_scan_lines);
@@ -13939,7 +13955,15 @@ mod geoip_context_tests {
             "both DBs are referenced and missing"
         );
 
-        super::ensure_geodata(&raw, &geo, &scan, None, &std::collections::HashSet::new()).await;
+        super::ensure_geodata(
+            &raw,
+            &geo,
+            &scan,
+            None,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await;
 
         assert!(
             asn_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
@@ -13975,7 +13999,15 @@ mod geoip_context_tests {
             "the mmdb is referenced and missing"
         );
 
-        super::ensure_geodata(&raw, &geo, &scan, None, &std::collections::HashSet::new()).await;
+        super::ensure_geodata(
+            &raw,
+            &geo,
+            &scan,
+            None,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await;
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -13987,7 +14019,15 @@ mod geoip_context_tests {
         let geo = GeoDataConfig { proxy: None, ..geo };
         let raw = raw_with_rules(vec!["GEOIP,CN,DIRECT", "MATCH,REJECT"]);
         let scan = collect_geo_scan_lines(&raw, &rule_provider::PrefetchedPayloads::default());
-        super::ensure_geodata(&raw, &geo, &scan, None, &std::collections::HashSet::new()).await;
+        super::ensure_geodata(
+            &raw,
+            &geo,
+            &scan,
+            None,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await;
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
