@@ -2110,6 +2110,8 @@ pub struct RawSniffer {
     pub sniff: Option<HashMap<String, RawSniffProtocol>>,
     pub force_domain: Option<Vec<String>>,
     pub skip_domain: Option<Vec<String>>,
+    pub skip_src_address: Option<Vec<String>>,
+    pub skip_dst_address: Option<Vec<String>>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,

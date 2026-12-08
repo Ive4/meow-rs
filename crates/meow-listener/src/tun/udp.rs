@@ -1802,6 +1802,48 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
+    async fn excluded_addresses_forward_without_quic_gather() {
+        use meow_common::sniffer::{SnifferAddressFilter, SnifferConfig};
+
+        for (source, destination) in [
+            (vec!["10.0.0.0/24".parse().unwrap()], vec![]),
+            (vec![], vec!["192.0.2.0/24".parse().unwrap()]),
+        ] {
+            let (tunnel, mut spec, tx, probe) = fixture();
+            spec.sniffer = Some(Arc::new(crate::sniffer::SnifferRuntime::new(
+                SnifferConfig {
+                    enable: true,
+                    quic_ports: vec![443],
+                    timeout: Duration::from_secs(60),
+                    skip_src_address: SnifferAddressFilter {
+                        cidrs: source,
+                        ..Default::default()
+                    },
+                    skip_dst_address: SnifferAddressFilter {
+                        cidrs: destination,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )));
+            // This packet would wait for another datagram in the QUIC gather loop.
+            tx.try_send(vec![0xd0, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+            let flush_after_write = async {
+                tokio::time::timeout(Duration::from_secs(2), probe.writing.notified())
+                    .await
+                    .expect("excluded UDP flow waited for QUIC classification");
+                assert_eq!(tunnel.close_all_udp_sessions(), 1);
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(relay_flow(&tunnel, spec), flush_after_write)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn flush_cancels_pending_udp_resolution() {
         let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let raw = meow_config::parse_raw_yaml(&format!(

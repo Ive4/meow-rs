@@ -326,7 +326,7 @@ async fn handle_http_inner(
 
         // For plain HTTP, sniff_http on the already-read buffer so IP-literal
         // destinations still benefit from Host-header routing.
-        if let Some(rt) = sniffer {
+        if let Some(rt) = sniffer.filter(|rt| rt.is_enabled() && !rt.skips_address(&metadata)) {
             if let Some(sniffed) = meow_common::sniffer::sniff_http(&request_buf) {
                 rt.maybe_apply_sniff(&sniffed, &mut metadata);
             }

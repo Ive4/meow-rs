@@ -1,7 +1,8 @@
-use meow_common::sniffer::{sniff_http, sniff_tls, SnifferConfig};
+use meow_common::sniffer::{sniff_http, sniff_tls, SnifferAddressFilter, SnifferConfig};
 use meow_common::Metadata;
 use meow_trie::DomainTrie;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -10,11 +11,14 @@ enum Proto {
     Http,
 }
 
+type AddressRuleLookup = dyn Fn(&str, IpAddr) -> bool + Send + Sync;
+
 pub struct SnifferRuntime {
     cfg: SnifferConfig,
     skip: DomainTrie<()>,
     force: DomainTrie<()>,
     port_map: HashMap<u16, Proto>,
+    address_rule_lookup: Option<Box<AddressRuleLookup>>,
 }
 
 /// Whether `buf` is the start of a TLS handshake record not yet complete:
@@ -65,7 +69,16 @@ impl SnifferRuntime {
             skip,
             force,
             port_map,
+            address_rule_lookup: None,
         }
+    }
+
+    pub fn with_address_rule_lookup(
+        mut self,
+        lookup: impl Fn(&str, IpAddr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.address_rule_lookup = Some(Box::new(lookup));
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -149,17 +162,36 @@ impl SnifferRuntime {
             && self.is_sniff_eligible(metadata)
     }
 
-    /// `parse-pure-ip` gate, shared by the TCP and QUIC paths so they can
-    /// never diverge: a flow whose host is already a non-IP domain name
+    /// Address and `parse-pure-ip` gate shared by the TCP and QUIC paths:
+    /// a flow whose host is already a non-IP domain name
     /// is not sniffed, unless that domain is in the force list. The IP
     /// test is the same `metadata_ip_literal` the apply side uses — an
     /// `IpAddr::parse` check would miss bracketed IPv6 (`[::1]` reads as
     /// a "domain" and the destination would never be sniffed).
     fn is_sniff_eligible(&self, metadata: &Metadata) -> bool {
+        if self.skips_address(metadata) {
+            return false;
+        }
         !(self.cfg.parse_pure_ip
             && !metadata.host.is_empty()
             && meow_common::metadata_ip_literal(&metadata.host).is_none()
             && self.force.search(&metadata.host).is_none())
+    }
+
+    pub(crate) fn skips_address(&self, metadata: &Metadata) -> bool {
+        self.matches_address(metadata.src_ip, &self.cfg.skip_src_address)
+            || self.matches_address(metadata.dst_ip, &self.cfg.skip_dst_address)
+    }
+
+    fn matches_address(&self, ip: Option<IpAddr>, filter: &SnifferAddressFilter) -> bool {
+        let Some(ip) = ip else { return false };
+        let canonical = ip.to_canonical();
+        filter.cidrs.iter().any(|network| {
+            network.contains(&canonical) || (ip != canonical && network.contains(&ip))
+        }) || self
+            .address_rule_lookup
+            .as_ref()
+            .is_some_and(|lookup| filter.rule_sets.iter().any(|name| lookup(name, canonical)))
     }
 
     /// The sniff deadline from the config (`sniffer.timeout`).
@@ -202,7 +234,7 @@ impl SnifferRuntime {
     /// authority hides), and `override-destination: true`, which rewrites
     /// `host` itself so rules and dial stay consistent.
     pub fn maybe_apply_sniff(&self, host: &str, metadata: &mut Metadata) {
-        if !self.cfg.enable {
+        if !self.cfg.enable || self.skips_address(metadata) {
             return;
         }
         if self.skip.search(host).is_some() {

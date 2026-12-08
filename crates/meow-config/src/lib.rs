@@ -5715,6 +5715,77 @@ pub fn sniffer_config_from_raw(raw: &raw::RawConfig) -> Result<SnifferConfig, an
     parse_sniffer_config(raw, raw.strict.unwrap_or(false))
 }
 
+/// Resolve an address filter against the provider generation currently
+/// published by the app or controller.
+pub fn sniffer_rule_set_lookup(
+    providers: Arc<parking_lot::RwLock<HashMap<String, Arc<rule_provider::RuleProvider>>>>,
+) -> impl Fn(&str, IpAddr) -> bool + Send + Sync {
+    use meow_rules::{RuleSet, RuleSetBehavior};
+
+    move |name, ip| {
+        let provider = providers.read().get(name).cloned();
+        provider.is_some_and(|provider| {
+            provider.behavior != RuleSetBehavior::Domain
+                && provider.matches(
+                    &meow_common::Metadata {
+                        dst_ip: Some(ip),
+                        ..Default::default()
+                    },
+                    &meow_common::RuleMatchHelper,
+                )
+        })
+    }
+}
+
+fn parse_sniffer_address_filter(
+    raw: &raw::RawConfig,
+    field: &str,
+    values: Option<&[String]>,
+) -> anyhow::Result<meow_common::sniffer::SnifferAddressFilter> {
+    use meow_rules::RuleSetBehavior;
+
+    let mut filter = meow_common::sniffer::SnifferAddressFilter::default();
+    for (index, entry) in values.unwrap_or_default().iter().enumerate() {
+        let entry = entry.trim();
+        if let Some((_, names)) = entry
+            .split_once(':')
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("rule-set"))
+        {
+            for name in names.split(',').map(str::trim) {
+                let provider = raw
+                    .rule_providers
+                    .as_ref()
+                    .and_then(|providers| providers.get(name))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("sniffer.{field}[{index}]: unknown rule-set '{name}'")
+                    })?;
+                let behavior = provider
+                    .behavior
+                    .parse::<RuleSetBehavior>()
+                    .map_err(|error| {
+                        anyhow::anyhow!("sniffer.{field}[{index}]: rule-set '{name}': {error}")
+                    })?;
+                if behavior == RuleSetBehavior::Domain {
+                    anyhow::bail!(
+                        "sniffer.{field}[{index}]: rule-set '{name}' must use ipcidr or classical behavior"
+                    );
+                }
+                filter.rule_sets.push(name.into());
+            }
+        } else {
+            let net = entry.parse::<ipnet::IpNet>().map_err(|error| {
+                anyhow::anyhow!("sniffer.{field}[{index}]: invalid CIDR '{entry}': {error}")
+            })?;
+            filter.cidrs.push(net.trunc());
+        }
+    }
+    filter.cidrs.sort_unstable();
+    filter.cidrs.dedup();
+    filter.rule_sets.sort_unstable();
+    filter.rule_sets.dedup();
+    Ok(filter)
+}
+
 fn parse_sniffer_config(
     raw: &raw::RawConfig,
     strict: bool,
@@ -5830,6 +5901,16 @@ fn parse_sniffer_config(
                 quic_ports,
                 skip_domain: normalize_domains(&rs.skip_domain),
                 force_domain: normalize_domains(&rs.force_domain),
+                skip_src_address: parse_sniffer_address_filter(
+                    raw,
+                    "skip-src-address",
+                    rs.skip_src_address.as_deref(),
+                )?,
+                skip_dst_address: parse_sniffer_address_filter(
+                    raw,
+                    "skip-dst-address",
+                    rs.skip_dst_address.as_deref(),
+                )?,
             })
         }
         None if has_tproxy_sni => {
@@ -5848,6 +5929,7 @@ fn parse_sniffer_config(
                 quic_ports: Vec::new(),
                 skip_domain: Vec::new(),
                 force_domain: Vec::new(),
+                ..SnifferConfig::default()
             })
         }
         None => Ok(SnifferConfig::default()),

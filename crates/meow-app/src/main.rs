@@ -2083,7 +2083,11 @@ async fn run(
     }
 
     // Build shared SnifferRuntime from config (once per startup).
-    let sniffer_runtime = Arc::new(SnifferRuntime::new(config.sniffer));
+    let sniffer_runtime = Arc::new(
+        SnifferRuntime::new(config.sniffer).with_address_rule_lookup(
+            meow_config::sniffer_rule_set_lookup(Arc::clone(&rule_providers)),
+        ),
+    );
     let auth = config.auth;
     #[cfg(feature = "listener-mixed")]
     let tcp_listeners = Arc::new(TcpListeners::new(

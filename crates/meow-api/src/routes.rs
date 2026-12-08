@@ -4672,7 +4672,7 @@ async fn get_chain_health(
 /// until the commit section runs).
 #[cfg(feature = "listener-tun")]
 async fn spawn_tun_from_raw(
-    tunnel: &Tunnel,
+    state: &AppState,
     raw: &RawConfig,
     binding: Option<OutboundBinding>,
     setup_resolver: &meow_dns::Resolver,
@@ -4692,10 +4692,11 @@ async fn spawn_tun_from_raw(
     }
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let mut listener = crate::new_tun_listener(tunnel.clone(), &tun_cfg, "meow-tun".to_string())
-        .with_readiness_signal(ready_tx)
-        .with_tcp_dns_hijack(tun_cfg.dns_hijack)
-        .with_setup_resolver(Some(setup_resolver));
+    let mut listener =
+        crate::new_tun_listener(state.tunnel.clone(), &tun_cfg, "meow-tun".to_string())
+            .with_readiness_signal(ready_tx)
+            .with_tcp_dns_hijack(tun_cfg.dns_hijack)
+            .with_setup_resolver(Some(setup_resolver));
     // A broken `sniffer:` section is a parse error like `tun:`'s above,
     // not a warn-and-continue — silently spawning a snifferless TUN while
     // the API still reports success hides the defect (review #887).
@@ -4705,7 +4706,11 @@ async fn spawn_tun_from_raw(
             return Err(format!("sniffer config parse error: {e}"));
         }
     };
-    listener = listener.with_sniffer(Arc::new(meow_listener::SnifferRuntime::new(sniffer_cfg)));
+    listener = listener.with_sniffer(Arc::new(
+        meow_listener::SnifferRuntime::new(sniffer_cfg).with_address_rule_lookup(
+            meow_config::sniffer_rule_set_lookup(Arc::clone(&state.rule_providers)),
+        ),
+    ));
     if let Some(binding) = binding {
         listener = listener.with_outbound_binding(binding);
     }
@@ -4766,7 +4771,7 @@ async fn spawn_tun_from_raw(
 
 #[cfg(not(feature = "listener-tun"))]
 async fn spawn_tun_from_raw(
-    _tunnel: &Tunnel,
+    _state: &AppState,
     raw: &RawConfig,
     _binding: Option<OutboundBinding>,
     _setup_resolver: &meow_dns::Resolver,
@@ -5131,9 +5136,7 @@ async fn swap_config_and_reconcile_tun(
             state.tunnel.stop_tun().await;
             let binding = preinstalled.take_binding();
             let adopted = binding.is_some();
-            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
-                .await
-            {
+            match spawn_tun_from_raw(state, &candidate, binding, setup_resolver.as_ref()).await {
                 Ok(Some(handle)) => {
                     tun_handle = Some(handle);
                     adopted_binding = adopted.then(|| preinstalled.interface_changed());
@@ -5175,8 +5178,7 @@ async fn swap_config_and_reconcile_tun(
         state.tunnel.stop_tun().await;
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
-        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
-        {
+        match spawn_tun_from_raw(state, &candidate, binding, setup_resolver.as_ref()).await {
             Ok(Some(handle)) => {
                 tun_handle = Some(handle);
                 adopted_binding = adopted.then(|| preinstalled.interface_changed());

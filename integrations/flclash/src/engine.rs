@@ -376,17 +376,19 @@ impl Engine {
     }
 
     pub async fn start_listeners(&self, document: &Value) -> Result<()> {
-        let raw = meow_config::parse_raw_yaml(&serde_saphyr::to_string(document)?)?;
+        let mut raw = meow_config::parse_raw_yaml(&serde_saphyr::to_string(document)?)?;
         let named = meow_config::resolve_named_listeners(&raw)?;
         let auth = listener_auth(&raw)?;
-        let sniffer_config = meow_config::load_config_from_str(&serde_saphyr::to_string(&json!({
-            "sniffer": document["sniffer"], "tproxy-sni": document["tproxy-sni"], "strict": true,
-        }))?)
-        .await?
-        .sniffer;
+        let strict = raw.strict.replace(true);
+        let sniffer_config = meow_config::sniffer_config_from_raw(&raw)?;
+        raw.strict = strict;
         let mut staged = Tasks::default();
         let result = async {
-            let sniffer = Arc::new(SnifferRuntime::new(sniffer_config));
+            let sniffer = Arc::new(
+                SnifferRuntime::new(sniffer_config).with_address_rule_lookup(
+                    meow_config::sniffer_rule_set_lookup(Arc::clone(&self.state.rule_providers)),
+                ),
+            );
             for listener in named {
                 match Self::bind_listener(
                     &self.state.tunnel,

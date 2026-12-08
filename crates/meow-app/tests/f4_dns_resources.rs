@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use meow_dns::DnsClient;
 use meow_rules::mrs_parser::{write_geosite_mrs, GeositePayload};
+use meow_transport::Transport;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -449,4 +450,213 @@ async fn dns_query_reports_wire_rcode_ttl_and_sections_for_address_records() {
     })
     .await
     .expect("address wire response verification timed out");
+}
+
+async fn tls_sniff_origin(ip: Ipv4Addr, tls: meow_transport::tls::server::TlsServer) -> SocketAddr {
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let mut stream = tls.accept(Box::new(socket)).await.unwrap();
+                let mut probe = [0; 4];
+                stream.read_exact(&mut probe).await.unwrap();
+                stream.write_all(&probe).await.unwrap();
+                let _ = stream.read(&mut probe).await;
+            });
+        }
+    });
+    address
+}
+
+async fn sniffed_connection(
+    controller: u16,
+    mixed: u16,
+    source: Ipv4Addr,
+    destination: SocketAddr,
+    tls: &meow_transport::tls::TlsLayer,
+) -> String {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from((source, 0))).unwrap();
+    let mut socket = socket
+        .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, mixed)))
+        .await
+        .unwrap();
+    let source_port = socket.local_addr().unwrap().port();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    let mut greeting = [0; 2];
+    socket.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 0]);
+    let SocketAddr::V4(destination) = destination else {
+        panic!("fixture destination needs an IPv4 address");
+    };
+    let [a, b, c, d] = destination.ip().octets();
+    let [p, q] = destination.port().to_be_bytes();
+    socket
+        .write_all(&[5, 1, 0, 1, a, b, c, d, p, q])
+        .await
+        .unwrap();
+    let mut response = [0; 10];
+    socket.read_exact(&mut response).await.unwrap();
+    assert_eq!(response[1], 0, "{response:?}");
+
+    let mut stream = tls.connect(Box::new(socket)).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut echoed = [0; 4];
+    stream.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"ping");
+    let (status, body) = controller_request(controller, "GET", "/connections", "").await;
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let port = source_port.to_string();
+    let connection = body["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|connection| {
+            let candidate = &connection["metadata"]["sourcePort"];
+            candidate == &port || candidate == source_port
+        })
+        .unwrap_or_else(|| panic!("flow from port {port} was missing: {body}"));
+    connection["chains"][0].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn sniffer_skips_addresses_before_tcp_and_quic_classification() {
+    use meow_common::{Metadata, Network};
+    use meow_transport::tls::server::{TlsServer, TlsServerConfig};
+    use meow_transport::tls::{TlsConfig, TlsLayer};
+
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let controller = loopback::tcp_port();
+        let mixed = loopback::tcp_port();
+        let host = "sni.example.test";
+        let cert = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
+        let server = TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: cert.cert.pem().into_bytes(),
+            private_key_pem: cert.key_pair.serialize_pem().into_bytes(),
+            alpn: Vec::new(),
+        })
+        .unwrap();
+        let client = TlsLayer::new(&TlsConfig {
+            additional_roots: vec![cert.cert.der().to_vec()],
+            ..TlsConfig::new(host)
+        })
+        .unwrap();
+        let localhost = Ipv4Addr::LOCALHOST;
+        let skipped = Ipv4Addr::new(127, 0, 0, 2);
+        let origin = tls_sniff_origin(Ipv4Addr::new(127, 0, 0, 3), server.clone()).await;
+        let skipped_origin = tls_sniff_origin(skipped, server).await;
+        let clients = home.path().join("clients.yaml");
+        let targets = home.path().join("targets.yaml");
+        std::fs::write(&clients, "payload: ['192.0.2.0/24']\n").unwrap();
+        std::fs::write(
+            &targets,
+            "payload: ['DOMAIN,sni.example.test', 'IP-CIDR,198.51.100.0/24']\n",
+        )
+        .unwrap();
+        let config = json!({
+            "external-controller": format!("127.0.0.1:{controller}"),
+            "mixed-port": mixed,
+            "sniffer": {
+                "enable": true,
+                "timeout": 1500,
+                "skip-src-address": ["127.0.0.2/32", "2001:db8:1::/64", "Rule-Set:CLIENTS"],
+                "skip-dst-address": ["127.0.0.2/32", "2001:db8:2::/64", "rule-set:TARGETS"],
+                "sniff": {
+                    "TLS": {"ports": [origin.port(), skipped_origin.port()]},
+                    "HTTP": {"ports": [80]},
+                    "QUIC": {"ports": [443]},
+                },
+            },
+            "rule-providers": {
+                "CLIENTS": {"type": "file", "behavior": "ipcidr", "path": clients},
+                "TARGETS": {"type": "file", "behavior": "classical", "path": targets},
+            },
+            "proxies": [
+                {"name": "SNI", "type": "direct"},
+                {"name": "ORIGINAL", "type": "direct"},
+            ],
+            "rules": [format!("DOMAIN,{host},SNI"), "MATCH,ORIGINAL"],
+        });
+        let path = home.path().join("config.yaml");
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+        command
+            .arg("-d")
+            .arg(home.path())
+            .arg("-f")
+            .arg(&path)
+            .env("MEOW_RUNTIME_DIR", home.path().join("runtime"));
+        let mut core = loopback::spawn_command(command, home.path(), controller).await;
+
+        let included = sniffed_connection(controller, mixed, localhost, origin, &client).await;
+        assert_eq!(included, "SNI");
+        for (source, destination) in [(skipped, origin), (localhost, skipped_origin)] {
+            let route = sniffed_connection(controller, mixed, source, destination, &client).await;
+            assert_eq!(route, "ORIGINAL", "excluded {source} -> {destination}");
+        }
+
+        for (name, file, payload, expected) in [
+            (
+                "CLIENTS",
+                &clients,
+                "payload: ['127.0.0.1/32']\n",
+                "ORIGINAL",
+            ),
+            ("CLIENTS", &clients, "payload: ['192.0.2.0/24']\n", "SNI"),
+            (
+                "TARGETS",
+                &targets,
+                "payload: ['IP-CIDR,127.0.0.3/32']\n",
+                "ORIGINAL",
+            ),
+        ] {
+            std::fs::write(file, payload).unwrap();
+            let (status, error) =
+                controller_request(controller, "PUT", &format!("/providers/rules/{name}"), "")
+                    .await;
+            assert_eq!(status, 204, "{name}: {error}");
+            let route = sniffed_connection(controller, mixed, localhost, origin, &client).await;
+            assert_eq!(route, expected, "refreshed {name}");
+        }
+
+        let raw = meow_config::parse_raw_yaml(&config.to_string()).unwrap();
+        let sniffer =
+            meow_listener::SnifferRuntime::new(meow_config::sniffer_config_from_raw(&raw).unwrap());
+        for (source, destination, eligible) in [
+            (None, "127.0.0.1", true),
+            (None, "127.0.0.2", false),
+            (Some("127.0.0.2"), "127.0.0.1", false),
+            (None, "2001:db8:2::1", false),
+            (Some("2001:db8:1::1"), "2001:db8:3::1", false),
+            (Some("2001:db8:4::1"), "2001:db8:3::1", true),
+        ] {
+            let mut metadata = Metadata {
+                network: Network::Udp,
+                dst_port: 443,
+                src_ip: source.map(|ip| ip.parse().unwrap()),
+                dst_ip: Some(destination.parse().unwrap()),
+                ..Metadata::default()
+            };
+            assert_eq!(
+                sniffer.wants_quic(&metadata),
+                eligible,
+                "{source:?} -> {destination}"
+            );
+            metadata.network = Network::Tcp;
+            metadata.dst_port = 80;
+            sniffer.sniff_bytes(
+                b"GET / HTTP/1.1\r\nHost: sni.example.test\r\n\r\n",
+                &mut metadata,
+            );
+            let sniffed = if eligible { host } else { "" };
+            assert_eq!(metadata.sniff_host, sniffed, "{source:?} -> {destination}");
+        }
+        core.kill().await.unwrap();
+    })
+    .await
+    .expect("address sniffer verification timed out");
 }
