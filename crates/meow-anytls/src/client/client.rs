@@ -11,7 +11,7 @@ use bytes::Bytes;
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll};
 
 /// Serializes owner-end settlement with the fixed frame-enqueue sequence of
@@ -20,6 +20,7 @@ use std::task::{Context, Poll};
 /// caller cannot enqueue another frame for the retired owner.
 struct OwnerEndGate {
     state: std::sync::Weak<CheckoutState>,
+    // Recover the bookkeeping after poisoning so checkout settlement can proceed.
     inner: std::sync::Mutex<OwnerEndGateInner>,
 }
 
@@ -41,7 +42,7 @@ impl OwnerEndGate {
 
     fn fire(&self, end: OwnerEnd) {
         let settle = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if inner.open {
                 inner.pending = Some(end);
                 None
@@ -56,7 +57,7 @@ impl OwnerEndGate {
 
     fn close_open_window(&self) {
         let pending = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.open = false;
             inner.pending.take()
         };
@@ -812,10 +813,9 @@ impl PooledStream {
             return Poll::Ready(self.shutdown_result());
         }
         self.stream.close();
-        if self.close_wait.is_none() {
-            self.close_wait = Some(Self::wait_for_checkout_done(Arc::clone(&self.state)));
-        }
-        let wait = self.close_wait.as_mut().expect("close wait installed");
+        let wait = self
+            .close_wait
+            .get_or_insert_with(|| Self::wait_for_checkout_done(Arc::clone(&self.state)));
         match wait.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(()) => {
@@ -2653,6 +2653,37 @@ mod tests {
             state.is_completed(),
             "closing the open window must release the deferred owner-end"
         );
+        assert!(state.lease_shutdown_succeeded());
+        assert_eq!(pool.idle_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoned_owner_end_gate_still_returns_session() {
+        let session = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            PaddingFactory::default().into_shared(),
+            None,
+        ));
+        let pool = SessionPool::new();
+        let checkout = pool
+            .register_checked_out(session, pool.generation())
+            .expect("register");
+        let state = CheckoutState::from_checkout(Arc::downgrade(pool.inner()), checkout);
+        let gate = OwnerEndGate::new_open(&state);
+        let inner = &gate.inner;
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = inner.lock().expect("new owner-end gate");
+            panic!("poison owner-end gate for test");
+        });
+        assert!(unwind.is_err());
+        assert!(inner.is_poisoned());
+
+        gate.fire(OwnerEnd::RemoteFin);
+        assert!(!state.is_completed());
+        assert_eq!(pool.idle_len(), 0);
+
+        drop(OwnerEndOpenWindow(gate));
         assert!(state.lease_shutdown_succeeded());
         assert_eq!(pool.idle_len(), 1);
     }

@@ -2141,7 +2141,9 @@ mod tests {
     /// blackhole every concrete reply later.
     #[tokio::test]
     async fn chained_udp_unattesting_name_fails_setup_without_local_resolution() {
-        let (srv, _server) = spawn_associate_server_domain("relay.internal", 5300).await;
+        // A NUL in the name makes the system resolver reject it before DNS.
+        let relay_host = "relay\0.invalid";
+        let (srv, _server) = spawn_associate_server_domain(relay_host, 5300).await;
         let (_tx, rx) = tokio::sync::mpsc::channel(8);
         let front = Arc::new(ScriptedFront {
             inbound: tokio::sync::Mutex::new(rx),
@@ -2182,6 +2184,10 @@ mod tests {
         assert!(
             matches!(err, MeowError::Io(_)),
             "setup failure must stay an ordinary dial error, got {err:?}"
+        );
+        assert_eq!(
+            dialer.udp_dialed.lock().unwrap().as_slice(),
+            &[crate::dialer::UdpTarget::named(relay_host, 5300)]
         );
     }
 
