@@ -452,6 +452,9 @@ fn run_application(
     result
 }
 
+#[cfg(windows)]
+mod windows_capture;
+
 // The "remedy" tail shared by the failure warnings below.
 #[cfg(unix)]
 const NOFILE_REMEDY: &str =
@@ -2847,6 +2850,8 @@ async fn run(
     if let Some(on_ready) = on_ready {
         on_ready()?;
     }
+    #[cfg(windows)]
+    let _managed_capture = windows_capture::start(&tunnel)?;
     info!("meow-rs is running");
 
     // Wait for shutdown signal

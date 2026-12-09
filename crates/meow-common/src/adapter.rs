@@ -175,6 +175,13 @@ pub trait ProxyAdapter: Send + Sync {
     fn support_udp(&self) -> bool;
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>>;
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>>;
+
+    /// The dial creates a fresh common TCP socket in the current task so the
+    /// authenticated Windows redirect records can be applied before connect.
+    #[cfg(windows)]
+    fn supports_windows_redirect_records(&self) -> bool {
+        false
+    }
     /// Run this adapter's complete post-connect pipeline over `stream`.
     ///
     /// Used by relay groups (M1.C-2) to chain proxy hops without dialling a

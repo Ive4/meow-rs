@@ -44,6 +44,80 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 
+#[cfg(windows)]
+tokio::task_local! {
+    static WINDOWS_REDIRECT_RECORDS: Vec<u8>;
+    static WINDOWS_REDIRECT_DIAL: ();
+}
+
+/// Scope the opaque Winsock records to a TCP relay received from the fixed
+/// Windows capture service. Ordinary listeners never set this context.
+#[cfg(windows)]
+pub async fn with_windows_redirect_records<F: std::future::Future>(
+    records: Vec<u8>,
+    relay: F,
+) -> F::Output {
+    WINDOWS_REDIRECT_RECORDS.scope(records, relay).await
+}
+
+#[cfg(windows)]
+pub fn windows_redirect_records_required() -> bool {
+    WINDOWS_REDIRECT_RECORDS.try_with(|_| ()).is_ok()
+}
+
+/// Limit record propagation to an eligible outbound's TCP socket creation.
+/// Routing and resolver sockets opened by the same flow do not inherit it.
+#[cfg(windows)]
+pub async fn windows_redirect_dial<F: std::future::Future>(dial: F) -> F::Output {
+    if windows_redirect_records_required() {
+        WINDOWS_REDIRECT_DIAL.scope((), dial).await
+    } else {
+        dial.await
+    }
+}
+
+#[cfg(windows)]
+fn windows_redirect_dial_active() -> bool {
+    WINDOWS_REDIRECT_DIAL.try_with(|_| ()).is_ok()
+}
+
+#[cfg(windows)]
+fn apply_windows_redirect_records(socket: &socket2::Socket) -> io::Result<()> {
+    use std::{os::windows::io::AsRawSocket, ptr};
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAIoctl, SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS,
+    };
+
+    WINDOWS_REDIRECT_RECORDS
+        .try_with(|records| {
+            let mut bytes = 0;
+            let size = u32::try_from(records.len()).map_err(io::Error::other)?;
+            // SAFETY: The unconnected TCP socket remains open and the
+            // opaque record buffer lives through the synchronous call.
+            // Setting records takes no output buffer or callback.
+            let result = unsafe {
+                WSAIoctl(
+                    socket.as_raw_socket() as _,
+                    SIO_SET_WFP_CONNECTION_REDIRECT_RECORDS,
+                    records.as_ptr().cast(),
+                    size,
+                    ptr::null_mut(),
+                    0,
+                    &raw mut bytes,
+                    ptr::null_mut(),
+                    None,
+                )
+            };
+            if result == 0 {
+                return Ok(());
+            }
+            // SAFETY: Read the calling thread's error before any other call.
+            let error = unsafe { WSAGetLastError() };
+            Err(io::Error::from_raw_os_error(error))
+        })
+        .unwrap_or(Ok(()))
+}
+
 // ─── Host-resolver hook (cross-platform) ──────────────────────────────────
 //
 // Unlike the `SocketProtector` (which protects raw fds and is meaningful only
@@ -1171,6 +1245,10 @@ async fn connect_tcp_dial(
     ))]
     {
         let opts = dialer_opts();
+        #[cfg(windows)]
+        if windows_redirect_dial_active() {
+            return connect_tcp_with_opts(addr, &opts, policy).await;
+        }
         if opts.needs_socket2()
             || (crate::outbound_iface::binds_peer(addr.ip())
                 && crate::outbound_iface::outbound_interface().is_some())
@@ -1230,6 +1308,10 @@ async fn connect_tcp_with_opts(
     #[cfg(not(target_os = "linux"))]
     let protocol = socket2::Protocol::TCP;
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(protocol))?;
+    #[cfg(windows)]
+    if windows_redirect_dial_active() {
+        apply_windows_redirect_records(&socket)?;
+    }
     #[cfg(target_os = "linux")]
     if let Some(mark) = opts.routing_mark {
         socket.set_mark(mark)?;
@@ -2158,6 +2240,20 @@ pub(crate) fn bind_udp_iface_bound(local: SocketAddr, peer: IpAddr) -> io::Resul
 /// guard can be held across `.await`.
 #[cfg(test)]
 pub(crate) static TEST_DIAL_STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_redirect_records_apply_only_inside_explicit_outbound_dial() {
+    windows_redirect_dial(async { assert!(!windows_redirect_dial_active()) }).await;
+    with_windows_redirect_records(vec![1], async {
+        assert!(windows_redirect_records_required());
+        assert!(!windows_redirect_dial_active());
+        windows_redirect_dial(async { assert!(windows_redirect_dial_active()) }).await;
+        assert!(!windows_redirect_dial_active());
+    })
+    .await;
+    assert!(!windows_redirect_records_required());
+}
 
 #[cfg(all(test, unix))]
 mod tests {

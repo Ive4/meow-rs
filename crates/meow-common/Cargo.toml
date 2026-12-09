@@ -67,11 +67,13 @@ libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # outbound_iface: raw `setsockopt` and alias → LUID → index conversion (#375).
+# socket_protect: overlapped type required by WSAIoctl.
 windows-sys = { version = "0.60", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_Threading",
     "Win32_Foundation",
 ] }

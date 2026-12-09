@@ -561,6 +561,16 @@ where
     };
     drop(routing);
 
+    #[cfg(windows)]
+    if meow_common::socket_protect::windows_redirect_records_required()
+        && !target.adapter.supports_windows_redirect_records()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP outbound cannot carry Windows redirect records",
+        ));
+    }
+
     info!(
         "{} --> {} match {} using {}",
         metadata.source_address(),

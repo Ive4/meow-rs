@@ -3064,6 +3064,7 @@ dependencies = [
  "tracing-appender",
  "tracing-log",
  "tracing-subscriber",
+ "uuid",
  "windows-service",
  "windows-sys 0.61.2",
  "x25519-dalek",
