@@ -229,9 +229,11 @@ mimalloc = { version = "0.1", features = ["v2"] }
 [target.'cfg(all(any(target_os = "linux", target_os = "android"), not(target_env = "musl")))'.dependencies]
 mimalloc = { version = "0.1", optional = true, features = ["v2"] }
 
+[target.'cfg(any(target_os = "windows", target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+uuid = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 tracing-appender = "0.2.5"
-uuid = { workspace = true }
 windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Threading"] }
 

@@ -452,6 +452,17 @@ fn run_application(
     result
 }
 
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+mod capture_bridge;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+mod unix_capture;
 #[cfg(windows)]
 mod windows_capture;
 
@@ -2852,6 +2863,11 @@ async fn run(
     }
     #[cfg(windows)]
     let _managed_capture = windows_capture::start(&tunnel)?;
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    let _managed_capture = unix_capture::start(&tunnel)?;
     info!("meow-rs is running");
 
     // Wait for shutdown signal

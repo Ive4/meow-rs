@@ -239,3 +239,22 @@ before connecting its outbound TCP socket. Resolver sockets opened by the
 flow and adapters without explicit record support cannot consume the records.
 The host qualifies the WFP driver, adapter paths, and signed package before
 exposing the feature.
+
+The Linux and macOS Clash of Rust bridge listens on the single private
+`AF_UNIX` `SOCK_STREAM` socket named in `MEOW_CLASH_CAPTURE_SOCKET`. Meow
+requires an absolute, normalized path, checks that ancestors are safe and the
+parent directory is a non-symlink `0700` directory owned by the effective user,
+rejects pre-existing targets, and publishes a `0600` socket atomically via
+`renameat2(RENAME_NOREPLACE)` (Linux) or `renamex_np(RENAME_EXCL)` (macOS).
+Meow unlinks only its own `(dev, ino)` socket when the session ends or the
+bridge drops. Peer authentication uses `SO_PEERCRED` on Linux and
+`LOCAL_PEERCRED` + `LOCAL_PEERPID` on macOS: the first accepted stream is the
+control channel and must belong to `root` or the effective user (and match
+`MEOW_CLASH_CAPTURE_PEER_PID` when set); subsequent flow connections must match
+that control peer's exact `(uid, gid, pid)` both on accept and inside
+`ManagedApplicationListener`, bounded to 64 concurrent handlers. Control uses
+the same `CWP1` prepare packet, generation echo + `ACT1` activation handshake,
+5-second heartbeat loop, and 12-hour lease ceiling as Windows, while each flow
+stream carries the `MAF1` header directly over the Unix stream socket (using
+native `shutdown(SHUT_WR)` half-close for TCP and length-prefixed frames for
+UDP).

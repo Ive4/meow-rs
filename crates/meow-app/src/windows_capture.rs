@@ -1,15 +1,17 @@
 //! Private IPC used by the fixed Clash of Rust Windows network service.
 
+use crate::capture_bridge::{
+    run_bounded_flows, run_session, ProcessBridge, HANDSHAKE, HEARTBEAT, LEASE_DURATION,
+    MAX_HANDLERS,
+};
 use meow_listener::managed_application::ManagedApplicationListener;
-use meow_tunnel::{managed_application::ManagedApplicationIngress, Tunnel};
+use meow_tunnel::Tunnel;
 use std::{io, os::windows::io::AsRawHandle, ptr, sync::Arc, time::Duration};
 use tokio::{
     io::{duplex, split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::windows::named_pipe::{ClientOptions, NamedPipeClient},
-    task::{AbortHandle, JoinSet},
-    time::{sleep, sleep_until, timeout, Instant},
+    time::{sleep, timeout},
 };
-use uuid::Uuid;
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, WAIT_TIMEOUT},
     Storage::FileSystem::SECURITY_IDENTIFICATION,
@@ -25,19 +27,8 @@ use windows_sys::Win32::{
 };
 
 const PIPE_PREFIX: &str = r"\\.\pipe\ClashOfRust.Capture.";
-const HANDSHAKE: Duration = Duration::from_secs(8);
-const HEARTBEAT: Duration = Duration::from_secs(5);
-const MAX_HANDLERS: usize = 64;
 const MAX_RECORDS: u32 = 64 * 1024;
 const FRAME: usize = 8192;
-
-pub(super) struct ProcessBridge(AbortHandle);
-
-impl Drop for ProcessBridge {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 pub(super) fn start(tunnel: &Tunnel) -> io::Result<Option<ProcessBridge>> {
     let Some(instance) = std::env::var_os("MEOW_CLASH_CAPTURE_INSTANCE") else {
@@ -55,7 +46,7 @@ pub(super) fn start(tunnel: &Tunnel) -> io::Result<Option<ProcessBridge>> {
         // flow metadata or the private instance name on rejection.
         let _ = run(tunnel, service, pipe).await;
     });
-    Ok(Some(ProcessBridge(task.abort_handle())))
+    Ok(Some(ProcessBridge::new(task.abort_handle())))
 }
 
 fn valid_instance(instance: &str) -> bool {
@@ -66,58 +57,26 @@ fn valid_instance(instance: &str) -> bool {
 }
 
 async fn run(tunnel: Tunnel, peer: Arc<ServicePeer>, pipe: String) -> io::Result<()> {
-    let mut control = timeout(HANDSHAKE, connect(&peer, &format!("{pipe}.control"))).await??;
-    let (generation, require_image) = timeout(HANDSHAKE, prepare(&mut control)).await??;
-    let expiry = Instant::now() + Duration::from_secs(12 * 60 * 60);
-    let (mut ingress, transport) =
-        ManagedApplicationIngress::prepare(&tunnel, generation, expiry, require_image);
-    timeout(Duration::from_secs(30), async {
-        control.write_all(generation.as_bytes()).await?;
-        let mut activate = [0u8; 4];
-        control.read_exact(&mut activate).await?;
-        if &activate != b"ACT1" {
-            return Err(denied());
-        }
-        ingress.activate()?;
-        control.write_all(generation.as_bytes()).await
-    })
-    .await??;
-
-    // Every OS pipe has already been authenticated in connect before any
-    // bytes reach the private stream and the local duplex has no other peer.
-    let listener = Arc::new(ManagedApplicationListener::new(
-        transport,
-        |_: &tokio::io::DuplexStream| Ok(()),
-    ));
-    tokio::select! {
-        _ = sleep_until(expiry) => Err(io::Error::new(
-            io::ErrorKind::TimedOut, "Windows capture lease expired"
-        )),
-        result = heartbeat(control) => result,
-        result = flows(peer, format!("{pipe}.flow"), listener) => result,
-    }
-}
-
-async fn prepare(control: &mut NamedPipeClient) -> io::Result<(Uuid, bool)> {
-    let mut packet = [0u8; 21];
-    control.read_exact(&mut packet).await?;
-    if &packet[..4] != b"CWP1" || packet[20] > 1 {
-        return Err(denied());
-    }
-    let generation = Uuid::from_slice(&packet[4..20]).map_err(|_| denied())?;
-    if generation.is_nil() {
-        return Err(denied());
-    }
-    Ok((generation, packet[20] == 1))
-}
-
-async fn heartbeat(mut control: NamedPipeClient) -> io::Result<()> {
-    loop {
-        if timeout(HEARTBEAT, control.read_u8()).await?? != 1 {
-            return Err(denied());
-        }
-        timeout(HEARTBEAT, control.write_u8(1)).await??;
-    }
+    let control = timeout(HANDSHAKE, connect(&peer, &format!("{pipe}.control"))).await??;
+    let flow_pipe = format!("{pipe}.flow");
+    run_session(
+        tunnel,
+        control,
+        LEASE_DURATION,
+        HEARTBEAT,
+        "Windows capture lease expired",
+        denied,
+        move |transport| async move {
+            // Every OS pipe has already been authenticated in connect before any
+            // bytes reach the private stream and the local duplex has no other peer.
+            let listener = Arc::new(ManagedApplicationListener::new(
+                transport,
+                |_: &tokio::io::DuplexStream| Ok(()),
+            ));
+            flows(peer, flow_pipe, listener).await
+        },
+    )
+    .await
 }
 
 async fn flows<A>(
@@ -128,32 +87,29 @@ async fn flows<A>(
 where
     A: Fn(&tokio::io::DuplexStream) -> io::Result<()> + Send + Sync + 'static,
 {
-    let mut active = JoinSet::new();
-    loop {
-        tokio::select! {
-            joined = active.join_next(), if !active.is_empty() => { let _ = joined; }
-            pipe = connect(&peer, &path), if active.len() < MAX_HANDLERS => {
-                let mut pipe = pipe?;
-                let listener = listener.clone();
-                active.spawn(async move {
-                    let records = timeout(HANDSHAKE, read_records(&mut pipe)).await??;
-                    let (core, adapter) = duplex(16 * 1024);
-                    let (adapter_read, adapter_write) = split(adapter);
-                    let (pipe_read, pipe_write) = split(pipe);
-                    meow_common::socket_protect::with_windows_redirect_records(
-                        records,
-                        async {
-                            tokio::try_join!(
-                                listener.serve(core),
-                                write_body(adapter_read, pipe_write),
-                                read_body(pipe_read, adapter_write),
-                            ).map(|_| ())
-                        },
-                    ).await
-                });
+    run_bounded_flows(
+        MAX_HANDLERS,
+        || connect(&peer, &path),
+        move |mut pipe| {
+            let listener = Arc::clone(&listener);
+            async move {
+                let records = timeout(HANDSHAKE, read_records(&mut pipe)).await??;
+                let (core, adapter) = duplex(16 * 1024);
+                let (adapter_read, adapter_write) = split(adapter);
+                let (pipe_read, pipe_write) = split(pipe);
+                meow_common::socket_protect::with_windows_redirect_records(records, async {
+                    tokio::try_join!(
+                        listener.serve(core),
+                        write_body(adapter_read, pipe_write),
+                        read_body(pipe_read, adapter_write),
+                    )
+                    .map(|_| ())
+                })
+                .await
             }
-        }
-    }
+        },
+    )
+    .await
 }
 
 async fn write_body(
@@ -313,6 +269,7 @@ mod tests {
     use super::*;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use tokio::net::windows::named_pipe::ServerOptions;
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn windows_capture_requires_the_expected_pipe_server() {

@@ -80,6 +80,16 @@ pub struct ManagedProcess {
 
 /// Resolve only an unambiguous owner from live OS tables. The ordinary
 /// process lookup and its caches are independent of this evidence.
+///
+/// Wildcard binds (`0.0.0.0` / `::`) are never sufficient on their own, even
+/// when only one wildcard UDP socket matches `local.port()`: an unconnected
+/// wildcard UDP socket carries no peer address (`0.0.0.0:0` / `[::]:0` on
+/// Linux/macOS, and no remote endpoint column in Windows `GetExtendedUdpTable`),
+/// so accepting it on port alone would let forwarded LAN/container traffic or
+/// spoofed TUN source packets inherit a local application's rules. Wildcard
+/// matches therefore participate only as competing candidates alongside an
+/// exact `local` endpoint match. Applications that rely on unconnected wildcard
+/// UDP must use native application capture instead.
 pub async fn find_managed_process(
     network: Network,
     local: SocketAddr,
@@ -104,14 +114,18 @@ fn canonical_endpoint(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
-// A wildcard bind can be a competing candidate but cannot prove that an
-// original source address arriving at the TUN belongs to this computer.
+// Wildcard binds (`exact_address == false`) stay in the candidate set so an
+// overlapping wildcard socket owned by another process blocks attribution,
+// while wildcard-only matches always yield `None` (anti-spoofing / TUN trust
+// boundary: a wildcard socket cannot prove a packet's local source IP came
+// from this host).
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn unique_owner<T: Copy + Eq>(matches: impl IntoIterator<Item = (T, bool)>) -> Option<T> {
     unique_inspected_owner(matches.into_iter().map(|owner| Ok(Some(owner))))
 }
 
-// An incomplete inspection could hide a competing owner even after a match.
+// An incomplete inspection could hide a competing owner even after a match,
+// and at least one candidate must carry `exact_address == true`.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn unique_inspected_owner<T: Copy + Eq>(
     observations: impl IntoIterator<Item = Result<Option<(T, bool)>, ()>>,
@@ -1652,6 +1666,74 @@ mod platform {
 
     #[cfg(test)]
     #[test]
+    fn managed_windows_udp_rejects_unique_wildcard_bind_for_v4_and_v6() {
+        let remote = "203.0.113.9:53".parse().unwrap();
+        let local_v4 = "127.0.0.1:41001".parse().unwrap();
+        let local_v6 = "[::1]:41001".parse().unwrap();
+
+        let encode_v4 = |entries: &[(Ipv4Addr, u32)]| -> Vec<u8> {
+            let mut buf = (entries.len() as u32).to_ne_bytes().to_vec();
+            for &(address, pid) in entries {
+                buf.extend_from_slice(&u32::from(address).to_be().to_ne_bytes());
+                buf.extend_from_slice(&u32::from(41001u16.to_be()).to_ne_bytes());
+                buf.extend_from_slice(&pid.to_ne_bytes());
+            }
+            buf
+        };
+        let encode_v6 = |entries: &[(Ipv6Addr, u32)]| -> Vec<u8> {
+            let mut buf = (entries.len() as u32).to_ne_bytes().to_vec();
+            for &(address, pid) in entries {
+                buf.extend_from_slice(&address.octets());
+                buf.extend_from_slice(&0u32.to_ne_bytes());
+                buf.extend_from_slice(&u32::from(41001u16.to_be()).to_ne_bytes());
+                buf.extend_from_slice(&pid.to_ne_bytes());
+            }
+            buf
+        };
+
+        // Single IPv4 wildcard bind must be rejected even when unique.
+        let v4_wild = encode_v4(&[(Ipv4Addr::UNSPECIFIED, 21)]);
+        let mut candidates = Vec::new();
+        append_managed_rows::<MIB_UDPROW_OWNER_PID>(&v4_wild, local_v4, remote, &mut candidates)
+            .unwrap();
+        assert_eq!(candidates, vec![(21, false)]);
+        assert_eq!(unique_owner(candidates), None);
+
+        // Single IPv6 wildcard bind (`::`) matches both v4 and v6 queries in
+        // ordinary lookup, but managed lookup must reject both when wildcard-only.
+        let v6_wild = encode_v6(&[(Ipv6Addr::UNSPECIFIED, 22)]);
+        for target in [local_v4, local_v6] {
+            let mut candidates = Vec::new();
+            append_managed_rows::<MIB_UDP6ROW_OWNER_PID>(&v6_wild, target, remote, &mut candidates)
+                .unwrap();
+            assert_eq!(candidates, vec![(22, false)]);
+            assert_eq!(unique_owner(candidates), None);
+        }
+
+        // Cross-table competition: exact v4 pid 21 + v6 wildcard pid 22 -> None.
+        let v4_exact = encode_v4(&[(Ipv4Addr::LOCALHOST, 21)]);
+        let mut candidates = Vec::new();
+        append_managed_rows::<MIB_UDPROW_OWNER_PID>(&v4_exact, local_v4, remote, &mut candidates)
+            .unwrap();
+        append_managed_rows::<MIB_UDP6ROW_OWNER_PID>(&v6_wild, local_v4, remote, &mut candidates)
+            .unwrap();
+        assert_eq!(unique_owner(candidates), None);
+
+        // Same owner holding both exact and wildcard rows on the endpoint is unambiguous.
+        let v4_same_owner = encode_v4(&[(Ipv4Addr::LOCALHOST, 21), (Ipv4Addr::UNSPECIFIED, 21)]);
+        let mut candidates = Vec::new();
+        append_managed_rows::<MIB_UDPROW_OWNER_PID>(
+            &v4_same_owner,
+            local_v4,
+            remote,
+            &mut candidates,
+        )
+        .unwrap();
+        assert_eq!(unique_owner(candidates), Some(21));
+    }
+
+    #[cfg(test)]
+    #[test]
     fn denied_image_path_uses_live_basename_only_for_the_same_owner() {
         let pid = std::process::id();
         let executable = std::env::current_exe().unwrap();
@@ -1681,6 +1763,37 @@ mod tests {
         );
         assert_eq!(unique_inspected_owner([selected, inaccessible]), None);
         assert_eq!(unique_inspected_owner([inaccessible, selected]), None);
+    }
+
+    #[test]
+    fn managed_unique_owner_rejects_wildcard_only_and_allows_same_owner_with_exact() {
+        assert_eq!(unique_owner([(41, false)]), None);
+        assert_eq!(unique_owner([(41, false), (41, true)]), Some(41));
+        assert_eq!(unique_owner([(41, true), (42, false)]), None);
+        assert_eq!(unique_owner([(42, false), (41, true)]), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn managed_udp_lookup_rejects_live_wildcard_bind_and_accepts_exact_bind() {
+        let remote = "203.0.113.9:53".parse().unwrap();
+
+        let wildcard = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let wildcard_local = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            wildcard.local_addr().unwrap().port(),
+        );
+        assert!(find_process(Network::Udp, wildcard_local).is_some());
+        assert!(find_managed_process(Network::Udp, wildcard_local, remote)
+            .await
+            .is_none());
+
+        let exact = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let exact_local = exact.local_addr().unwrap();
+        let found = find_managed_process(Network::Udp, exact_local, remote)
+            .await
+            .unwrap();
+        assert_eq!(found.pid, std::process::id());
     }
 
     #[cfg(target_os = "windows")]
