@@ -2447,7 +2447,6 @@ dependencies = [
 name = "meow-anytls"
 version = "0.30.0"
 dependencies = [
- "anyhow",
  "bytes",
  "libc",
  "md5",
@@ -2570,6 +2569,8 @@ version = "0.30.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "core-foundation",
+ "core-foundation-sys",
  "dashmap",
  "futures",
  "h2",
@@ -2588,10 +2589,12 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smol_str",
+ "system-configuration-sys",
  "thiserror 2.0.21",
  "tokio",
  "tokio-boring",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
