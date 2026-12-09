@@ -69,6 +69,7 @@ impl NetStack {
             parts.udp_in_rx,
             parts.udp_out_tx,
             parts.cmd_tx,
+            parts.udp_kick_pending,
         );
 
         tokio::spawn(parts.core.run());

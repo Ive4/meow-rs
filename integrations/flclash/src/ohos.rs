@@ -608,7 +608,7 @@ unsafe fn input<'a>(value: *const c_char) -> Result<&'a str> {
 /// remains readable and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashRun(settings: *const c_char) -> *mut c_char {
-    ffi_result(|| crate::runtime().block_on(run(input(settings)?)))
+    ffi_result(|| crate::try_runtime()?.block_on(run(input(settings)?)))
 }
 
 /// # Safety
@@ -624,7 +624,7 @@ pub unsafe extern "C" fn FlClashRunH1(
         let cancelled = cancelled.context("Missing H1 cancellation callback")?;
         // SAFETY: The caller retains the NUL-terminated JSON for the blocking call.
         let settings = unsafe { input(settings)? };
-        crate::runtime().block_on(run_with_startup_check(
+        crate::try_runtime()?.block_on(run_with_startup_check(
             settings,
             Some(|| {
                 // SAFETY: The host retains the callback and context while this call is on its stack.
@@ -667,7 +667,7 @@ pub unsafe extern "C" fn FlClashBackupCodec(request: *const c_char, length: c_in
 /// remains readable and unmodified for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn FlClashStartTun(fd: c_int, settings: *const c_char) -> *mut c_char {
-    ffi_result(|| crate::runtime().block_on(start_tun(fd, input(settings)?)))
+    ffi_result(|| crate::try_runtime()?.block_on(start_tun(fd, input(settings)?)))
 }
 
 /// # Safety
@@ -678,7 +678,7 @@ pub unsafe extern "C" fn FlClashStartTunH1(fd: c_int, settings: *const c_char) -
     ffi_result(|| {
         // SAFETY: The caller keeps the input string and borrowed descriptor live.
         let settings = unsafe { input(settings)? };
-        crate::runtime().block_on(start_tun_with_session(fd, settings, true, None))
+        crate::try_runtime()?.block_on(start_tun_with_session(fd, settings, true, None))
     })
 }
 
@@ -697,7 +697,7 @@ pub unsafe extern "C" fn FlClashStartTunH2(
         if generation.len() != 32 || !generation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             bail!("Invalid VPN generation");
         }
-        crate::runtime().block_on(start_tun_with_session(fd, settings, true, Some(generation)))
+        crate::try_runtime()?.block_on(start_tun_with_session(fd, settings, true, Some(generation)))
     })
 }
 
@@ -760,7 +760,7 @@ pub extern "C" fn FlClashStopTun() {
             controller.close_owners();
         }
         #[cfg(unix)]
-        crate::runtime().block_on(crate::mobile_tun::stop())?;
+        crate::try_runtime()?.block_on(crate::mobile_tun::stop())?;
         OWNERS.clear();
         Ok(())
     });

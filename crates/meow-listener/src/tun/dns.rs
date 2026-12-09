@@ -645,7 +645,10 @@ mod linux {
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = fs::metadata(target).map_or(0o644, |m| m.permissions().mode() & 0o777);
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+            if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
 
         match fs::rename(&tmp, target) {

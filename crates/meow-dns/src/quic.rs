@@ -48,7 +48,7 @@ use quiche::h3;
 use quiche::h3::NameValue as _;
 use rand::RngCore;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::client::{ClientError, DnsProxy, MAX_DOH_RESPONSE_BYTES};
 
@@ -60,6 +60,9 @@ const IDLE_TIMEOUT_MS: u64 = 60_000;
 const STREAM_RECEIVE_WINDOW: u64 = 1 << 20;
 const CONN_RECEIVE_WINDOW: u64 = STREAM_RECEIVE_WINDOW * 4;
 const MAX_CONCURRENT_STREAMS: u64 = 256;
+/// Bound per-upstream queued + in-flight queries so stalled handshakes or
+/// timed-out caller retries cannot accumulate commands without limit.
+const DRIVER_QUEUE_CAP: usize = MAX_CONCURRENT_STREAMS as usize;
 /// ALPN for DNS over QUIC (RFC 9250 §4.1.1).
 const ALPN_DOQ: &[u8] = b"doq";
 /// How long a failed HTTP/3 handshake parks h3 for this upstream. mihomo
@@ -104,19 +107,23 @@ enum Cmd {
         // across the same spawn; adapters can still apply their own node
         // dialer options inside the dial itself.
         resolution_family: Option<meow_common::IpVersion>,
+        /// Capacity permit held across channel queue, driver backlog, and
+        /// in-flight `Pending` entry so total buffered work stays bounded.
+        permit: Option<OwnedSemaphorePermit>,
     },
     /// Close the live connection; the next query re-dials.
     Reset { ack: oneshot::Sender<()> },
 }
 
 impl Cmd {
-    fn query(wire: Vec<u8>, reply: ReplySender) -> Self {
+    fn query(wire: Vec<u8>, reply: ReplySender, permit: Option<OwnedSemaphorePermit>) -> Self {
         Self::Query {
             wire,
             reply,
             establishment_deadline: current_establishment_deadline(),
             resolver_fence: meow_common::socket_protect::resolution_fence(),
             resolution_family: meow_common::socket_protect::resolution_family(),
+            permit,
         }
     }
 
@@ -191,6 +198,8 @@ struct Pending {
     /// limited).  Non-empty only between a `send_body` → `h3::Error::Done`
     /// and the next successful flush of the connection.  Empty for DoQ entries.
     unsent: Vec<u8>,
+    /// Capacity permit transferred from `Cmd::Query`, released on completion.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Pending {
@@ -199,6 +208,7 @@ impl Pending {
             reply,
             buf: Vec::new(),
             unsent: Vec::new(),
+            permit: None,
         }
     }
 }
@@ -298,10 +308,23 @@ pub(crate) struct QuicUpstream {
 }
 
 struct Driver {
-    tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::Sender<Cmd>,
+    queue_budget: Arc<Semaphore>,
     /// Set by the driver task when it exits; a caller that sees it drops the
     /// stale handle and redials.
     closed: Arc<AtomicBool>,
+    /// Non-blocking reset latch so `mark_stale`/`drop_driver` never fail or
+    /// wait on a full query queue.
+    reset_requested: Arc<AtomicBool>,
+    reset_notify: Arc<Notify>,
+}
+
+impl Driver {
+    fn signal_reset(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.reset_requested.store(true, Ordering::Release);
+        self.reset_notify.notify_one();
+    }
 }
 
 impl std::fmt::Debug for QuicUpstream {
@@ -360,13 +383,7 @@ impl QuicUpstream {
         self.stale.store(true, Ordering::Release);
         if let Ok(guard) = self.driver.try_lock() {
             if let Some(driver) = guard.as_ref() {
-                driver.closed.store(true, Ordering::Release);
-                driver
-                    .tx
-                    .send(Cmd::Reset {
-                        ack: oneshot::channel().0,
-                    })
-                    .ok();
+                driver.signal_reset();
             }
         }
     }
@@ -403,14 +420,29 @@ impl QuicUpstream {
     async fn exchange_once(&self, wire: &[u8]) -> Result<Vec<u8>, ClientError> {
         let mut last: Option<ClientError> = None;
         for attempt in 0..2 {
-            let tx = self.driver().await?;
+            let (tx, queue_budget) = self.driver().await?;
+            let Ok(permit) = queue_budget.try_acquire_owned() else {
+                return Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "quic upstream driver queue full",
+                )));
+            };
             let (reply, rx) = oneshot::channel();
-            if tx.send(Cmd::query(wire.to_vec(), reply)).is_err() {
-                self.drop_driver().await;
-                if attempt == 1 {
-                    return Err(last.unwrap_or_else(driver_gone));
+            match tx.try_send(Cmd::query(wire.to_vec(), reply, Some(permit))) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.drop_driver().await;
+                    if attempt == 1 {
+                        return Err(last.unwrap_or_else(driver_gone));
+                    }
+                    continue;
                 }
-                continue;
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Err(ClientError::Io(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "quic upstream driver queue full",
+                    )));
+                }
             }
             match rx.await {
                 Ok(Ok(response)) => return Ok(response),
@@ -450,42 +482,34 @@ impl QuicUpstream {
     async fn drop_driver(&self) {
         let mut slot = self.driver.lock().await;
         if let Some(driver) = slot.take() {
-            driver.closed.store(true, Ordering::Release);
             // Tell the task to close its connection and exit. Without this the
             // old task keeps its socket and `quiche::Connection` alive while a
             // retry spawns a second one — two connections for one upstream.
-            driver
-                .tx
-                .send(Cmd::Reset {
-                    ack: oneshot::channel().0,
-                })
-                .ok();
+            driver.signal_reset();
         }
     }
 
-    /// The live sender, spawning the driver task on first use (or after a
-    /// [`Self::mark_stale`] retirement).
-    async fn driver(&self) -> Result<mpsc::UnboundedSender<Cmd>, ClientError> {
+    /// The live sender and capacity budget, spawning the driver task on first
+    /// use (or after a [`Self::mark_stale`] retirement).
+    async fn driver(&self) -> Result<(mpsc::Sender<Cmd>, Arc<Semaphore>), ClientError> {
         let mut slot = self.driver.lock().await;
         let stale = self.stale.swap(false, Ordering::AcqRel);
         if let Some(driver) = slot.as_ref() {
             if !stale && !driver.closed.load(Ordering::Acquire) {
-                return Ok(driver.tx.clone());
+                return Ok((driver.tx.clone(), Arc::clone(&driver.queue_budget)));
             }
         }
         if let Some(old) = slot.take() {
-            old.closed.store(true, Ordering::Release);
-            old.tx
-                .send(Cmd::Reset {
-                    ack: oneshot::channel().0,
-                })
-                .ok();
+            old.signal_reset();
         }
         let proxy = self.proxy.lock().clone();
         let proxy_target = self.proxy_target.lock().clone();
         let extra_roots = self.extra_roots.lock().clone();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(DRIVER_QUEUE_CAP);
+        let queue_budget = Arc::new(Semaphore::new(DRIVER_QUEUE_CAP));
         let closed = Arc::new(AtomicBool::new(false));
+        let reset_requested = Arc::new(AtomicBool::new(false));
+        let reset_notify = Arc::new(Notify::new());
         let task = DriverTask {
             mode: self.mode.clone(),
             server: self.server,
@@ -494,13 +518,18 @@ impl QuicUpstream {
             proxy,
             proxy_target,
             closed: Arc::clone(&closed),
+            reset_requested: Arc::clone(&reset_requested),
+            reset_notify: Arc::clone(&reset_notify),
         };
         tokio::spawn(task.run(rx));
         *slot = Some(Driver {
             tx: tx.clone(),
+            queue_budget: Arc::clone(&queue_budget),
             closed,
+            reset_requested,
+            reset_notify,
         });
-        Ok(tx)
+        Ok((tx, queue_budget))
     }
 }
 
@@ -514,10 +543,22 @@ struct DriverTask {
     proxy: Option<DnsProxy>,
     proxy_target: Option<(Arc<str>, u16)>,
     closed: Arc<AtomicBool>,
+    reset_requested: Arc<AtomicBool>,
+    reset_notify: Arc<Notify>,
 }
 
 impl DriverTask {
-    async fn run(self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    async fn wait_reset(&self) {
+        loop {
+            let notified = self.reset_notify.notified();
+            if self.reset_requested.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn run(self, mut rx: mpsc::Receiver<Cmd>) {
         // One connection generation per loop iteration; the next queued
         // command starts a new one. Commands that arrived while the previous
         // generation was dying wait here, so a redial serves them instead of
@@ -539,6 +580,20 @@ impl DriverTask {
             };
             if let Cmd::Reset { ack } = first {
                 let _ = ack.send(());
+                continue;
+            }
+            if self.reset_requested.swap(false, Ordering::AcqRel) {
+                backlog.push_front(first);
+                prune_closed_commands(&mut backlog);
+                while let Ok(cmd) = rx.try_recv() {
+                    if !cmd.is_closed_query() {
+                        backlog.push_back(cmd);
+                    }
+                }
+                fail_commands(&mut backlog, &closed_error());
+                if rx.is_closed() && backlog.is_empty() {
+                    break;
+                }
                 continue;
             }
             if let Err(err) = self.serve(first, &mut rx, &mut backlog).await {
@@ -566,7 +621,7 @@ impl DriverTask {
     async fn serve(
         &self,
         first: Cmd,
-        rx: &mut mpsc::UnboundedReceiver<Cmd>,
+        rx: &mut mpsc::Receiver<Cmd>,
         backlog: &mut VecDeque<Cmd>,
     ) -> Result<(), ClientError> {
         let mut pending: HashMap<u64, Pending> = HashMap::new();
@@ -582,7 +637,7 @@ impl DriverTask {
     async fn serve_conn(
         &self,
         first: Cmd,
-        rx: &mut mpsc::UnboundedReceiver<Cmd>,
+        rx: &mut mpsc::Receiver<Cmd>,
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<(), ClientError> {
@@ -612,9 +667,23 @@ impl DriverTask {
             .iter()
             .find(|cmd| matches!(cmd, Cmd::Query { .. }) && !cmd.is_closed_query())
             .and_then(Cmd::resolution_family);
-        let io = self
-            .open_socket_for_generation(establishment_deadline, resolver_fence, resolution_family)
-            .await?;
+        let io = tokio::select! {
+            biased;
+            _ = self.wait_reset() => {
+                while let Ok(cmd) = rx.try_recv() {
+                    if !cmd.is_closed_query() {
+                        backlog.push_back(cmd);
+                    }
+                }
+                prune_closed_commands(backlog);
+                return Err(closed_error());
+            }
+            io = self.open_socket_for_generation(
+                establishment_deadline,
+                resolver_fence,
+                resolution_family,
+            ) => io?,
+        };
         let local = io.local_addr();
         let mut config = build_config(&self.mode, &self.extra_roots)?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
@@ -658,7 +727,12 @@ impl DriverTask {
                         prune_closed_commands(backlog);
                         return Ok(());
                     }
-                    Cmd::Query { wire, reply, .. } => {
+                    Cmd::Query {
+                        wire,
+                        reply,
+                        permit,
+                        ..
+                    } => {
                         if reply.is_closed() {
                             continue;
                         }
@@ -678,7 +752,10 @@ impl DriverTask {
                             Some(h3_conn) => match send_h3_request(
                                 &self.mode, &self.sni, h3_conn, &mut conn, wire, reply,
                             ) {
-                                Ok((id, entry)) => pending.insert(id, entry),
+                                Ok((id, mut entry)) => {
+                                    entry.permit = permit;
+                                    pending.insert(id, entry)
+                                }
                                 Err((err, reply)) => {
                                     let _ = reply.send(Err(err));
                                     None
@@ -686,7 +763,10 @@ impl DriverTask {
                             },
                             None => {
                                 match send_doq_query(&mut conn, &mut next_stream_id, &wire, reply) {
-                                    Ok((id, entry)) => pending.insert(id, entry),
+                                    Ok((id, mut entry)) => {
+                                        entry.permit = permit;
+                                        pending.insert(id, entry)
+                                    }
                                     Err((err, reply)) => {
                                         let _ = reply.send(Err(err));
                                         None
@@ -771,6 +851,13 @@ impl DriverTask {
             let timeout = conn.timeout();
             tokio::select! {
                 biased;
+                _ = self.wait_reset() => {
+                    conn.close(false, 0, b"reset").ok();
+                    let _ = flush(&mut conn, &io, &mut out).await;
+                    fail_all(std::mem::take(pending), &closed_error());
+                    prune_closed_commands(backlog);
+                    return Ok(());
+                }
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Reset { ack }) => {
                         let _ = ack.send(());
@@ -1344,6 +1431,7 @@ mod tests {
             establishment_deadline: Some(deadline),
             resolver_fence: Default::default(),
             resolution_family: None,
+            permit: None,
         };
         assert_eq!(cmd.establishment_deadline(), Some(deadline));
     }
@@ -1459,6 +1547,8 @@ mod tests {
             proxy: Some(proxy),
             proxy_target: Some((Arc::from("upstream.example"), 853)),
             closed: Arc::new(AtomicBool::new(false)),
+            reset_requested: Arc::new(AtomicBool::new(false)),
+            reset_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -1502,7 +1592,7 @@ mod tests {
                 });
                 let task = capture_task(Arc::clone(&proxy) as DnsProxy);
                 let (reply, _rx) = oneshot::channel();
-                let cmd = Cmd::query(Vec::new(), reply);
+                let cmd = Cmd::query(Vec::new(), reply, None);
 
                 assert_eq!(cmd.establishment_deadline(), Some(dial_deadline));
                 let Err(err) = task
@@ -1538,7 +1628,7 @@ mod tests {
             dialed: Some(dial_tx),
         });
         let task = capture_task(Arc::clone(&proxy) as DnsProxy);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(DRIVER_QUEUE_CAP);
         let driver = tokio::spawn(task.run(rx));
 
         let a_deadline = start + Duration::from_millis(100);
@@ -1549,7 +1639,9 @@ mod tests {
             establishment_deadline: Some(a_deadline),
             resolver_fence: Default::default(),
             resolution_family: None,
+            permit: None,
         })
+        .await
         .unwrap();
         dial_rx.recv().await.unwrap();
 
@@ -1561,13 +1653,15 @@ mod tests {
             establishment_deadline: Some(b_deadline),
             resolver_fence: Default::default(),
             resolution_family: None,
+            permit: None,
         })
+        .await
         .unwrap();
         drop(rx_a);
         tokio::time::advance(Duration::from_millis(200)).await;
 
         let (ack, ack_rx) = oneshot::channel();
-        tx.send(Cmd::Reset { ack }).unwrap();
+        tx.send(Cmd::Reset { ack }).await.unwrap();
         ack_rx.await.unwrap();
         dial_rx.recv().await.unwrap();
 
@@ -1577,7 +1671,7 @@ mod tests {
         // next reset prune B instead of starting another generation for it.
         drop(rx_b);
         let (ack, ack_rx) = oneshot::channel();
-        tx.send(Cmd::Reset { ack }).unwrap();
+        tx.send(Cmd::Reset { ack }).await.unwrap();
         ack_rx.await.unwrap();
         drop(tx);
         driver.await.unwrap();
@@ -1641,7 +1735,7 @@ mod tests {
                 meow_common::IpVersion::Ipv6,
                 async {
                     let (reply, _rx) = oneshot::channel();
-                    let cmd = Cmd::query(Vec::new(), reply);
+                    let cmd = Cmd::query(Vec::new(), reply, None);
                     assert_eq!(cmd.resolver_fence(), Some(fence));
                     assert_eq!(cmd.resolution_family(), Some(meow_common::IpVersion::Ipv6));
                     let Err(err) = task
@@ -1677,7 +1771,7 @@ mod tests {
             dialed: None,
         });
         let task = capture_task(Arc::clone(&proxy) as DnsProxy);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(DRIVER_QUEUE_CAP);
         let (reply1, rx1) = oneshot::channel();
         let (reply2, rx2) = oneshot::channel();
         let fence2 = meow_common::socket_protect::ResolutionFence {
@@ -1690,7 +1784,9 @@ mod tests {
             establishment_deadline: None,
             resolver_fence: Default::default(),
             resolution_family: None,
+            permit: None,
         })
+        .await
         .unwrap();
         tx.send(Cmd::Query {
             wire: Vec::new(),
@@ -1698,7 +1794,9 @@ mod tests {
             establishment_deadline: None,
             resolver_fence: fence2,
             resolution_family: None,
+            permit: None,
         })
+        .await
         .unwrap();
         drop(tx);
 
@@ -1730,5 +1828,64 @@ mod tests {
             ClientError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
             other => panic!("expected ClientError::Io, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn driver_queue_full_rejects_and_recovers_after_prune() {
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: true,
+            dialed: Some(dial_tx),
+        });
+        let upstream = Arc::new(QuicUpstream::new(
+            QuicMode::Doq,
+            "127.0.0.1:853".parse().unwrap(),
+            Arc::from("upstream.example"),
+        ));
+        upstream.set_proxy(Arc::clone(&proxy) as DnsProxy);
+
+        // Fill the entire driver queue while the handshake/open_socket stays parked.
+        let mut inflight = Vec::with_capacity(DRIVER_QUEUE_CAP);
+        for _ in 0..DRIVER_QUEUE_CAP {
+            let up = Arc::clone(&upstream);
+            inflight.push(tokio::spawn(async move { up.exchange(&[0, 1, 0, 0]).await }));
+        }
+        dial_rx.recv().await.unwrap();
+        // Wait until all queued tasks have claimed their permits and blocked on reply.
+        tokio::task::yield_now().await;
+        for _ in 0..16 {
+            let budget = {
+                let guard = upstream.driver.lock().await;
+                guard.as_ref().map(|d| d.queue_budget.available_permits())
+            };
+            if budget == Some(0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Next query must be rejected immediately rather than queuing unboundedly.
+        let overflow = upstream.exchange(&[0, 2, 0, 0]).await.unwrap_err();
+        assert!(
+            matches!(overflow, ClientError::Io(ref e) if e.kind() == io::ErrorKind::WouldBlock),
+            "expected WouldBlock when driver queue is full, got {overflow:?}"
+        );
+
+        // Cancel all parked callers and reset the stalled driver; new queries must succeed
+        // in entering the fresh driver without leaking permits.
+        for h in inflight {
+            h.abort();
+        }
+        upstream.mark_stale();
+        let next = tokio::spawn({
+            let up = Arc::clone(&upstream);
+            async move { up.exchange(&[0, 3, 0, 0]).await }
+        });
+        dial_rx.recv().await.unwrap();
+        next.abort();
     }
 }

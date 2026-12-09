@@ -712,6 +712,102 @@ async fn udp_replies_obey_mtu() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_netstack_construction_is_rejected_until_teardown() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+
+    assert!(matches!(NetStack::new(), Err(crate::Error::AlreadyActive)));
+    assert!(matches!(
+        NetStack::with_mtu(1400),
+        Err(crate::Error::AlreadyActive)
+    ));
+
+    drop((listener, udp));
+    let mut sink = stack.split().0;
+    sink.close().await.unwrap();
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (stack2, listener2, udp2) = NetStack::new().unwrap();
+    let mut done2 = stack2.core_done();
+    drop((listener2, udp2));
+    let mut sink2 = stack2.split().0;
+    sink2.close().await.unwrap();
+    timeout(STEP_TIMEOUT, done2.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_send_drops_packet_gracefully_when_pbuf_pool_exhausted() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    let (mut sink, mut egress) = stack.split();
+    let (tx, rx) = udp.split();
+
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    tx.cmd_tx()
+        .send(crate::core::Cmd::HoldRefPbufs(held_tx))
+        .unwrap();
+    let held = timeout(STEP_TIMEOUT, held_rx).await.unwrap().unwrap();
+    assert!(!held.is_empty());
+
+    let src = SocketAddr::new(SERVER.into(), SERVER_PORT);
+    let dst = SocketAddr::new(CLIENT.into(), 42000);
+    tx.send_to(b"dropped", &src, &dst).unwrap();
+
+    // Release on the core thread (FIFO after `UdpKick` so `drain_udp` ran while exhausted).
+    let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+    tx.cmd_tx()
+        .send(crate::core::Cmd::ReleaseRefPbufs(held, rel_tx))
+        .unwrap();
+    timeout(STEP_TIMEOUT, rel_rx).await.unwrap().unwrap();
+
+    // Pool is restored; subsequent UDP send succeeds normally.
+    tx.send_to(b"delivered", &src, &dst).unwrap();
+    check_udp_reply(&mut egress, false, 1500, b"delivered").await;
+
+    drop((listener, tx, rx));
+    sink.close().await.unwrap();
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_kick_coalesces_and_drains_burst() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, listener, udp) = NetStack::new().unwrap();
+    let mut done = stack.core_done();
+    let (mut sink, mut egress) = stack.split();
+    let (tx, rx) = udp.split();
+
+    let src = SocketAddr::new(SERVER.into(), SERVER_PORT);
+    let dst = SocketAddr::new(CLIENT.into(), 42000);
+    for i in 0..8u8 {
+        tx.send_to(&[i; 16], &src, &dst).unwrap();
+    }
+    assert!(tx.kick_pending().load(std::sync::atomic::Ordering::Acquire));
+
+    for i in 0..8u8 {
+        check_udp_reply(&mut egress, false, 1500, &[i; 16]).await;
+    }
+
+    drop((listener, tx, rx));
+    sink.close().await.unwrap();
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// TCP send segmentation derives from `netif.mtu` (`tcp_eff_send_mss_netif`
 /// clamps `TCP_MSS` at `mtu - 40` for IPv4): every frame a stream write
 /// emits must fit the generation's MTU. Duplicate/retransmitted segments

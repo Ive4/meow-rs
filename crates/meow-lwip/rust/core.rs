@@ -32,7 +32,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     os::raw,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -82,6 +85,13 @@ pub(crate) enum Cmd {
     /// aged pcb, not just TIME_WAIT — send only while no streams are live.
     #[cfg(test)]
     ExpireTimewait(tokio::sync::oneshot::Sender<()>),
+    /// (test only) Exhausts `MEMP_PBUF` with `PBUF_REF` allocations on the core
+    /// thread so `drain_udp` exercises `pbuf_alloc_reference == NULL`.
+    #[cfg(test)]
+    HoldRefPbufs(tokio::sync::oneshot::Sender<Vec<usize>>),
+    /// (test only) Frees `PBUF_REF` handles previously allocated by `HoldRefPbufs`.
+    #[cfg(test)]
+    ReleaseRefPbufs(Vec<usize>, tokio::sync::oneshot::Sender<()>),
     /// Handle-side bookkeeping for a freshly accepted stream (created inside
     /// `tcp_accept_cb`); FIFO order guarantees the core sees this before any
     /// other command for the same id.
@@ -446,6 +456,27 @@ pub(crate) struct UdpOut {
     pub dst: SocketAddr,
 }
 
+/// Process-wide lease enforcing the single-active-stack invariant across
+/// every caller of `NetStack` constructors.
+static ACTIVE_STACK: AtomicBool = AtomicBool::new(false);
+
+struct StackLease;
+
+impl StackLease {
+    fn acquire() -> crate::Result<Self> {
+        ACTIVE_STACK
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| crate::Error::AlreadyActive)
+    }
+}
+
+impl Drop for StackLease {
+    fn drop(&mut self) {
+        ACTIVE_STACK.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct LwipCore {
     streams: HashMap<StreamId, StreamState>,
     listener_pcb: usize,
@@ -454,12 +485,14 @@ pub(crate) struct LwipCore {
     /// Box'd `Sender<UdpPkt>` handed to `udp_recv` as arg.
     udp_arg: usize,
     udp_out_rx: Receiver<UdpOut>,
+    udp_kick_pending: Arc<AtomicBool>,
     output_ctx: usize,
     cmd_rx: UnboundedReceiver<Cmd>,
     /// Core keeps one sender so `cmd_rx` never reports closed while alive.
     _cmd_tx: UnboundedSender<Cmd>,
     ingress_rx: Receiver<Vec<u8>>,
     done_tx: watch::Sender<bool>,
+    lease: Option<StackLease>,
 }
 
 /// Bundle handed back to `NetStack::with_buffer_size` alongside the handles.
@@ -469,6 +502,7 @@ pub(crate) struct CoreParts {
     pub egress_rx: Receiver<Vec<u8>>,
     pub udp_in_rx: Receiver<super::udp::UdpPkt>,
     pub udp_out_tx: Sender<UdpOut>,
+    pub udp_kick_pending: Arc<AtomicBool>,
     pub udp_local_addr: SocketAddr,
     pub cmd_tx: UnboundedSender<Cmd>,
     pub ingress_tx: Sender<Vec<u8>>,
@@ -485,8 +519,11 @@ impl LwipCore {
         udp_buffer_size: usize,
         mtu: u16,
     ) -> Result<CoreParts, crate::Error> {
+        let lease = StackLease::acquire()?;
         use std::sync::Once;
         static LWIP_INIT: Once = Once::new();
+        // SAFETY: `lease` serializes the first initialization and guarantees
+        // no concurrent `LwipCore` exists in this process.
         LWIP_INIT.call_once(|| unsafe { lwip_init() });
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -495,18 +532,8 @@ impl LwipCore {
         let (accept_tx, accept_rx) = tokio::sync::mpsc::channel(ACCEPT_QUEUE_CAP);
         let (udp_in_tx, udp_in_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
         let (udp_out_tx, udp_out_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
+        let udp_kick_pending = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = watch::channel(false);
-
-        let output_ctx = Box::into_raw(Box::new(OutputCtx { egress_tx })) as usize;
-        unsafe {
-            (*netif_list).output = Some(output_ip4);
-            (*netif_list).output_ip6 = Some(output_ip6);
-            // Reset stale path-MTU state when a new TUN generation takes over.
-            nd6_cleanup_netif(netif_list);
-            (*netif_list).mtu = mtu;
-            (*netif_list).mtu6 = mtu;
-            OUTPUT_PTR.store(output_ctx, Ordering::Release);
-        }
 
         // TCP listener pcb.
         let (listener_pcb, listener_ctx) = unsafe {
@@ -514,6 +541,9 @@ impl LwipCore {
             let err = tcp_bind(tpcb, &ip_addr_any_type, 0);
             if err != err_enum_t_ERR_OK as err_t {
                 error!("bind TCP failed: {}", err);
+                if !tpcb.is_null() {
+                    tcp_abort(tpcb);
+                }
                 return Err(crate::Error::LwIP(err));
             }
             let mut reason: err_t = 0;
@@ -542,6 +572,14 @@ impl LwipCore {
             let err = udp_bind(pcb, &ip_addr_any_type, 0);
             if err != err_enum_t_ERR_OK as err_t {
                 error!("bind UDP failed: {}", err);
+                if !pcb.is_null() {
+                    udp_remove(pcb);
+                }
+                let lpcb = listener_pcb as *mut tcp_pcb;
+                tcp_arg(lpcb, std::ptr::null_mut());
+                tcp_accept(lpcb, None);
+                tcp_close(lpcb);
+                drop(Box::from_raw(listener_ctx as *mut ListenerCtx));
                 return Err(crate::Error::LwIP(err));
             }
             let arg = Box::into_raw(Box::new(udp_in_tx));
@@ -550,6 +588,18 @@ impl LwipCore {
             (pcb as usize, arg as usize, local)
         };
 
+        let output_ctx = Box::into_raw(Box::new(OutputCtx { egress_tx })) as usize;
+        // SAFETY: `lease` guarantees exclusive ownership of lwIP's global `netif_list`.
+        unsafe {
+            (*netif_list).output = Some(output_ip4);
+            (*netif_list).output_ip6 = Some(output_ip6);
+            // Reset stale path-MTU state when a new TUN generation takes over.
+            nd6_cleanup_netif(netif_list);
+            (*netif_list).mtu = mtu;
+            (*netif_list).mtu6 = mtu;
+            OUTPUT_PTR.store(output_ctx, Ordering::Release);
+        }
+
         let core = LwipCore {
             streams: HashMap::new(),
             listener_pcb,
@@ -557,11 +607,13 @@ impl LwipCore {
             udp_pcb,
             udp_arg,
             udp_out_rx,
+            udp_kick_pending: Arc::clone(&udp_kick_pending),
             output_ctx,
             cmd_rx,
             _cmd_tx: cmd_tx.clone(),
             ingress_rx,
             done_tx,
+            lease: Some(lease),
         };
 
         Ok(CoreParts {
@@ -570,6 +622,7 @@ impl LwipCore {
             egress_rx,
             udp_in_rx,
             udp_out_tx,
+            udp_kick_pending,
             udp_local_addr,
             cmd_tx,
             ingress_tx,
@@ -645,6 +698,36 @@ impl LwipCore {
                 for _ in 0..=2 * TCP_MSL / TCP_SLOW_INTERVAL {
                     unsafe {
                         tcp_slowtmr();
+                    }
+                }
+                let _ = done.send(());
+            }
+            #[cfg(test)]
+            Cmd::HoldRefPbufs(done) => {
+                static DUMMY: [u8; 1] = [0];
+                let mut held = Vec::new();
+                // SAFETY: executed on the single-owner core thread; `DUMMY` is `'static`.
+                unsafe {
+                    loop {
+                        let p = pbuf_alloc_reference(
+                            DUMMY.as_ptr() as *mut raw::c_void,
+                            1,
+                            pbuf_type_PBUF_REF,
+                        );
+                        if p.is_null() {
+                            break;
+                        }
+                        held.push(p as usize);
+                    }
+                }
+                let _ = done.send(held);
+            }
+            #[cfg(test)]
+            Cmd::ReleaseRefPbufs(held, done) => {
+                // SAFETY: pointers originated from `HoldRefPbufs` on this core thread.
+                unsafe {
+                    for p in held {
+                        pbuf_free(p as *mut pbuf);
                     }
                 }
                 let _ = done.send(());
@@ -832,18 +915,30 @@ impl LwipCore {
     }
 
     fn drain_udp(&mut self) {
+        // Clear the pending-kick latch with SeqCst before draining `udp_out_rx`
+        // so any concurrent `send_to` either sees `false` and sends a fresh
+        // `Cmd::UdpKick`, or its `try_send` is visible in this loop.
+        self.udp_kick_pending.store(false, Ordering::SeqCst);
         loop {
             match self.udp_out_rx.try_recv() {
                 Ok(pkt) => {
                     if self.udp_pcb == 0 {
                         continue;
                     }
+                    // SAFETY: `self.udp_pcb` is a live UDP PCB owned exclusively by this core.
                     unsafe {
                         let pbuf = pbuf_alloc_reference(
                             pkt.data.as_ptr() as *mut _,
                             pkt.data.len() as _,
                             pbuf_type_PBUF_REF,
                         );
+                        if pbuf.is_null() {
+                            warn!(
+                                "pbuf_alloc_reference failed (pool exhausted), dropping {} byte UDP packet",
+                                pkt.data.len()
+                            );
+                            continue;
+                        }
                         let src_ip = util::to_ip_addr_t(pkt.src.ip());
                         let dst_ip = util::to_ip_addr_t(pkt.dst.ip());
                         let err = udp_sendto(
@@ -909,6 +1004,9 @@ impl LwipCore {
             drop(Box::from_raw(self.output_ctx as *mut OutputCtx));
         }
         self.output_ctx = 0;
+        // Release the process-wide lease only after every pcb and global
+        // hook is cleared, before waking `core_done` waiters.
+        self.lease.take();
         let _ = self.done_tx.send(true);
     }
 }

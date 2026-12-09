@@ -19,6 +19,8 @@ pub enum Error {
     LwIP(i8),
     #[error("MTU {0} is below the IPv6 minimum 1280")]
     InvalidMtu(u16),
+    #[error("Another lwIP netstack generation is still active")]
+    AlreadyActive,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -123,6 +123,26 @@ impl UrlTestGroup {
             })
     }
 
+    fn record_fixed(&self, name: Option<&str>) {
+        // An unfix writes the empty sentinel so the stored pin stays
+        // suppressed for this generation even if the store write is
+        // fenced out; `""` on disk is the same cleared pin upstream
+        // persists.
+        let mut fixed = self.fixed.write();
+        *fixed = Some(name.map_or_else(SmolStr::default, SmolStr::from));
+        if let Some(store) = &self.store {
+            store.record(&self.name, name.unwrap_or(""));
+        }
+    }
+
+    async fn flush_store(&self) {
+        if let Some(store) = self.store.clone() {
+            if let Err(err) = tokio::task::spawn_blocking(move || store.flush()).await {
+                tracing::warn!(error = %err, "selector store: flush task failed");
+            }
+        }
+    }
+
     /// The pin in force: an explicit `force_set` pick or unfix sentinel,
     /// else the persisted pin — read lazily so a group always sees the
     /// map the backing serves (including a store pin written between the
@@ -525,7 +545,8 @@ impl ProxySelection for UrlTestGroup {
         if !self.contains_name(name) {
             return Err(MeowError::Proxy("proxy not exist".into()));
         }
-        self.force_set(Some(name));
+        self.record_fixed(Some(name));
+        self.flush_store().await;
         Ok(())
     }
 
@@ -538,20 +559,16 @@ impl ProxySelection for UrlTestGroup {
             &self.provider_slots,
             &member,
             &self.test_url,
-            || self.force_set(Some(name)),
+            || self.record_fixed(Some(name)),
         )?;
+        self.flush_store().await;
         Ok(changed)
     }
 
     fn force_set(&self, name: Option<&str>) {
-        // An unfix writes the empty sentinel so the stored pin stays
-        // suppressed for this generation even if the store write is
-        // fenced out; `""` on disk is the same cleared pin upstream
-        // persists.
-        let mut fixed = self.fixed.write();
-        *fixed = Some(name.map_or_else(SmolStr::default, SmolStr::from));
+        self.record_fixed(name);
         if let Some(store) = &self.store {
-            store.set(&self.name, name.unwrap_or(""));
+            store.flush();
         }
     }
 

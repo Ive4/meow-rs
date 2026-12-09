@@ -54,7 +54,11 @@ impl ProcessPatternRule {
         let axis = match rule_type {
             RuleType::ProcessNameRegex => ProcessAxis::Name,
             RuleType::ProcessPathRegex => ProcessAxis::Path,
-            _ => unreachable!("new_regex called for {rule_type}"),
+            _ => {
+                return Err(format!(
+                    "new_regex requires a process regex rule, got {rule_type}"
+                ))
+            }
         };
         if pattern.is_empty() {
             return Err(format!("{rule_type}: empty payload"));
@@ -85,7 +89,11 @@ impl ProcessPatternRule {
         let axis = match rule_type {
             RuleType::ProcessNameWildcard => ProcessAxis::Name,
             RuleType::ProcessPathWildcard => ProcessAxis::Path,
-            _ => unreachable!("new_glob called for {rule_type}"),
+            _ => {
+                return Err(format!(
+                    "new_glob requires a process wildcard rule, got {rule_type}"
+                ))
+            }
         };
         if glob.is_empty() {
             return Err(format!("{rule_type}: empty payload"));

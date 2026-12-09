@@ -23,7 +23,7 @@ fn run() -> Result<()> {
     }
     let mut arguments = std::env::args().skip(2);
     let mode = arguments.next();
-    flclash::runtime().block_on(async {
+    flclash::try_runtime()?.block_on(async {
         let (core, connection) = match mode.as_deref() {
             Some("--validate-rewrite") => {
                 (Core::new_rewrite_validator(), ipc::connect(&address).await?)

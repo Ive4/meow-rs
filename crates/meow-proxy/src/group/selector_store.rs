@@ -16,12 +16,14 @@ use tracing::warn;
 pub struct SelectorStore {
     path: PathBuf,
     map: Mutex<HashMap<String, String>>,
-    /// Serializes the disk half of `set()` — see its comment (issue #621).
+    /// Serializes the disk half of `flush()` and epoch bumps (issue #621).
     write_lock: Mutex<()>,
-    /// A past `write_atomic` failed — the file is behind the map. The
-    /// early-return in `set()` must not skip the retry when the value is
-    /// unchanged (issue #621 review).
-    dirty: std::sync::atomic::AtomicBool,
+    /// Monotonic counter incremented on every in-memory `record()` change.
+    write_seq: AtomicU64,
+    /// Last `write_seq` durably persisted to disk; any failure leaves
+    /// `flushed_seq < write_seq` so retries never skip an unchanged value
+    /// (issue #621 review).
+    flushed_seq: AtomicU64,
 }
 
 impl SelectorStore {
@@ -38,7 +40,8 @@ impl SelectorStore {
             map: Mutex::new(Self::load_map(&path)),
             path,
             write_lock: Mutex::new(()),
-            dirty: AtomicBool::new(false),
+            write_seq: AtomicU64::new(0),
+            flushed_seq: AtomicU64::new(0),
         })
     }
 
@@ -73,54 +76,79 @@ impl SelectorStore {
         let snapshot = from.map.lock().clone();
         let _write = self.write_lock.lock();
         *self.map.lock() = snapshot;
-        self.dirty.store(false, Ordering::Relaxed);
+        let seq = self.write_seq.load(Ordering::Acquire);
+        self.flushed_seq.store(seq, Ordering::Release);
     }
 
     pub fn get(&self, group: &str) -> Option<String> {
         self.map.lock().get(group).cloned()
     }
 
+    /// Record an in-memory selection change without acquiring `write_lock` or
+    /// performing disk I/O. Returns `true` if a disk flush is needed.
+    pub fn record(&self, group: &str, selected: &str) -> bool {
+        let mut g = self.map.lock();
+        if g.get(group).is_some_and(|v| v == selected)
+            && self.flushed_seq.load(Ordering::Acquire) == self.write_seq.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        g.insert(group.to_string(), selected.to_string());
+        self.write_seq.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    fn record_if_epoch(
+        &self,
+        group: &str,
+        selected: &str,
+        epochs: &AtomicU64,
+        expected_epoch: u64,
+    ) -> bool {
+        let mut g = self.map.lock();
+        if epochs.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        if g.get(group).is_some_and(|v| v == selected)
+            && self.flushed_seq.load(Ordering::Acquire) == self.write_seq.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        g.insert(group.to_string(), selected.to_string());
+        self.write_seq.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Flush pending in-memory changes atomically to disk under `write_lock`.
+    pub fn flush(&self) {
+        let _write = self.write_lock.lock();
+        self.flush_locked();
+    }
+
+    fn flush_locked(&self) {
+        let (target_seq, snapshot) = {
+            let g = self.map.lock();
+            let seq = self.write_seq.load(Ordering::Acquire);
+            if seq == self.flushed_seq.load(Ordering::Acquire) {
+                return;
+            }
+            (seq, g.clone())
+        };
+        match write_atomic(&self.path, &snapshot) {
+            Ok(()) => self.flushed_seq.store(target_seq, Ordering::Release),
+            Err(e) => {
+                warn!(path = %self.path.display(), error = %e,
+                    "selector store: persist failed");
+            }
+        }
+    }
+
     /// Update the in-memory map and flush the whole file atomically. IO
     /// errors only warn — losing the persistence side-channel must never
     /// fail the user's selection.
     pub fn set(&self, group: &str, selected: &str) {
-        let _write = self.write_lock.lock();
-        self.set_locked(group, selected);
-    }
-
-    /// The body of [`Self::set`] with the write serialization already held —
-    /// [`SelectorWriter::set`] takes the same lock to check its epoch, so a
-    /// fenced writer's check and the flush it gates share one critical
-    /// section.
-    fn set_locked(&self, group: &str, selected: &str) {
-        use Ordering::Relaxed;
-        {
-            let mut g = self.map.lock();
-            if g.get(group).is_some_and(|v| v == selected) && !self.dirty.load(Relaxed) {
-                return;
-            }
-            g.insert(group.to_string(), selected.to_string());
-            self.dirty.store(true, Relaxed);
-        }
-        // Serialize writers and take the snapshot *inside* the write lock:
-        // the rename that lands last then always carries the newest
-        // committed map — without this, a slow writer holding an older
-        // snapshot could publish it after a newer writer, leaving the
-        // persisted choice behind the last in-memory one (issue #621).
-        let snapshot = self.map.lock().clone();
-        match write_atomic(&self.path, &snapshot) {
-            Ok(()) => self.dirty.store(false, Relaxed),
-            // Re-assert dirty on failure *inside* the write lock: a
-            // concurrent `set` may have committed a newer map + flag while
-            // we wrote, and a successful sibling's `store(false)` can land
-            // between that commit and this failed write — without the
-            // re-store, a same-value retry would early-return forever and
-            // the disk would stay stale (issue #621 review).
-            Err(e) => {
-                self.dirty.store(true, Relaxed);
-                warn!(path = %self.path.display(), error = %e,
-                    "selector store: persist failed");
-            }
+        if self.record(group, selected) {
+            self.flush();
         }
     }
 }
@@ -156,12 +184,26 @@ impl SelectorWriter {
         self.store.get(group)
     }
 
-    pub fn set(&self, group: &str, selected: &str) {
+    /// Record an in-memory selection change if this writer's epoch is still
+    /// live. Never takes `write_lock` or performs disk I/O.
+    pub fn record(&self, group: &str, selected: &str) -> bool {
+        self.store
+            .record_if_epoch(group, selected, &self.epochs, self.epoch)
+    }
+
+    /// Flush pending changes to disk if this writer's epoch is still live.
+    pub fn flush(&self) {
         let _write = self.store.write_lock.lock();
         if self.epochs.load(Ordering::Acquire) != self.epoch {
             return;
         }
-        self.store.set_locked(group, selected);
+        self.store.flush_locked();
+    }
+
+    pub fn set(&self, group: &str, selected: &str) {
+        if self.record(group, selected) {
+            self.flush();
+        }
     }
 }
 
@@ -387,6 +429,7 @@ impl SelectionBacking {
             }
         }
         let _write = guard.as_ref().map(|store| store.write_lock.lock());
+        let _map = guard.as_ref().map(|store| store.map.lock());
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -819,5 +862,25 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap())
                 .expect("dirty flag must force a rewrite despite an unchanged value");
         assert_eq!(on_disk.get("g").map(String::as_str), Some("node-a"));
+    }
+
+    #[test]
+    fn record_during_inflight_flush_retains_newer_disk_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sel.json");
+        let s = SelectorStore::open(path.clone());
+        assert!(s.record("g", "node-a"));
+
+        // Hold `write_lock` while a second `record()` lands, simulating a
+        // newer selection arriving during an in-flight `write_atomic`.
+        let _write = s.write_lock.lock();
+        s.flush_locked();
+        assert!(s.record("g", "node-b"));
+        drop(_write);
+
+        s.flush();
+        let on_disk: HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.get("g").map(String::as_str), Some("node-b"));
     }
 }

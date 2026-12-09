@@ -121,6 +121,23 @@ impl FallbackGroup {
         None
     }
 
+    fn record_fixed(&self, name: Option<&str>) {
+        let mut fixed = self.fixed.write();
+        // Keep the saved pin suppressed even if this writer lost its epoch.
+        *fixed = Some(Arc::from(name.unwrap_or("")));
+        if let Some(store) = &self.store {
+            store.record(&self.name, name.unwrap_or(""));
+        }
+    }
+
+    async fn flush_store(&self) {
+        if let Some(store) = self.store.clone() {
+            if let Err(err) = tokio::task::spawn_blocking(move || store.flush()).await {
+                tracing::warn!(error = %err, "selector store: flush task failed");
+            }
+        }
+    }
+
     fn first_alive(&self) -> Option<Arc<dyn Proxy>> {
         self.active_member(true)
     }
@@ -416,7 +433,8 @@ impl ProxySelection for FallbackGroup {
         let proxy = self
             .find_member(name)
             .ok_or_else(|| MeowError::Proxy("proxy not exist".into()))?;
-        self.force_set(Some(name));
+        self.record_fixed(Some(name));
+        self.flush_store().await;
         self.probe_unavailable_member(&proxy).await;
         Ok(())
     }
@@ -433,17 +451,16 @@ impl ProxySelection for FallbackGroup {
             &self.provider_slots,
             &member,
             &self.test_url,
-            || self.force_set(Some(name)),
+            || self.record_fixed(Some(name)),
         )?;
+        self.flush_store().await;
         Ok(changed)
     }
 
     fn force_set(&self, name: Option<&str>) {
-        let mut fixed = self.fixed.write();
-        // Keep the saved pin suppressed even if this writer lost its epoch.
-        *fixed = Some(Arc::from(name.unwrap_or("")));
+        self.record_fixed(name);
         if let Some(store) = &self.store {
-            store.set(&self.name, name.unwrap_or(""));
+            store.flush();
         }
     }
 

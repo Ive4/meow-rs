@@ -99,17 +99,16 @@ fn compile_lwip() {
     }
     build.debug(true);
     build.compile("liblwip.a");
-
-    // `sys_win_rand` (old-src/custom/sys_arch.c) calls BCryptGenRandom, which
-    // lives in bcrypt.lib. Without this the MSVC link fails with
-    // `LNK2019: unresolved external symbol BCryptGenRandom`.
-    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
-        println!("cargo:rustc-link-lib=bcrypt");
-    }
 }
 
 fn generate_lwip_bindings() {
     println!("cargo:rustc-link-lib=lwip");
+    // `sys_win_rand` (old-src/custom/sys_arch.c) calls BCryptGenRandom, which
+    // lives in bcrypt.lib. Emit after `lwip` so GNU ld resolves static archive
+    // references, while MSVC continues to resolve regardless of order.
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
+        println!("cargo:rustc-link-lib=bcrypt");
+    }
     // println!("cargo:rerun-if-changed=old-src/custom/wrapper.h");
     println!("cargo:include=old-src/include");
 

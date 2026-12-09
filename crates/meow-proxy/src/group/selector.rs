@@ -108,10 +108,18 @@ impl SelectorGroup {
         }
     }
 
-    fn save_selected(&self, selected: &mut Option<SmolStr>, name: &str) {
+    fn record_selected(&self, selected: &mut Option<SmolStr>, name: &str) {
         *selected = Some(SmolStr::from(name));
         if let Some(store) = &self.store {
-            store.set(&self.name, name);
+            store.record(&self.name, name);
+        }
+    }
+
+    async fn flush_store(&self) {
+        if let Some(store) = self.store.clone() {
+            if let Err(err) = tokio::task::spawn_blocking(move || store.flush()).await {
+                tracing::warn!(error = %err, "selector store: flush task failed");
+            }
         }
     }
 
@@ -325,7 +333,12 @@ impl Proxy for SelectorGroup {
 #[async_trait]
 impl ProxySelection for SelectorGroup {
     async fn set(&self, name: &str) -> Result<()> {
-        if self.select(name) {
+        if self.contains_name(name) {
+            {
+                let mut selected = self.selected.write();
+                self.record_selected(&mut selected, name);
+            }
+            self.flush_store().await;
             Ok(())
         } else {
             Err(MeowError::Proxy("proxy not exist".into()))
@@ -333,17 +346,21 @@ impl ProxySelection for SelectorGroup {
     }
 
     async fn set_verified(&self, name: &str) -> std::result::Result<bool, VerifiedSelectionError> {
-        let members = LockedMembers::read(&self.static_proxies, &self.provider_slots);
-        let member = members.find(name)?;
-        let mut selected = self.selected.write();
-        let before = selected
-            .clone()
-            .or_else(|| self.stored_selection())
-            .as_deref()
-            .and_then(|name| members.iter().find(|member| member.name() == name))
-            .or_else(|| members.iter().next());
-        let changed = before.is_none_or(|before| !Arc::ptr_eq(before, member));
-        self.save_selected(&mut selected, name);
+        let changed = {
+            let members = LockedMembers::read(&self.static_proxies, &self.provider_slots);
+            let member = members.find(name)?;
+            let mut selected = self.selected.write();
+            let before = selected
+                .clone()
+                .or_else(|| self.stored_selection())
+                .as_deref()
+                .and_then(|name| members.iter().find(|member| member.name() == name))
+                .or_else(|| members.iter().next());
+            let changed = before.is_none_or(|before| !Arc::ptr_eq(before, member));
+            self.record_selected(&mut selected, name);
+            changed
+        };
+        self.flush_store().await;
         Ok(changed)
     }
 
@@ -353,7 +370,13 @@ impl ProxySelection for SelectorGroup {
         // selection has no sensible routing target. Automatic groups (UrlTest,
         // Fallback) handle None by reverting to auto mode.
         if let Some(name) = name {
-            self.save_selected(&mut self.selected.write(), name);
+            {
+                let mut selected = self.selected.write();
+                self.record_selected(&mut selected, name);
+            }
+            if let Some(store) = &self.store {
+                store.flush();
+            }
         }
     }
 

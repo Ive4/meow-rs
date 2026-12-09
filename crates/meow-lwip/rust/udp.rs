@@ -1,4 +1,12 @@
-use std::{io, net::SocketAddr, pin::Pin};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
@@ -17,6 +25,7 @@ pub struct UdpSocket {
     in_rx: Receiver<UdpPkt>,
     out_tx: Sender<UdpOut>,
     cmd_tx: UnboundedSender<Cmd>,
+    udp_kick_pending: Arc<AtomicBool>,
 }
 
 impl UdpSocket {
@@ -25,12 +34,14 @@ impl UdpSocket {
         in_rx: Receiver<UdpPkt>,
         out_tx: Sender<UdpOut>,
         cmd_tx: UnboundedSender<Cmd>,
+        udp_kick_pending: Arc<AtomicBool>,
     ) -> Box<Self> {
         Box::new(UdpSocket {
             local_addr,
             in_rx,
             out_tx,
             cmd_tx,
+            udp_kick_pending,
         })
     }
 
@@ -39,6 +50,7 @@ impl UdpSocket {
             SendHalf {
                 out_tx: self.out_tx.clone(),
                 cmd_tx: self.cmd_tx.clone(),
+                udp_kick_pending: Arc::clone(&self.udp_kick_pending),
             },
             RecvHalf { socket: self },
         )
@@ -66,9 +78,19 @@ impl Stream for UdpSocket {
 pub struct SendHalf {
     out_tx: Sender<UdpOut>,
     cmd_tx: UnboundedSender<Cmd>,
+    udp_kick_pending: Arc<AtomicBool>,
 }
 
 impl SendHalf {
+    #[cfg(test)]
+    pub(crate) fn cmd_tx(&self) -> &UnboundedSender<Cmd> {
+        &self.cmd_tx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kick_pending(&self) -> &AtomicBool {
+        &self.udp_kick_pending
+    }
     /// Queue a datagram for the core to `udp_sendto`. Fire-and-forget like a
     /// real UDP socket; a saturated queue drops the datagram and reports it,
     /// preserving the caller-side "datagram dropped" diagnostic signal the
@@ -86,7 +108,11 @@ impl SendHalf {
         };
         match self.out_tx.try_send(pkt) {
             Ok(()) => {
-                let _ = self.cmd_tx.send(Cmd::UdpKick);
+                if !self.udp_kick_pending.swap(true, Ordering::SeqCst)
+                    && self.cmd_tx.send(Cmd::UdpKick).is_err()
+                {
+                    self.udp_kick_pending.store(false, Ordering::Release);
+                }
                 Ok(())
             }
             Err(TrySendError::Full(_)) => Err(io::Error::new(

@@ -274,7 +274,10 @@ impl CryptoPool {
     /// nothing — `run`/`run_tx` then always take the serial path,
     /// which is also what keeps a single-core or `new(1)` test from
     /// paying a dead thread.
-    pub fn new(workers: usize) -> Self {
+    ///
+    /// Returns an error if spawning any worker thread fails (already-spawned
+    /// workers exit cleanly when the partial `senders` drop).
+    pub fn try_new(workers: usize) -> std::io::Result<Self> {
         let mut senders = Vec::new();
         let mut receivers = Vec::new();
         if workers > 1 {
@@ -301,16 +304,29 @@ impl CryptoPool {
                                 return;
                             }
                         }
-                    })
-                    .expect("wg-crypto worker spawn");
+                    })?;
                 senders.push(job_tx);
                 receivers.push(done_rx);
             }
         }
-        Self {
+        Ok(Self {
             senders,
             inner: Mutex::new(receivers),
-        }
+        })
+    }
+
+    /// Construct a pool with `workers` resident threads, falling back to
+    /// inline serial execution if the host refuses thread creation.
+    pub fn new(workers: usize) -> Self {
+        Self::try_new(workers).unwrap_or_else(|err| {
+            tracing::warn!(
+                "wg-crypto worker spawn failed ({err}); falling back to inline serial crypto"
+            );
+            Self {
+                senders: Vec::new(),
+                inner: Mutex::new(Vec::new()),
+            }
+        })
     }
 
     /// `min(cores - 1, 4)`, floor 1 — see the module docs for the

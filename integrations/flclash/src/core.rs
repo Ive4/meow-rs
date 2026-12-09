@@ -1087,6 +1087,11 @@ impl Core {
         self.publish_route(&mut self.route.lock(), RouteUpdate::Listener(false));
     }
 
+    pub(crate) async fn invalidate_current_engine(&self) {
+        let mut state = self.state.lock().await;
+        self.invalidate_engine(&mut state).await;
+    }
+
     async fn rewrite_snapshot(&self) -> Value {
         let state = self.state.lock().await;
         let engine = self.engine.read().clone();

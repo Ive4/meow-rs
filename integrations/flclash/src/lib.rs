@@ -29,14 +29,33 @@ pub mod tun_routes;
 
 use std::sync::{Arc, OnceLock};
 
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static RUNTIME_INIT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub fn try_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let _guard = RUNTIME_INIT.lock();
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| anyhow::anyhow!("Core runtime initialization failed: {err}"))?;
+    let _ = RUNTIME.set(rt);
+    RUNTIME
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("Core runtime initialization missing"))
+}
+
 pub fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("Core runtime")
-    })
+    #[allow(
+        clippy::expect_used,
+        reason = "legacy FFI wrappers inside catch_unwind retain the infallible signature"
+    )]
+    try_runtime().expect("Core runtime")
 }
 
 pub fn shared_core() -> Arc<core::Core> {

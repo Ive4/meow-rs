@@ -360,7 +360,7 @@ impl WgActor {
         // (9 KiB on macOS) drops the tail of every burst on ENOBUFS.
         enlarge_send_buffer(&endpoint);
         let bound_port = endpoint.local_addr()?.port();
-        let endpoint = BridgedEndpoint::unconnected(endpoint);
+        let endpoint = BridgedEndpoint::unconnected(endpoint)?;
 
         // AnyIP needs a route resolving to an interface-owned address —
         // both the v4 and v6 defaults point at the interface's own IPs,

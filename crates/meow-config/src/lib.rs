@@ -6428,8 +6428,9 @@ fn load_mmdb_mmap(
     kind: &str,
     trigger: &str,
 ) -> Result<maxminddb::Reader<maxminddb::Mmap>, anyhow::Error> {
-    // Safety: the file is read-only and not modified during the reader's
-    // lifetime (dropped before the function returns to the caller).
+    // SAFETY: the file is opened read-only for the brief index-building window
+    // and dropped before returning; built-in geodata updates swap files via
+    // atomic `rename` rather than truncating/overwriting in place.
     let reader = unsafe { maxminddb::Reader::open_mmap(path) }.map_err(|e| {
         anyhow::anyhow!(
             "Failed to load {} database at {}\n  required by rule: {}\n  underlying error: {}",

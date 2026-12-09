@@ -853,28 +853,40 @@ struct WakeFd(std::os::fd::RawFd);
 impl WakeFd {
     /// `(write end, read end)` — write lives in `RxStop`, read is
     /// handed to the thread (which owns and closes it on exit).
-    fn pair() -> (Arc<Self>, std::os::fd::RawFd) {
+    fn pair() -> io::Result<(Arc<Self>, std::os::fd::RawFd)> {
         let mut fds = [0i32; 2];
+        // SAFETY: `fds` points to a valid two-element buffer for `socketpair`.
         let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
-        assert!(rc == 0, "wg-rx wake socketpair");
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let write_fd = Self(fds[1]);
         #[cfg(target_os = "macos")]
         {
             // Darwin honors `MSG_NOSIGNAL` per-send; `SO_NOSIGPIPE`
             // on the write end is the platform's canonical knob —
             // belt-and-suspenders so no call-site flag is load-bearing.
             let on: i32 = 1;
+            // SAFETY: `write_fd.0` is a valid AF_UNIX socket descriptor and `on` is a `c_int`.
             let rc = unsafe {
                 libc::setsockopt(
-                    fds[1],
+                    write_fd.0,
                     libc::SOL_SOCKET,
                     libc::SO_NOSIGPIPE,
                     &on as *const _ as *const libc::c_void,
                     std::mem::size_of_val(&on) as libc::socklen_t,
                 )
             };
-            assert!(rc == 0, "SO_NOSIGPIPE on wg-rx wake socket");
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: `fds[0]` was just created by `socketpair` and has no owner yet.
+                unsafe {
+                    libc::close(fds[0]);
+                }
+                return Err(err);
+            }
         }
-        (Arc::new(Self(fds[1])), fds[0])
+        Ok((Arc::new(write_fd), fds[0]))
     }
 }
 
@@ -1322,26 +1334,26 @@ impl BridgedEndpoint {
     /// `peer` stamps the source reported for every received datagram —
     /// `recv_batch` discards kernel names, and a connected socket can
     /// only have received from that peer anyway.
-    pub fn connected(socket: tokio::net::UdpSocket, peer: SocketAddr) -> Self {
+    pub fn connected(socket: tokio::net::UdpSocket, peer: SocketAddr) -> io::Result<Self> {
         Self::spawn(BatchEndpoint::connected(socket), Some(peer))
     }
 
     /// Bridge an unconnected socket (the inbound listener): every
     /// datagram's real source rides the RX channel for peer demux.
-    pub fn unconnected(socket: tokio::net::UdpSocket) -> Self {
+    pub fn unconnected(socket: tokio::net::UdpSocket) -> io::Result<Self> {
         Self::spawn(BatchEndpoint::unconnected(socket), None)
     }
 
     /// Build the channel pair and spawn both bridge tasks. Must be
     /// called from a tokio runtime context — same contract as
     /// [`ProxyEndpoint::new`].
-    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>) -> Self {
+    fn spawn(ep: BatchEndpoint, peer: Option<SocketAddr>) -> io::Result<Self> {
         let ep = Arc::new(ep);
         let (wire_tx, wire_rx) = mpsc::channel(BRIDGE_RX_QUEUE);
         let (pump_tx, pump_rx) = mpsc::channel(PROXY_ENDPOINT_QUEUE);
         let shutdown_tx = Arc::new(Notify::new());
 
-        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx);
+        let (rx_join, shutdown_rx) = Self::spawn_rx(&ep, peer, wire_tx)?;
 
         let tx_task = tokio::spawn({
             let ep = Arc::clone(&ep);
@@ -1409,7 +1421,7 @@ impl BridgedEndpoint {
             }
         });
 
-        Self {
+        Ok(Self {
             rx: wire_rx,
             tx: pump_tx,
             peer,
@@ -1417,7 +1429,7 @@ impl BridgedEndpoint {
             shutdown_tx,
             endpoint: ep,
             _bridge: (Some(rx_join), tx_task),
-        }
+        })
     }
 
     /// RX leg, dedicated-thread variant — everywhere `libc` is a
@@ -1437,15 +1449,15 @@ impl BridgedEndpoint {
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
-    ) -> (RxJoin, RxStop) {
+    ) -> io::Result<(RxJoin, RxStop)> {
         // The wake socketpair lets `stop()` interrupt `poll`
         // immediately — `Drop` joins the thread and teardown cannot
         // return while the socket fd is still owned (the
         // `listener_shutdown_drain` port-rebind contract).
-        let (wake_w, wake_r) = WakeFd::pair();
+        let (wake_w, wake_r) = WakeFd::pair()?;
         let stop = RxStop::with_wake(wake_w);
         let shutdown = stop.clone();
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name("wg-rx-bridge".into())
             .spawn({
                 let ep = Arc::clone(ep);
@@ -1549,13 +1561,22 @@ impl BridgedEndpoint {
                     // Thread owns the read end — closing it here means
                     // a later `stop()` write is `EPIPE` (harmless with
                     // `MSG_NOSIGNAL`), never a stale-fd poll.
+                    // SAFETY: `wake_r` is owned exclusively by this thread.
                     unsafe {
                         libc::close(wake_r);
                     }
                 }
-            })
-            .expect("spawn wg-rx-bridge");
-        (RxJoin::Os(join), stop)
+            }) {
+            Ok(join) => join,
+            Err(err) => {
+                // SAFETY: `spawn` failed, so no worker thread took ownership of `wake_r`.
+                unsafe {
+                    libc::close(wake_r);
+                }
+                return Err(err);
+            }
+        };
+        Ok((RxJoin::Os(join), stop))
     }
 
     /// UDP receive errors that reflect peer/ICMP reachability noise rather than a
@@ -1586,11 +1607,15 @@ impl BridgedEndpoint {
     /// so the channel-full backpressure edge is unchanged — this is a
     /// carryover, not a regression.
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "matches the fallible Unix spawn_rx signature"
+    )]
     fn spawn_rx(
         ep: &Arc<BatchEndpoint>,
         peer: Option<SocketAddr>,
         wire_tx: mpsc::Sender<(SocketAddr, Bytes)>,
-    ) -> (RxJoin, RxStop) {
+    ) -> io::Result<(RxJoin, RxStop)> {
         let stop = RxStop::new();
         let shutdown = stop.clone();
         let task = tokio::spawn({
@@ -1700,7 +1725,7 @@ impl BridgedEndpoint {
                 }
             }
         });
-        (RxJoin::Tokio(task), stop)
+        Ok((RxJoin::Tokio(task), stop))
     }
 
     /// See [`BatchEndpoint::try_recv`]: channel `Empty` maps to
@@ -2976,7 +3001,10 @@ mod tests {
         // headroom or a burst past `RX_WAKE_CAP` lands-or-drops on the
         // runner's ambient `rmem` tuning, not on bridge semantics.
         enlarge_recv_buffer(&sock);
-        (BridgedEndpoint::connected(sock, peer), receiver)
+        (
+            BridgedEndpoint::connected(sock, peer).expect("connected bridge"),
+            receiver,
+        )
     }
 
     /// Read `expected` datagrams off a peer socket the bridge sends
@@ -3063,7 +3091,7 @@ mod tests {
         let ep_sock = std_sock();
         let ep_addr = ep_sock.local_addr().expect("addr");
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let mut ep = BridgedEndpoint::unconnected(sock);
+        let mut ep = BridgedEndpoint::unconnected(sock).expect("unconnected bridge");
 
         let a = std_sock();
         let a_addr = a.local_addr().expect("a addr");
@@ -3098,7 +3126,7 @@ mod tests {
     async fn bridged_unconnected_send_to_routes_per_peer() {
         let ep_sock = std_sock();
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let ep = BridgedEndpoint::unconnected(sock);
+        let ep = BridgedEndpoint::unconnected(sock).expect("unconnected bridge");
 
         let a = std_sock();
         let a_addr = a.local_addr().expect("a addr");
@@ -3118,7 +3146,7 @@ mod tests {
     async fn bridged_unconnected_try_send_is_not_connected() {
         let ep_sock = std_sock();
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let ep = BridgedEndpoint::unconnected(sock);
+        let ep = BridgedEndpoint::unconnected(sock).expect("unconnected bridge");
         let err = ep.try_send(b"nowhere").expect_err("unconnected try_send");
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
     }

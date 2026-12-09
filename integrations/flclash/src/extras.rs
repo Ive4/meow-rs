@@ -1031,7 +1031,11 @@ pub async fn preflight_providers(core: &Core, document: &Value) -> protocol::Res
                 continue;
             }
             let path = provider_path(core, mapping, name)?;
-            let bytes = match std::fs::read(&path) {
+            let path_for_read = path.clone();
+            let read_res = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
+                .await
+                .map_err(anyhow::Error::from)?;
+            let bytes = match read_res {
                 Ok(bytes) => bytes,
                 Err(error) if mapping["type"] == "file" => {
                     return Err(provider_error("provider_update_error", name, error));
@@ -1041,7 +1045,12 @@ pub async fn preflight_providers(core: &Core, document: &Value) -> protocol::Res
                     let bytes = download(core, url, mapping["proxy"].as_str()).await?;
                     validate_provider_payload(mapping, &bytes, rule)
                         .map_err(|error| provider_error("provider_update_error", name, error))?;
-                    profile::StagedFile::bytes(&path, &bytes)?.commit()?;
+                    let path_for_write = path;
+                    tokio::task::spawn_blocking(move || {
+                        profile::StagedFile::bytes(&path_for_write, &bytes)?.commit()
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)??;
                     continue;
                 }
             };
@@ -1664,9 +1673,14 @@ pub async fn clear_effect(core: &Core, arguments: &Value) -> protocol::Result<()
     }
     let target = home.join("profiles").join("providers").join(id.to_string());
     contained(&home, &target)?;
-    if target.exists() {
-        std::fs::remove_dir_all(&target).map_err(anyhow::Error::from)?;
-    }
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        if target.exists() {
+            std::fs::remove_dir_all(&target)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(())
 }
 
@@ -1996,14 +2010,35 @@ pub async fn geo(core: &Core, arguments: &Value) -> protocol::Result<Value> {
         } else {
             maxminddb::Reader::from_source(bytes.clone()).map_err(anyhow::Error::from)?;
         }
-        let old = std::fs::read(&path).ok();
-        profile::StagedFile::bytes(&path, &bytes)?.commit()?;
+        let path_for_read = path.clone();
+        let old = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<u8>>> {
+            let old = match std::fs::read(&path_for_read) {
+                Ok(existing) => Some(existing),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            profile::StagedFile::bytes(&path_for_read, &bytes)?.commit()?;
+            Ok(old)
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
         if let Err(error) = core.rebuild_current().await {
-            if let Some(old) = old {
-                let _ =
-                    profile::StagedFile::bytes(&path, &old).and_then(profile::StagedFile::commit);
-            } else {
-                let _ = std::fs::remove_file(&path);
+            let path_for_restore = path;
+            let restore = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                match old {
+                    Some(old) => profile::StagedFile::bytes(&path_for_restore, &old)?.commit(),
+                    None => std::fs::remove_file(&path_for_restore).map_err(anyhow::Error::from),
+                }
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|res| res);
+            if let Err(restore) = restore {
+                core.invalidate_current_engine().await;
+                return Err(MethodError::new(
+                    "geodata_rollback_failed",
+                    format!("{}; restore geodata: {restore:#}", error.message),
+                ));
             }
             return Err(error);
         }
