@@ -1,6 +1,5 @@
 use crate::relay::{
-    copy_bidirectional_buf_tracked_wg, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
-    RELAY_BUF_SIZE,
+    proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions, RELAY_BUF_SIZE,
 };
 use crate::statistics::{chrono_now, ConnCounters, ConnectionInfo, Statistics};
 use crate::tunnel::{MatchedRule, ResolvedTarget, RoutingView, TunnelInner, UsingProxy};
@@ -370,6 +369,25 @@ pub async fn handle_tcp(
     route_inbound_tcp(tunnel, &mut conn, metadata, &prefix).await;
 }
 
+/// [`handle_tcp`] for an inbound that hands over a concrete netstack stream
+/// (such as desktop TUN's `lwip::TcpStream`) plus an already-buffered
+/// `prefix`. Runs [`crate::sniff::sniff_unnamed_with_prefix`] so stale or
+/// unmapped FakeIP flows still recover their hostname even when the listener
+/// sniffer is disabled, then routes directly on the concrete stream without
+/// per-flow `Box`/`Mutex` wrapping (ADR-0008).
+#[doc(hidden)]
+pub async fn handle_tcp_stream<C>(
+    tunnel: &TunnelInner,
+    conn: &mut C,
+    mut metadata: Metadata,
+    prefix: &mut Vec<u8>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    crate::sniff::sniff_unnamed_with_prefix(tunnel, conn, &mut metadata, prefix).await;
+    route_inbound_tcp(tunnel, conn, metadata, prefix).await;
+}
+
 /// [`handle_tcp`] for an inbound that hands over a kernel socket with a
 /// known original destination (the TUN's system stack). The
 /// name sniff peeks instead of reading, so no prefix is replayed and a
@@ -434,9 +452,9 @@ pub async fn handle_tcp_socket(
 /// into it too.
 ///
 /// A bare `TcpStream` inbound relayed to a DIRECT remote is spliced in the
-/// kernel on Linux and Android (see [`copy_bidirectional_buf_tracked_splice`]).
+/// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
 ///
-/// [`copy_bidirectional_buf_tracked_splice`]: crate::copy_bidirectional_buf_tracked_splice
+/// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
 #[doc(hidden)]
 pub async fn route_inbound_tcp<C>(
     inner: &TunnelInner,
@@ -658,26 +676,27 @@ where
                             .stats
                             .record_upload(&up, prefix.len() as meow_common::atomic::Int);
                     }
-                    match copy_bidirectional_buf_tracked_wg(
-                        conn,
-                        &mut *remote,
-                        &mut buf_up,
-                        &mut buf_dn,
-                        (inbound_tcp_view, proxy_conn_tcp_view),
-                        (inbound_write_bytes_view, proxy_conn_write_bytes_view),
-                        |n| {
-                            inner
-                                .stats
-                                .record_upload(&up, n as meow_common::atomic::Int);
-                        },
-                        |n| {
-                            inner
-                                .stats
-                                .record_download(&dn, n as meow_common::atomic::Int);
-                        },
-                        inner.tcp_idle_timeout(),
-                    )
-                    .await
+                    match RelayOptions::new()
+                        .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
+                        .with_write_bytes_views(
+                            inbound_write_bytes_view,
+                            proxy_conn_write_bytes_view,
+                        )
+                        .with_callbacks(
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_upload(&up, n as meow_common::atomic::Int);
+                            },
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_download(&dn, n as meow_common::atomic::Int);
+                            },
+                        )
+                        .with_idle_timeout(inner.tcp_idle_timeout())
+                        .run(conn, &mut *remote, &mut buf_up, &mut buf_dn)
+                        .await
                     {
                         Ok((up, down)) => {
                             debug!(

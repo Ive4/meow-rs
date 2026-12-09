@@ -293,7 +293,9 @@ impl ShadowsocksListener {
             ))
         };
 
-        if let Some(udp_sock) = udp_sock {
+        // Guard the background UDP relay task with `AbortOnDrop` so stopping
+        // or dropping the listener future tears down the UDP relay too.
+        let _udp_relay_guard = udp_sock.map(|udp_sock| {
             let tunnel = self.tunnel.clone();
             let name = self.name.clone();
             let in_port = bound.port();
@@ -303,19 +305,22 @@ impl ShadowsocksListener {
             // cipher context's CSPRNG instead of a plain counter.
             let session_ids = ServerSessionIds::new(Arc::clone(&self.ctx), self.method);
             let route_override = self.route_override.clone();
-            crate::task_scope::spawn(async move {
-                run_udp_relay(
-                    tunnel,
-                    udp_sock,
-                    session_ids,
-                    name,
-                    in_port,
-                    max_flows,
-                    route_override,
-                )
-                .await;
-            });
-        }
+            crate::udp_guard::AbortOnDrop(
+                crate::task_scope::spawn(async move {
+                    run_udp_relay(
+                        tunnel,
+                        udp_sock,
+                        session_ids,
+                        name,
+                        in_port,
+                        max_flows,
+                        route_override,
+                    )
+                    .await;
+                })
+                .abort_handle(),
+            )
+        });
 
         let sem: Option<Arc<Semaphore>> =
             (self.max_connections > 0).then(|| Arc::new(Semaphore::new(self.max_connections)));
@@ -613,6 +618,7 @@ fn build_metadata(
 // neither direction has touched `last_activity_ms` within the idle window is
 // dropped, aborting its task and freeing the outbound conn.
 
+use bytes::Bytes;
 use meow_common::atomic::{checked_increment, AtomicU, Uint};
 use meow_common::{ProxyPacketConn, ReplayWindow};
 use meow_tunnel::udp::DEFAULT_UDP_IDLE;
@@ -621,14 +627,15 @@ use shadowsocks::context::SharedContext;
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
 use shadowsocks::relay::udprelay::{DatagramReceive, DatagramSend};
-use smallvec::SmallVec;
 use smol_str::SmolStr;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::monotonic_ms;
+use crate::udp_guard::{AbortOnDrop, ConnGuard, MeterCharge, QueuedPacket};
 
 const UDP_NAT_SWEEP: Duration = Duration::from_secs(30);
 
@@ -722,6 +729,9 @@ struct UdpRelayState {
     /// holder could otherwise pin ~400 B per forged client session ID
     /// between sweeps.
     sessions: HashMap<u64, ClientSession>,
+    /// Shared byte meter bounding total queued ingress payload across all
+    /// flows on this relay socket.
+    queued_bytes: Arc<AtomicUsize>,
 }
 
 /// Build the server→client control template for a new flow (SIP022 §3.2.3):
@@ -772,7 +782,7 @@ const UDP_FLOW_QUEUE: usize = 64;
 /// awaits a dial or a write, so one slow destination can no longer
 /// head-of-line block every SS client on the shared socket (issue #625).
 struct UdpFlow {
-    tx: mpsc::Sender<SmallVec<[u8; 1500]>>,
+    tx: mpsc::Sender<QueuedPacket>,
     last_activity_ms: Arc<AtomicU>,
     /// Set when the flow task exits for any reason (dial failure, upstream
     /// write/read error, eviction) — the next datagram re-dials instead of
@@ -781,10 +791,7 @@ struct UdpFlow {
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// Filled by the flow task once `dial_udp` returns — lets tests observe
     /// the established conn (previously reachable as `flow.conn`).
-    #[allow(
-        dead_code,
-        reason = "written by the flow task; read only by tests observing establishment"
-    )]
+    #[cfg(test)]
     established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
     /// The client session ID this flow echoes in replies (`0` for ciphers
     /// outside AEAD-2022). A datagram carrying a *different* ID on the same
@@ -1003,6 +1010,7 @@ enum Deliver {
 /// both the provisional and the post-pipeline key (issue #648).
 fn deliver_to_flow(
     flows: &mut HashMap<(SocketAddr, FlowKey), UdpFlow>,
+    queued_bytes: &Arc<AtomicUsize>,
     key: &(SocketAddr, FlowKey),
     client_session_id: u64,
     payload: &[u8],
@@ -1016,11 +1024,18 @@ fn deliver_to_flow(
         flows.remove(key);
         return Deliver::Miss;
     }
+    let Some(charge) = MeterCharge::acquire(queued_bytes, payload.len()) else {
+        debug!("ss udp queued byte budget exhausted: dropping datagram");
+        return Deliver::Done;
+    };
     // `try_send` alone discriminates all three outcomes — no
     // capacity pre-check: a closed channel with a *full* queue
     // would read capacity 0 and drop without evicting, widening
     // the dead-flow race window (#625 review).
-    match flow.tx.try_send(SmallVec::from_slice(payload)) {
+    match flow.tx.try_send(QueuedPacket {
+        bytes: Bytes::copy_from_slice(payload),
+        _charge: charge,
+    }) {
         Ok(()) => {
             flow.last_activity_ms
                 .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
@@ -1182,7 +1197,13 @@ where
             None => FlowKey::Host(host.clone(), dst_port),
         },
     );
-    match deliver_to_flow(&mut state.flows, &provisional, client_session_id, payload) {
+    match deliver_to_flow(
+        &mut state.flows,
+        &state.queued_bytes,
+        &provisional,
+        client_session_id,
+        payload,
+    ) {
         Deliver::Done => return Ok(true),
         Deliver::Miss => {}
     }
@@ -1238,7 +1259,13 @@ where
     // once more before paying for a flow (a stale datagram to a still-
     // allocated mapping rejoins the existing Host-keyed flow).
     if key != provisional {
-        match deliver_to_flow(&mut state.flows, &key, client_session_id, payload) {
+        match deliver_to_flow(
+            &mut state.flows,
+            &state.queued_bytes,
+            &key,
+            client_session_id,
+            payload,
+        ) {
             Deliver::Done => return Ok(true),
             Deliver::Miss => {}
         }
@@ -1272,12 +1299,20 @@ where
     });
     let reply_control = build_reply_control(control, server_session.as_deref());
 
+    let Some(charge) = MeterCharge::acquire(&state.queued_bytes, payload.len()) else {
+        debug!("ss udp queued byte budget exhausted: dropping new flow datagram");
+        return Ok(true);
+    };
     let (tx, rx) = mpsc::channel(UDP_FLOW_QUEUE);
-    tx.try_send(SmallVec::from_slice(payload))
-        .map_err(|_| "fresh flow queue rejected payload".to_string())?;
+    tx.try_send(QueuedPacket {
+        bytes: Bytes::copy_from_slice(payload),
+        _charge: charge,
+    })
+    .map_err(|_| "fresh flow queue rejected payload".to_string())?;
 
     let last_activity_ms = Arc::new(AtomicU::new(monotonic_ms() as Uint));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
     let established = Arc::new(tokio::sync::OnceCell::new());
     let task = crate::task_scope::spawn(run_ss_udp_flow(
         Arc::clone(inner),
@@ -1289,6 +1324,7 @@ where
         peer,
         reply_control,
         server_session,
+        #[cfg(test)]
         Arc::clone(&established),
         Arc::clone(&last_activity_ms),
         Arc::clone(&dead),
@@ -1301,6 +1337,7 @@ where
             tx,
             last_activity_ms,
             dead,
+            #[cfg(test)]
             established,
             client_session_id,
             task,
@@ -1323,14 +1360,14 @@ where
 async fn run_ss_udp_flow<S>(
     inner: Arc<TunnelInner>,
     sock: Arc<shadowsocks::ProxySocket<S>>,
-    mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
+    mut rx: mpsc::Receiver<QueuedPacket>,
     mut metadata: Metadata,
     diagnostics: meow_tunnel::udp::UdpDiagnostics,
     claimed: Option<SocketAddr>,
     peer: SocketAddr,
     reply_control: UdpSocketControlData,
     server_session: Option<Arc<ServerSession>>,
-    established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
+    #[cfg(test)] established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
     last_activity_ms: Arc<AtomicU>,
     dead: Arc<std::sync::atomic::AtomicBool>,
 ) where
@@ -1427,6 +1464,8 @@ async fn run_ss_udp_flow<S>(
         }
     };
 
+    // Close the conn on any exit path (normal return or task abort).
+    let _conn_guard = ConnGuard(Arc::clone(&conn));
     // Reply pump: server→client. Same logic as the pre-#625 per-flow reply
     // task — wraps each datagram in the SS UDP reply header (echoing the
     // client session ID + allocating a session-wide reply packet ID) and
@@ -1434,12 +1473,6 @@ async fn run_ss_udp_flow<S>(
     // exit as flow death (a conn that cannot deliver replies must be
     // re-dialed, issue #514); `AbortOnDrop` kills it if the flow task is
     // aborted first.
-    struct AbortOnDrop(AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
     let mut reply_task = crate::task_scope::track({
         let sock = Arc::clone(&sock);
         let conn = Arc::clone(&conn);
@@ -1496,6 +1529,7 @@ async fn run_ss_udp_flow<S>(
     // Expose the established conn for tests (previously `flow.conn`) —
     // set once the reply pump is up so an observer also implies "replies
     // are being pumped".
+    #[cfg(test)]
     let _ = established.set(Arc::clone(&conn));
 
     // Select on the whole writer future so a pending write_packet is
@@ -1510,8 +1544,8 @@ async fn run_ss_udp_flow<S>(
                     debug!("ss udp flow to {dst_addr}: sender queue closed; flow evicted");
                     break;
                 }
-                Some(payload) => match conn.write_packet(&payload, &dst_addr).await {
-                    Ok(n) if n == payload.len() => {
+                Some(queued) => match conn.write_packet(&queued.bytes, &dst_addr).await {
+                    Ok(n) if n == queued.bytes.len() => {
                         last_activity_ms
                             .store(monotonic_ms() as Uint, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -1523,7 +1557,7 @@ async fn run_ss_udp_flow<S>(
                         // Retire the flow; the next datagram re-dials.
                         debug!(
                             "ss udp flow to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
-                            payload.len()
+                            queued.bytes.len()
                         );
                         break;
                     }
@@ -1551,13 +1585,9 @@ async fn run_ss_udp_flow<S>(
         }
         () = writer => {}
     }
-    // Close the conn regardless of which arm fired. If the writer arm was
-    // cancelled mid-write, stream-framed conns (snell, vless, trojan, …)
-    // have already set their `poisoned` flag via `PoisonOnIncomplete`, so
-    // subsequent reads from the reply task fail fast; `close` then tears
-    // down the socket. `_reply_guard` (AbortOnDrop) aborts the reply task
-    // after this point.
-    let _ = conn.close();
+    // `_reply_guard` aborts the reply pump and `_conn_guard` closes `conn`
+    // on both normal exit and task cancellation.
+    drop(_reply_guard);
 }
 
 #[cfg(test)]

@@ -347,12 +347,6 @@ impl VlessListener {
         })
     }
 
-    /// No-op placeholder for parity with other listeners' prepare/step
-    /// split — security material already resolves in `new`.
-    pub fn prepare(self) -> Self {
-        self
-    }
-
     /// Override the concurrent-inbound cap (default
     /// [`DEFAULT_MAX_CONNECTIONS`]). `0` disables the cap.
     pub fn with_max_connections(mut self, max: usize) -> Self {
@@ -816,20 +810,28 @@ impl VlessListener {
             .map_err(|_| crate::vless_mimic::DialFirstDialError::Resolve)?;
         let endpoints = self.all_bound_endpoints();
         let local_addrs = local_addr_snapshot();
-        let Some(addr) = dialable_cover_candidates(candidates)
-            .find(|addr| !endpoint_is_self(*addr, &endpoints, local_addrs.as_ref()))
-        else {
-            return Err(crate::vless_mimic::DialFirstDialError::Resolve);
-        };
-        reality.metrics.inc_tcp_connect_started();
-        let tcp_start = tokio::time::Instant::now();
-        let stream = meow_common::connect_tcp(addr)
-            .await
-            .map_err(|_| crate::vless_mimic::DialFirstDialError::Connect)?;
-        let tcp_ready = tokio::time::Instant::now();
-        Ok(crate::vless_mimic::DialedTarget {
-            stream,
-            connect_elapsed: tcp_ready.saturating_duration_since(tcp_start),
+        let mut tried_any = false;
+        for addr in dialable_cover_candidates(candidates) {
+            if endpoint_is_self(addr, &endpoints, local_addrs.as_ref()) {
+                continue;
+            }
+            if !tried_any {
+                reality.metrics.inc_tcp_connect_started();
+                tried_any = true;
+            }
+            let tcp_start = tokio::time::Instant::now();
+            if let Ok(stream) = meow_common::connect_tcp(addr).await {
+                let tcp_ready = tokio::time::Instant::now();
+                return Ok(crate::vless_mimic::DialedTarget {
+                    stream,
+                    connect_elapsed: tcp_ready.saturating_duration_since(tcp_start),
+                });
+            }
+        }
+        Err(if tried_any {
+            crate::vless_mimic::DialFirstDialError::Connect
+        } else {
+            crate::vless_mimic::DialFirstDialError::Resolve
         })
     }
 
@@ -963,7 +965,7 @@ fn local_addr_snapshot() -> Option<HashSet<IpAddr>> {
     let raw = {
         #[cfg(unix)]
         {
-            local_interface_addrs()
+            crate::local_interface_addrs()
         }
         #[cfg(windows)]
         {
@@ -979,40 +981,6 @@ fn local_addr_snapshot() -> Option<HashSet<IpAddr>> {
             .map(|ip| ip.to_canonical())
             .collect::<HashSet<_>>()
     })
-}
-
-#[cfg(unix)]
-fn local_interface_addrs() -> Option<HashSet<IpAddr>> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    let mut addrs = HashSet::new();
-    // SAFETY: `getifaddrs` fills `ifaddrs` on success; the list is walked
-    // only within this scope and released by `freeifaddrs` before return.
-    unsafe {
-        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifaddrs) != 0 {
-            return None;
-        }
-        let mut cur = ifaddrs;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() {
-                match (*ifa.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
-                    }
-                    _ => {}
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifaddrs);
-    }
-    (!addrs.is_empty()).then_some(addrs)
 }
 
 /// Windows interface inventory through `GetAdaptersAddresses`, walking

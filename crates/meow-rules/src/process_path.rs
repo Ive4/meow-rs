@@ -2,9 +2,9 @@
 //!
 //! Three match modes (checked in order):
 //!
-//! 1. Payload contains `*`: glob match against the full path (case-sensitive
-//!    on Linux/macOS; Windows paths not tested).
-//! 2. Payload starts with `/` (or `\`): prefix match against the full path.
+//! 1. Payload contains `*`: case-insensitive glob match against the full path.
+//! 2. Payload starts with `/` (or `\`): prefix match against the full path
+//!    (trailing path separators are trimmed unless the payload is the bare root).
 //!    `PROCESS-PATH,/usr/local/bin,PROXY` matches any binary under that dir.
 //!    **Divergence from upstream** — upstream (`rules/common/process.go`) uses
 //!    exact string equality only.  Class B per ADR-0002: prefix is additive
@@ -41,6 +41,27 @@ enum MatchMode {
     Exact,
 }
 
+/// Exact match or path-component prefix match shared by [`ProcessPathRule`]
+/// and `meow-tunnel`'s compiled rule IR so both paths stay in lockstep.
+///
+/// - `/usr/bin` matches `/usr/bin` and `/usr/bin/curl`, not `/usr/bin-extra`.
+/// - `/usr/bin/` (explicit trailing separator) matches children such as
+///   `/usr/bin/curl`, not a bare file named `/usr/bin`.
+/// - `/` matches any absolute path starting with `/` (or `\`).
+pub fn prefix_matches(payload: &str, process_path: &str) -> bool {
+    let trailing_sep = payload.ends_with(['/', '\\']);
+    let trimmed = payload.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return process_path.starts_with('/') || process_path.starts_with('\\');
+    }
+    if !trailing_sep && process_path == trimmed {
+        return true;
+    }
+    process_path
+        .strip_prefix(trimmed)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+}
+
 impl ProcessPathRule {
     pub fn new(payload: &str, adapter: &str) -> Result<Self, String> {
         let mode = if payload.contains('*') {
@@ -70,18 +91,7 @@ impl ProcessPathRule {
         }
         match &self.mode {
             MatchMode::Glob(re) => re.is_match(process_path),
-            MatchMode::Prefix => {
-                // Exact match, or match on a path-component boundary.
-                // `/usr/bin` matches `/usr/bin/curl` but NOT `/usr/bin-extra`.
-                let payload = &*self.payload;
-                if process_path == payload {
-                    return true;
-                }
-                match process_path.strip_prefix(payload) {
-                    Some(rest) => rest.starts_with('/') || rest.starts_with('\\'),
-                    None => false,
-                }
-            }
+            MatchMode::Prefix => prefix_matches(&self.payload, process_path),
             MatchMode::Exact => {
                 // Exact match on the filename component (same as PROCESS-NAME fallback).
                 let filename = Path::new(process_path)
@@ -157,6 +167,11 @@ mod tests {
         assert!(r.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
         assert!(r.match_metadata(&meta_path("/usr/local/bin/npm"), &helper()));
         assert!(!r.match_metadata(&meta_path("/usr/bin/curl"), &helper()));
+
+        // Trailing separator trims cleanly without breaking component boundary.
+        let r_slash = ProcessPathRule::new("/usr/local/bin/", "PROXY").unwrap();
+        assert!(r_slash.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
+        assert!(!r_slash.match_metadata(&meta_path("/usr/local/bin-extra/node"), &helper()));
     }
 
     #[test]
@@ -195,5 +210,17 @@ mod tests {
         let r = ProcessPathRule::new("/usr/bin/node*", "PROXY").unwrap();
         assert!(r.match_metadata(&meta_path("/usr/bin/node"), &helper()));
         assert!(r.match_metadata(&meta_path("/usr/bin/node18"), &helper()));
+    }
+
+    #[test]
+    fn process_path_trailing_slash_matches_children_only() {
+        let dir_rule = ProcessPathRule::new("/usr/local/bin/", "PROXY").unwrap();
+        assert!(dir_rule.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
+        assert!(!dir_rule.match_metadata(&meta_path("/usr/local/bin"), &helper()));
+        assert!(!dir_rule.match_metadata(&meta_path("/usr/local/bin-extra/node"), &helper()));
+
+        let root_rule = ProcessPathRule::new("/", "PROXY").unwrap();
+        assert!(root_rule.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
+        assert!(!root_rule.match_metadata(&meta_path("relative/node"), &helper()));
     }
 }

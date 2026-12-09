@@ -1,10 +1,8 @@
 //! Shared mrs (MetaCubeX rule-set / geodata) binary format parser.
 //!
-//! Shared between the geosite loader (this task, M1.D-2) and the forthcoming
-//! rule-provider mrs parser (M1.D-5). Do NOT duplicate this logic — bug fixes
-//! must land in one place.
+//! Used by both the geosite loader and the rule-provider `.mrs` loader.
 //!
-//! # Format (per `docs/specs/rule-provider-upgrade.md` §mrs binary format)
+//! # Format (per `docs/specs/rule-provider-upgrade.md`)
 //!
 //! ```text
 //! Header:
@@ -32,15 +30,9 @@
 //!       domain_bytes: [u8; domain_len]  (UTF-8, lower-cased)
 //! ```
 //!
-//! upstream authoritative reference:
+//! Upstream references:
 //! - `rules/provider/rule_set_mrs.go::Decode` (rule-provider variant)
 //! - `component/geodata/metaresource/metaresource.go::Read` (geosite variant)
-//!
-//! NOTE — upstream source was not available to the engineer at implementation
-//! time. Byte-exact integration tests must regenerate fixtures using
-//! MetaCubeX's `convert-geo` tool (or equivalent) once upstream access is
-//! available. Unit tests here use a round-trip via `write_geosite()` to
-//! confirm the parser reverses its own encoder.
 
 use std::io::{BufReader, Cursor, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -724,9 +716,13 @@ impl DomainSetTraversal<'_> {
         }
         while let Some(top) = stack.last_mut() {
             let (node_id, idx) = *top;
-            // A terminator bit, an out-of-range label, or a missing child node
-            // all end this frame exactly as the recursive `return` did.
-            let child = if get_bit(self.label_bitmap, idx) {
+            // A terminator bit, an out-of-range bitmap index, an out-of-range
+            // label, or a missing child node all end this frame. Checking
+            // `idx >= total_bits` explicitly is required because `get_bit`
+            // returns `false` out-of-bounds, which would otherwise look like a
+            // valid child edge and self-recurse on malformed input.
+            let total_bits = self.label_bitmap.len().saturating_mul(64);
+            let child = if idx >= total_bits || get_bit(self.label_bitmap, idx) {
                 None
             } else {
                 let label_idx = idx.saturating_sub(node_id);
@@ -1756,5 +1752,35 @@ mod tests {
         );
         // The decoded entry stays Unicode — its punycode form does NOT match.
         assert!(!set.matches_domain("xn--bcher-kva.de"));
+    }
+
+    #[test]
+    fn malformed_domain_set_oob_label_bitmap_terminates_cleanly() {
+        // A bitmap whose 63rd bit is 1 gives `prev_terminator + 1 == 64`,
+        // which is out-of-bounds of the 1-word (64-bit) bitmap. Traversal
+        // must stop cleanly rather than treating OOB `false` as a child edge.
+        let label_bitmap = [1u64 << 63];
+        let labels = vec![b'a'; 64];
+        let leaves = [0u64];
+        let traversal = DomainSetTraversal {
+            labels: &labels,
+            label_bitmap: &label_bitmap,
+            leaves: &leaves,
+            label_index: DomainSetIndex::new(&label_bitmap),
+        };
+        let mut current = Vec::new();
+        let mut emitted = Vec::new();
+        traversal
+            .traverse_bounded(
+                0,
+                64,
+                &mut current,
+                &mut |buf| emitted.push(buf.to_vec()),
+                16,
+                1024,
+                64,
+            )
+            .expect("OOB bitmap index must terminate cleanly without error");
+        assert!(emitted.is_empty());
     }
 }

@@ -260,10 +260,12 @@ impl Io {
                 // Per-packet conns report the real wire source (the address we
                 // asked the proxy for); bound conns report an unspecified
                 // address. Anything else belongs to another peer and must not
-                // reach this connection.
+                // reach this connection. Always hand quiche `self.peer` (the
+                // canonical address passed to `quiche::connect`) so unspecified
+                // or IPv4-mapped wire sources aren't dropped for path mismatch.
                 let mapped_unspecified = from.ip().to_canonical().is_unspecified();
                 if mapped_unspecified || meow_common::canonical_socket_addr(from) == self.peer {
-                    return Ok((n, from));
+                    return Ok((n, self.peer));
                 }
             },
         }
@@ -697,9 +699,10 @@ impl DriverTask {
             }
 
             flush(&mut conn, &io, &mut out).await?;
-            // Retry any DoH3 body bytes that were flow-control limited in
-            // send_h3_request or a previous iteration.  After flush, quiche
-            // has drained the send buffer and may accept more data.
+            // Retry any DoH3 or DoQ bytes that were flow-control limited on
+            // initial send. After flush, quiche has drained the send buffer
+            // and may accept more data.
+            let mut resent = false;
             if let Some(h3) = h3_conn.as_mut() {
                 for (id, entry) in pending.iter_mut() {
                     if entry.unsent.is_empty() {
@@ -708,6 +711,7 @@ impl DriverTask {
                     loop {
                         match h3.send_body(&mut conn, *id, &entry.unsent, true) {
                             Ok(written) => {
+                                resent = true;
                                 entry.unsent.drain(..written);
                                 if entry.unsent.is_empty() {
                                     break;
@@ -724,6 +728,34 @@ impl DriverTask {
                         }
                     }
                 }
+            } else {
+                let mut failed_doq = Vec::new();
+                for (id, entry) in pending.iter_mut() {
+                    if entry.unsent.is_empty() {
+                        continue;
+                    }
+                    match conn.stream_send(*id, &entry.unsent, true) {
+                        Ok(written) => {
+                            if written > 0 {
+                                resent = true;
+                                entry.unsent.drain(..written);
+                            }
+                        }
+                        Err(quiche::Error::Done) => {}
+                        Err(e) => {
+                            entry.unsent.clear();
+                            failed_doq.push((*id, quic_error(e)));
+                        }
+                    }
+                }
+                for (id, err) in failed_doq {
+                    if let Some(entry) = pending.remove(&id) {
+                        let _ = entry.reply.send(Err(err));
+                    }
+                }
+            }
+            if resent {
+                flush(&mut conn, &io, &mut out).await?;
             }
             drain(&self.mode, &mut conn, h3_conn.as_mut(), pending, &mut tmp);
             prune_abandoned(&self.mode, &mut conn, pending);
@@ -894,9 +926,6 @@ async fn flush(conn: &mut quiche::Connection, io: &Io, out: &mut [u8]) -> Result
                 if write > 0 {
                     io.send(&out[..write]).await?;
                 }
-                if write < MAX_DATAGRAM_SIZE {
-                    return Ok(());
-                }
             }
             Err(quiche::Error::Done) => return Ok(()),
             Err(e) => return Err(quic_error(e)),
@@ -921,12 +950,18 @@ fn send_doq_query(
         ));
     }
     let id = *next_stream_id;
-    *next_stream_id += 4; // next client-initiated bidirectional stream
     let mut framed = Vec::with_capacity(wire.len() + 2);
     framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
     framed.extend_from_slice(wire);
     match conn.stream_send(id, &framed, true) {
-        Ok(_) => Ok((id, Pending::new(reply))),
+        Ok(written) => {
+            *next_stream_id += 4; // next client-initiated bidirectional stream
+            let mut entry = Pending::new(reply);
+            if written < framed.len() {
+                entry.unsent = framed.split_off(written);
+            }
+            Ok((id, entry))
+        }
         Err(e) => Err((quic_error(e), reply)),
     }
 }
@@ -943,10 +978,11 @@ fn send_h3_request(
     let QuicMode::Doh3 { path } = mode else {
         unreachable!("send_h3_request on a non-HTTP/3 mode");
     };
+    let authority = crate::client::authority_host(sni);
     let headers = [
         h3::Header::new(b":method", b"POST"),
         h3::Header::new(b":scheme", b"https"),
-        h3::Header::new(b":authority", sni.as_bytes()),
+        h3::Header::new(b":authority", authority.as_bytes()),
         h3::Header::new(b":path", path.as_bytes()),
         h3::Header::new(b"accept", b"application/dns-message"),
         h3::Header::new(b"content-type", b"application/dns-message"),
@@ -1182,7 +1218,10 @@ fn fail_all(pending: HashMap<u64, Pending>, err: &ClientError) {
 /// Rebuild a `ClientError` so one verdict can be handed to several callers.
 fn same_error(err: &ClientError) -> ClientError {
     match err {
-        ClientError::Io(e) => ClientError::Io(io::Error::new(e.kind(), e.to_string())),
+        ClientError::Io(e) => ClientError::Io(e.raw_os_error().map_or_else(
+            || io::Error::new(e.kind(), e.to_string()),
+            io::Error::from_raw_os_error,
+        )),
         ClientError::Timeout(d) => ClientError::Timeout(*d),
         ClientError::Protocol(m) => ClientError::Protocol(m),
         ClientError::Tls(m) => ClientError::Tls(m.clone()),
@@ -1238,16 +1277,30 @@ fn build_config(mode: &QuicMode, extra_roots: &[Vec<u8>]) -> Result<quiche::Conf
     Ok(config)
 }
 
-/// Seed the BoringSSL verify store with the Mozilla bundle (plus any
+/// Parsed Mozilla root certificates, cached once per process so QUIC
+/// reconnects clone refcounted `X509` handles instead of re-parsing ~140 DER
+/// certificates on every handshake.
+fn mozilla_roots() -> &'static [boring::x509::X509] {
+    static ROOTS: std::sync::OnceLock<Vec<boring::x509::X509>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|cert| {
+                boring::x509::X509::from_der(cert.as_ref())
+                    .expect("webpki_root_certs: invalid CA cert")
+            })
+            .collect()
+    })
+}
+
+/// Seed the BoringSSL verify store with the cached Mozilla bundle (plus any
 /// test-only extra roots).
 fn seed_roots(ssl: &mut SslContextBuilder, extra_roots: &[Vec<u8>]) -> Result<(), ClientError> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| ClientError::Tls(format!("X509StoreBuilder: {e}")))?;
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        let x509 = boring::x509::X509::from_der(cert.as_ref())
-            .map_err(|e| ClientError::Tls(format!("root cert parse: {e}")))?;
+    for x509 in mozilla_roots() {
         store
-            .add_cert(x509)
+            .add_cert(x509.clone())
             .map_err(|e| ClientError::Tls(format!("root store add_cert: {e}")))?;
     }
     for der in extra_roots {
@@ -1666,5 +1719,16 @@ mod tests {
             .unwrap_err();
         assert!(err1.to_string().contains("stop after capture"), "{err1}");
         assert!(err2.to_string().contains("stop after capture"), "{err2}");
+    }
+
+    #[test]
+    fn same_error_preserves_raw_os_error() {
+        const RAW_OS_ERR: i32 = 24;
+        let orig = ClientError::Io(io::Error::from_raw_os_error(RAW_OS_ERR));
+        let cloned = same_error(&orig);
+        match cloned {
+            ClientError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
+            other => panic!("expected ClientError::Io, got {other:?}"),
+        }
     }
 }

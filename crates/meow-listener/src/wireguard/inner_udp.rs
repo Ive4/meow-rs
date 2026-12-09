@@ -184,6 +184,7 @@ pub(super) async fn run_flow(
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
     );
+    let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
     drop(target);
 
     // Dedicated reader: reads are never cancelled, so a stream-framed
@@ -212,8 +213,9 @@ pub(super) async fn run_flow(
             }
         }
     });
+    let _reply_guard = crate::udp_guard::AbortOnDrop(reply_task.abort_handle());
 
-    let idle = sleep_until(TokioInstant::now() + udp_timeout);
+    let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
     let result = loop {
         tokio::select! {
@@ -236,7 +238,7 @@ pub(super) async fn run_flow(
                     };
                     match write_result {
                         Ok(n) if n == data.len() => {
-                            idle.as_mut().reset(TokioInstant::now() + udp_timeout);
+                            idle.as_mut().reset(next_deadline(udp_timeout));
                         }
                         Ok(n) => {
                             break Err(format!(
@@ -259,7 +261,7 @@ pub(super) async fn run_flow(
                     // client. Oversize replies drop inside build_reply.
                     if let Some(pkt) = build_reply(orig_dst, client, &data, inner_mtu) {
                         match inject_tx.try_send((slot, pkt)) {
-                            Ok(()) => idle.as_mut().reset(TokioInstant::now() + udp_timeout),
+                            Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("wg {in_name}: UDP reply inject queue full: dropping reply to {client}");
                             }
@@ -277,14 +279,17 @@ pub(super) async fn run_flow(
         }
     };
 
-    // TProxy `udp_flow` cleanup (udp.rs:261): dropping the JoinHandle
-    // would *detach* the reader — it stays parked on `conn.read_packet`
-    // pinning the task, the conn's upstream session and its 64KiB
-    // buffer until the remote happens to send again. Abort it and
-    // close the conn so every exit path releases the flow fully.
-    reply_task.abort();
-    let _ = conn.close();
+    drop(_reply_guard);
     result
+}
+
+/// `Instant + Duration` panics when the deadline leaves the representable
+/// range — clamp absurd `udp-timeout` values to a far-future deadline instead
+/// of crashing the flow task.
+fn next_deadline(udp_timeout: Duration) -> TokioInstant {
+    TokioInstant::now()
+        .checked_add(udp_timeout)
+        .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86400 * 30))
 }
 
 /// Wrap `payload` in an inner UDP datagram `from` → `to` (both same
@@ -420,12 +425,12 @@ fn ip_checksum(data: &[u8]) -> u16 {
 /// header (checksum field zero — the caller's buffer has it cleared)
 /// and payload.
 fn udp_checksum_v4(src: &Ipv4Addr, dst: &Ipv4Addr, udp: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(12);
-    pseudo.extend_from_slice(&src.octets());
-    pseudo.extend_from_slice(&dst.octets());
-    pseudo.push(0);
-    pseudo.push(17);
-    pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src.octets());
+    pseudo[4..8].copy_from_slice(&dst.octets());
+    pseudo[8] = 0;
+    pseudo[9] = 17;
+    pseudo[10..12].copy_from_slice(&(udp.len() as u16).to_be_bytes());
     let mut sum = checksum_fold(&pseudo);
     // Add the UDP datagram itself — checksum_fold restarts the carry
     // chain, so accumulate it folded in the same one's-complement space.
@@ -436,11 +441,11 @@ fn udp_checksum_v4(src: &Ipv4Addr, dst: &Ipv4Addr, udp: &[u8]) -> u16 {
 /// UDP checksum for IPv6: pseudo-header is
 /// `src(16) | dst(16) | udp_len(4) | 0,0,0 | next_header(17)`.
 fn udp_checksum_v6(src: &Ipv6Addr, dst: &Ipv6Addr, udp: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(40);
-    pseudo.extend_from_slice(&src.octets());
-    pseudo.extend_from_slice(&dst.octets());
-    pseudo.extend_from_slice(&(udp.len() as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    let mut pseudo = [0u8; 40];
+    pseudo[0..16].copy_from_slice(&src.octets());
+    pseudo[16..32].copy_from_slice(&dst.octets());
+    pseudo[32..36].copy_from_slice(&(udp.len() as u32).to_be_bytes());
+    pseudo[36..40].copy_from_slice(&[0, 0, 0, 17]);
     let mut sum = checksum_fold(&pseudo);
     sum = fold_add(sum, checksum_fold(udp));
     !sum

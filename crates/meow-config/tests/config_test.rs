@@ -1232,6 +1232,7 @@ dns:
 /// the config is refused (ADR-0002 Class A) instead of silently serving plain
 /// HTTP/1.1 DoH; with it, `https://` entries carry the policy into the
 /// resolver's labels.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_requires_the_feature_and_applies() {
     let yaml = r#"
@@ -1279,6 +1280,7 @@ dns:
 
 /// A bare `?h3=true` entry is the same verdict as `prefer-h3`: no silent
 /// downgrade to HTTP/1.1 on a build without the feature.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_per_entry_h3_requires_the_feature() {
     let yaml = r#"
@@ -1302,6 +1304,7 @@ dns:
 /// `prefer-h3` and DoH upstreams only under `nameserver-policy`, inspecting
 /// the raw strings misses the rewrite and a panic reaches client
 /// construction on a build without `dns-quic`.
+#[cfg(feature = "dns-encrypted")]
 #[tokio::test]
 async fn test_dns_prefer_h3_policy_only_is_gated() {
     let yaml = r#"
@@ -6674,5 +6677,24 @@ rules:
             "proxies:\n  - name: front\n    type: direct\n  - name: trojan-ws\n    type: trojan\n    server: edge.example.org\n    port: 443\n    password: {PASSWORD}\n    dialer-proxy: front\n    network: ws\n    ws-opts:\n      path: relative\nrules:\n  - MATCH,trojan-ws\n"
         );
         assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
+    }
+}
+
+#[tokio::test]
+async fn external_ui_name_rejects_absolute_and_traversal() {
+    for bad in ["/etc", "../etc", "ui/../../etc", ".", "./x", "ui\0bad"] {
+        assert!(
+            meow_config::validate_external_ui_name(Some(bad)).is_err(),
+            "expected external-ui-name {bad:?} to be rejected"
+        );
+        let yaml = format!("external-ui: /tmp/ui\nexternal-ui-name: {bad:?}\n");
+        assert!(
+            meow_config::load_config_from_str(&yaml).await.is_err(),
+            "load_config_from_str must reject external-ui-name {bad:?}"
+        );
+    }
+    for good in [None, Some(""), Some("xd"), Some("sub/xd")] {
+        meow_config::validate_external_ui_name(good)
+            .unwrap_or_else(|e| panic!("expected external-ui-name {good:?} to pass: {e}"));
     }
 }

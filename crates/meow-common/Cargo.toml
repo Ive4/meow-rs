@@ -64,11 +64,15 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14"
 libc = "0.2"
+# outbound_iface: `IP_BOUND_IF` / `IPV6_BOUND_IF` (#375).
+socket2 = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# outbound_iface: raw `setsockopt` and alias → LUID → index conversion (#375).
+# outbound_iface: `IP_UNICAST_IF` / `IPV6_UNICAST_IF` need raw `setsockopt`
+# (WinSock) and the alias → LUID → index conversion (Ndis) (#375).
 # socket_protect: overlapped type required by WSAIoctl.
-windows-sys = { version = "0.60", features = [
+socket2 = { workspace = true }
+windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -77,6 +81,13 @@ windows-sys = { version = "0.60", features = [
     "Win32_System_Threading",
     "Win32_Foundation",
 ] }
+
+# Unix-only dev deps used by socket_protect's `#[cfg(all(test, unix))]` tests:
+# they exercise the protector hook against real loopback sockets on the CI
+# host instead of waiting for an Android emulator.
+[target.'cfg(unix)'.dev-dependencies]
+socket2 = { workspace = true }
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "net"] }

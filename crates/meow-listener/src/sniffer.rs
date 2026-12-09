@@ -161,6 +161,18 @@ impl SnifferRuntime {
         self.port_map.get(&metadata.dst_port).copied()
     }
 
+    /// Whether a TCP flow to `metadata` is eligible for TLS SNI sniffing
+    /// (enabled, passes `parse-pure-ip`, and `dst_port` is configured for TLS).
+    pub fn wants_tls(&self, metadata: &Metadata) -> bool {
+        self.cfg.enable
+            && !self.skips_address(metadata)
+            && self.is_host_eligible(metadata)
+            && self
+                .port_map
+                .get(&metadata.dst_port)
+                .is_some_and(|protocols| protocols.tls)
+    }
+
     /// Whether a UDP flow to `metadata` is to be sniffed as QUIC.
     pub fn wants_quic(&self, metadata: &Metadata) -> bool {
         self.cfg.enable
