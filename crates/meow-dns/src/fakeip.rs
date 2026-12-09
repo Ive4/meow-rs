@@ -281,28 +281,15 @@ impl FileStore {
                 // Debounce: wait for more mutations to settle.
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                // Pre-check before spawning; the authoritative swap runs inside
-                // `persist_lock` so `Drop` cannot observe `dirty == false`
-                // while this write has not yet landed on disk.
+                // Pre-check before spawning on the blocking pool. The write
+                // and the dirty flag are coordinated inside persist_pending.
                 if dirty.load(Ordering::Acquire) {
                     let path = path.clone();
                     let state = Arc::clone(&state);
                     let dirty = Arc::clone(&dirty);
                     let persist_lock = Arc::clone(&persist_lock);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        // Snapshot and clear `dirty` *inside* the persist lock:
-                        // the rename that lands last then always carries the
-                        // newest state and `Drop` can never abort an unpersisted
-                        // write after `dirty` was cleared.
-                        let _write = persist_lock.lock();
-                        if !dirty.swap(false, Ordering::AcqRel) {
-                            return;
-                        }
-                        let snap = {
-                            let s = state.lock();
-                            serialise(&s)
-                        };
-                        persist_to_file(&path, &snap);
+                        persist_pending(&path, &state, &dirty, &persist_lock);
                     })
                     .await
                     {
@@ -321,25 +308,34 @@ impl FileStore {
 
 impl Drop for FileStore {
     fn drop(&mut self) {
-        // Acquire `persist_lock` before checking/clearing `dirty` so an
-        // in-flight background flush finishes before we inspect `dirty` and
-        // aborting the task below can never drop an unpersisted snapshot.
-        {
-            let _write = self.persist_lock.lock();
-            if self.dirty.swap(false, Ordering::AcqRel) {
-                let snap = serialise(&self.state.lock());
-                persist_to_file(&self.path, &snap);
-            }
-        }
+        persist_pending(&self.path, &self.state, &self.dirty, &self.persist_lock);
         // Abort the background flush task. It parks forever on
         // `notify.notified()` (nothing signals it after the store drops) and
         // holds `Arc` clones of `state`/`dirty`/`notify`, so without this it
         // would leak a task plus the snapshot on every `FileStore` drop —
-        // e.g. once per fake-ip config reload. The final flush above already
-        // persisted any pending state.
+        // e.g. once per fake-ip config reload.
         if let Some(handle) = self.flush_task.take() {
             handle.abort();
         }
+    }
+}
+
+fn persist_pending(
+    path: &Path,
+    state: &Mutex<PersistedSnapshot>,
+    dirty: &AtomicBool,
+    persist_lock: &Mutex<()>,
+) {
+    // Wait for any in-flight write before taking the latest snapshot.
+    let _write = persist_lock.lock();
+    if !dirty.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let snapshot = serialise(&state.lock());
+    if let Err(error) = persist_to_file(path, &snapshot) {
+        // Leave the snapshot pending for the next update or the shutdown flush.
+        dirty.store(true, Ordering::Release);
+        warn!("fakeip: persist {} failed: {}", path.display(), error);
     }
 }
 
@@ -367,7 +363,7 @@ fn load_snapshot(path: &Path) -> PersistedSnapshot {
     }
 }
 
-fn persist_to_file(path: &Path, snap: &PersistedSnapshot) {
+fn persist_to_file(path: &Path, snap: &PersistedSnapshot) -> io::Result<()> {
     // Unique scratch per call — the `Drop` flush can overlap the
     // background task's in-flight persist, and a shared tmp would let one
     // writer's rename publish the other's splice (issue #543 review).
@@ -388,10 +384,10 @@ fn persist_to_file(path: &Path, snap: &PersistedSnapshot) {
         drop(f);
         fs::rename(&tmp, path)
     })();
-    if let Err(e) = result {
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        warn!("fakeip: persist {} failed: {}", path.display(), e);
     }
+    result
 }
 
 fn scratch_path(path: &Path) -> PathBuf {
@@ -1308,6 +1304,54 @@ mod tests {
             assert_eq!(other, IpAddr::from_str("198.18.0.5").unwrap());
         }
         let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn file_store_retries_failed_background_write_on_drop() {
+        use std::time::Duration;
+
+        let tmp = tempdir();
+        let path = tmp.join("fakeip.json");
+        let store = FileStore::open(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        // Hold the write lock until the debounced blocking write is queued.
+        let write_lock = Arc::clone(&store.persist_lock);
+        let (locked_tx, locked) = tokio::sync::oneshot::channel();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _write = write_lock.lock();
+            locked_tx.send(()).unwrap();
+            let _ = parked.recv();
+        });
+        locked.await.unwrap();
+
+        let ip = IpAddr::from([198, 18, 0, 4]);
+        store.put("example.com", ip);
+        store.put_state(ip, false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            // Store and debounce task own two references; the write owns a third.
+            while Arc::strong_count(&store.state) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(release);
+            blocker.await.unwrap();
+            while Arc::strong_count(&store.state) > 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background flush must attempt its write");
+
+        fs::remove_dir(&path).unwrap();
+        drop(store);
+        let snapshot = load_snapshot(&path);
+        if path.is_file() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&tmp).unwrap();
+        assert_eq!(snapshot.entries.get("example.com"), Some(&ip));
+        assert_eq!(snapshot.offset, Some(ip));
     }
 
     #[test]

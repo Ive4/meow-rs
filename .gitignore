@@ -33,3 +33,4 @@ website/node_modules
 website/.vitepress/cache
 website/.vitepress/dist
 .spec-inputs/
+.ohmyrust/

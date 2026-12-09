@@ -4,7 +4,7 @@ use crate::session::Session;
 use meow_common::atomic::Uint;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, interval};
@@ -65,6 +65,12 @@ impl PoolState {
             self.idle.remove(&seq);
         }
         self.live.remove(&session_id).map(|e| e.session)
+    }
+
+    fn retire_sessions(&mut self) -> Vec<Arc<Session>> {
+        self.generation = self.generation.wrapping_add(1);
+        self.idle.clear();
+        self.live.drain().map(|(_, entry)| entry.session).collect()
     }
 }
 
@@ -267,12 +273,11 @@ impl SessionPool {
             config,
             this: weak.clone(),
         });
-        let pool = Self {
+        let cleanup_task = Mutex::new(Some(Self::start_cleanup_task(&inner)));
+        Self {
             inner,
-            cleanup_task: Mutex::new(None),
-        };
-        pool.start_cleanup_task();
-        pool
+            cleanup_task,
+        }
     }
 
     pub(crate) fn inner(&self) -> &Arc<PoolInner> {
@@ -282,7 +287,7 @@ impl SessionPool {
     /// Get the next sequence number
     #[cfg(test)]
     pub fn next_seq(&self) -> u64 {
-        let mut state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.lock_state();
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1);
         seq
@@ -293,7 +298,7 @@ impl SessionPool {
     /// never registered.
     #[cfg(test)]
     pub fn generation(&self) -> Uint {
-        self.inner.state.lock().unwrap().generation
+        self.inner.lock_state().generation
     }
 
     /// Close every managed session — idle and in-use — so the next stream
@@ -303,7 +308,7 @@ impl SessionPool {
     /// Linearization is the generation bump plus live drain under the pool
     /// lock. Close itself runs outside the lock.
     pub fn reset(&self) {
-        let stale = self.inner.take_all(true);
+        let stale = self.inner.lock_state().retire_sessions();
         tracing::debug!("[SessionPool] Reset: closing {} sessions", stale.len());
         for session in stale {
             spawn_close(session);
@@ -391,11 +396,11 @@ impl SessionPool {
         self.inner.cleanup_expired().await;
     }
 
-    fn start_cleanup_task(&self) {
-        let inner = Arc::downgrade(&self.inner);
-        let check_interval = self.inner.config.check_interval;
+    fn start_cleanup_task(inner: &Arc<PoolInner>) -> JoinHandle<()> {
+        let check_interval = inner.config.check_interval;
+        let inner = Arc::downgrade(inner);
 
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut interval_timer = interval(check_interval);
             tracing::debug!(
                 "[SessionPool] Cleanup task started (interval={:?})",
@@ -409,16 +414,16 @@ impl SessionPool {
                 inner.cleanup_expired().await;
             }
             tracing::debug!("[SessionPool] Cleanup task stopped");
-        });
-
-        if let Ok(mut task) = self.cleanup_task.lock() {
-            *task = Some(handle);
-        }
+        })
     }
 
     /// Stop cleanup task (called on drop)
     pub async fn stop_cleanup_task(&self) {
-        let handle = self.cleanup_task.lock().unwrap().take();
+        let handle = self
+            .cleanup_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(handle) = handle {
             handle.abort();
             tracing::debug!("[SessionPool] Cleanup task stopped");
@@ -428,12 +433,15 @@ impl SessionPool {
 
 impl Drop for SessionPool {
     fn drop(&mut self) {
-        if let Ok(mut task) = self.cleanup_task.lock()
-            && let Some(handle) = task.take()
+        if let Some(handle) = self
+            .cleanup_task
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
         {
             handle.abort();
         }
-        let remaining = self.inner.take_all(true);
+        let remaining = self.inner.lock_state().retire_sessions();
         for session in remaining {
             spawn_close(session);
         }
@@ -441,10 +449,27 @@ impl Drop for SessionPool {
 }
 
 impl PoolInner {
+    fn lock_state(&self) -> MutexGuard<'_, PoolState> {
+        loop {
+            let mut state = match self.state.lock() {
+                Ok(state) => return state,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // A panic may have interrupted a transition between the two indexes.
+            // Retire that generation before checking out or returning any session.
+            let sessions = state.retire_sessions();
+            self.state.clear_poison();
+            drop(state);
+            for session in sessions {
+                spawn_close(session);
+            }
+        }
+    }
+
     fn checkout(&self) -> Result<Checkout, Uint> {
         let mut stale = Vec::new();
         let result = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock_state();
             let generation = state.generation;
             loop {
                 let Some((seq, session_id)) =
@@ -453,25 +478,21 @@ impl PoolInner {
                     break Err(generation);
                 };
                 state.idle.remove(&seq);
-                let closed_or_stale = match state.live.get(&session_id) {
-                    Some(entry) => entry.session.is_closed() || entry.generation != generation,
-                    None => {
-                        continue;
-                    }
+                let checkout_id = state.next_checkout;
+                let Some(entry) = state.live.get_mut(&session_id) else {
+                    continue;
                 };
-                if closed_or_stale {
+                if entry.session.is_closed() || entry.generation != generation {
                     if let Some(entry) = state.live.remove(&session_id) {
                         stale.push(entry.session);
                     }
                     continue;
                 }
-                let checkout_id = state.next_checkout;
-                state.next_checkout = state.next_checkout.wrapping_add(1);
-                let entry = state.live.get_mut(&session_id).expect("live entry");
                 entry.state = LiveState::CheckedOut(checkout_id);
-                tracing::debug!("[SessionPool] Checking out idle session (id={session_id})");
+                let session = Arc::clone(&entry.session);
+                state.next_checkout = checkout_id.wrapping_add(1);
                 break Ok(Checkout {
-                    session: Arc::clone(&entry.session),
+                    session,
                     generation,
                     session_id,
                     checkout_id,
@@ -483,11 +504,17 @@ impl PoolInner {
         for session in stale {
             spawn_close(session);
         }
+        if let Ok(checkout) = &result {
+            tracing::debug!(
+                "[SessionPool] Checking out idle session (id={})",
+                checkout.session_id
+            );
+        }
         result
     }
 
     fn register_checked_out(&self, session: Arc<Session>, generation: Uint) -> Option<Checkout> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         if generation != state.generation || session.is_closed() {
             return None;
         }
@@ -525,7 +552,7 @@ impl PoolInner {
         session: &Arc<Session>,
     ) {
         let to_close = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock_state();
             if generation != state.generation {
                 return;
             }
@@ -568,7 +595,7 @@ impl PoolInner {
 
     fn discard_checkout(&self, generation: Uint, session_id: u64, checkout_id: u64) {
         let to_close = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock_state();
             if generation != state.generation {
                 return;
             }
@@ -589,12 +616,12 @@ impl PoolInner {
     }
 
     fn unregister_session(&self, session_id: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         state.take_live(session_id);
     }
 
     fn checkout_is_current(&self, generation: Uint, session_id: u64, checkout_id: u64) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.lock_state();
         if state.generation != generation {
             return false;
         }
@@ -608,24 +635,15 @@ impl PoolInner {
     }
 
     fn generation_is_current(&self, generation: Uint) -> bool {
-        self.state.lock().unwrap().generation == generation
-    }
-
-    fn take_all(&self, bump_generation: bool) -> Vec<Arc<Session>> {
-        let mut state = self.state.lock().unwrap();
-        if bump_generation {
-            state.generation = state.generation.wrapping_add(1);
-        }
-        state.idle.clear();
-        state.live.drain().map(|(_, e)| e.session).collect()
+        self.lock_state().generation == generation
     }
 
     fn idle_count(&self) -> usize {
-        self.state.lock().unwrap().idle.len()
+        self.lock_state().idle.len()
     }
 
     fn live_count(&self) -> usize {
-        self.state.lock().unwrap().live.len()
+        self.lock_state().live.len()
     }
 
     async fn cleanup_expired(&self) {
@@ -633,7 +651,7 @@ impl PoolInner {
         let timeout = self.config.idle_timeout;
         let min_idle = self.config.min_idle_sessions;
         let to_close = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock_state();
             if state.idle.is_empty() {
                 return;
             }
@@ -943,6 +961,48 @@ mod tests {
             "late old return must not mutate the new generation"
         );
         assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn poisoned_pool_retires_its_current_generation() {
+        let pool = SessionPool::new();
+        let idle = test_session();
+        register_idle(&pool, Arc::clone(&idle));
+        let busy = test_session();
+        let generation = pool.generation();
+        let _busy_checkout = pool
+            .register_checked_out(Arc::clone(&busy), generation)
+            .expect("register busy session");
+
+        let state = &pool.inner.state;
+        let unwind = std::panic::catch_unwind(|| {
+            let _guard = state.lock().expect("unpoisoned session pool");
+            panic!("poison session pool for test");
+        });
+        assert!(unwind.is_err());
+        assert!(state.is_poisoned());
+
+        let checkout = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.checkout()));
+        let Ok(Err(next_generation)) = checkout else {
+            // Let the pool drop safely when the original checkout panics.
+            state.clear_poison();
+            panic!("a poisoned session pool must request a fresh dial");
+        };
+        assert_ne!(next_generation, generation);
+        assert!(
+            pool.register_checked_out(test_session(), generation)
+                .is_none()
+        );
+        assert!(
+            pool.register_checked_out(test_session(), next_generation)
+                .is_some()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            idle.wait_closed().await;
+            busy.wait_closed().await;
+        })
+        .await
+        .expect("all sessions in the poisoned generation must close");
     }
 
     #[tokio::test]
