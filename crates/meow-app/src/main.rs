@@ -139,6 +139,10 @@ struct Args {
     #[arg(long, hide = true)]
     managed_desktop: bool,
 
+    /// Print kernel version and supported runtime capabilities as JSON and exit.
+    #[arg(long)]
+    capabilities: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -272,6 +276,14 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+    if args.capabilities {
+        let payload = serde_json::json!({
+            "version": format!("v{VERSION}"),
+            "capabilities": meow_common::KERNEL_CAPABILITIES,
+        });
+        println!("{payload}");
+        return Ok(());
+    }
     meow_config::set_external_plugins_allowed(!args.no_external_plugins);
 
     // Hard-error on unsupported flags instead of silently ignoring them.

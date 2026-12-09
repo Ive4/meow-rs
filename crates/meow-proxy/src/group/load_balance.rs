@@ -1,21 +1,38 @@
 use async_trait::async_trait;
 use meow_common::adapter::AppRouteSourceOptions;
+use meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS;
 use meow_common::{
     AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
     ProviderSlot, Proxy, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
+use rand::Rng as _;
 use smol_str::SmolStr;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use super::lb_health::{
+    self, FailoverRecord, GroupHealthSnapshot, GroupHealthStatus, LbHealthHandoff,
+    LbHealthPolicy, LbHealthRegistry, MemberHealthSnapshot, MemberProbeStatus,
+};
 use super::{DialFailureTracker, UsageTracker};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LbStrategy {
     RoundRobin,
+    Random,
     ConsistentHashing,
+}
+
+impl LbStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RoundRobin => "round-robin",
+            Self::Random => "random",
+            Self::ConsistentHashing => "consistent-hashing",
+        }
+    }
 }
 
 pub struct LoadBalanceGroup {
@@ -28,6 +45,7 @@ pub struct LoadBalanceGroup {
     /// cannot declare groups), so member walks never recurse into another
     /// group's slot guards.
     provider_slots: Vec<ProviderSlot>,
+    provider_watches: Vec<tokio::sync::watch::Receiver<u64>>,
     strategy: LbStrategy,
     counter: AtomicUsize,
     /// Group health-check `url:` (upstream `TestUrl`) — pick-time member
@@ -35,6 +53,9 @@ pub struct LoadBalanceGroup {
     /// via `Proxy::test_url`.
     test_url: String,
     expected_status: String,
+    interval_secs: u64,
+    timeout_ms: u64,
+    lazy: bool,
     health: ProxyHealth,
     display: GroupDisplay,
     app_route_source_options: AppRouteSourceOptions,
@@ -45,6 +66,7 @@ pub struct LoadBalanceGroup {
     /// members too via `member_proxies()` (issue #543).
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    health_registry: Option<LbHealthRegistry>,
 }
 
 impl LoadBalanceGroup {
@@ -62,16 +84,21 @@ impl LoadBalanceGroup {
             name: SmolStr::from(name),
             static_proxies: proxies,
             provider_slots: slots,
+            provider_watches: Vec::new(),
             strategy,
             counter: AtomicUsize::new(0),
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             expected_status: String::new(),
+            interval_secs: 300,
+            timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
+            lazy: false,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
             app_route_source_options: AppRouteSourceOptions::default(),
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
+            health_registry: None,
         }
     }
 
@@ -107,7 +134,12 @@ impl LoadBalanceGroup {
     fn first_alive_member(&self) -> Option<Arc<dyn Proxy>> {
         let mut out = None;
         self.for_each_member(|p| {
-            if p.alive() {
+            let alive = if self.health_registry.is_some() {
+                self.eligible(p, false)
+            } else {
+                p.alive()
+            };
+            if alive {
                 out = Some(Arc::clone(p));
                 false
             } else {
@@ -121,11 +153,15 @@ impl LoadBalanceGroup {
     fn min_alive_delay(&self, mut delay: impl FnMut(&Arc<dyn Proxy>) -> u16) -> u16 {
         let mut best = 0u16;
         self.for_each_member(|p| {
-            if p.alive() {
-                let d = delay(p);
-                if d > 0 && (best == 0 || d < best) {
-                    best = d;
-                }
+            let d = if let Some(reg) = &self.health_registry {
+                reg.last_delay_if_healthy(p).unwrap_or(0)
+            } else if p.alive() {
+                delay(p)
+            } else {
+                0
+            };
+            if d > 0 && (best == 0 || d < best) {
+                best = d;
             }
             true
         });
@@ -164,6 +200,253 @@ impl LoadBalanceGroup {
         self
     }
 
+    #[must_use]
+    pub fn with_health_policy(mut self, policy: LbHealthPolicy) -> Self {
+        self.health_registry = Some(LbHealthRegistry::new(policy));
+        self
+    }
+
+    #[must_use]
+    pub fn with_probe_timing(mut self, interval_secs: u64, timeout_ms: u64, lazy: bool) -> Self {
+        self.interval_secs = interval_secs;
+        self.timeout_ms = timeout_ms;
+        self.lazy = lazy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_provider_watches(
+        mut self,
+        watches: Vec<tokio::sync::watch::Receiver<u64>>,
+    ) -> Self {
+        self.provider_watches = watches;
+        self
+    }
+
+    pub fn has_health_policy(&self) -> bool {
+        self.health_registry.is_some()
+    }
+
+    pub fn health_policy(&self) -> Option<&LbHealthPolicy> {
+        self.health_registry.as_ref().map(LbHealthRegistry::policy)
+    }
+
+    pub fn probe_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        self.health_registry
+            .as_ref()
+            .map(LbHealthRegistry::probe_wake)
+    }
+
+    pub fn provider_watches(&self) -> &[tokio::sync::watch::Receiver<u64>] {
+        &self.provider_watches
+    }
+
+    pub fn probe_timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.max(1))
+    }
+
+    pub fn sync_health_members(&self) -> usize {
+        let Some(reg) = &self.health_registry else {
+            return 0;
+        };
+        let members = self.member_proxies().unwrap_or_default();
+        reg.sync_members(&members).len()
+    }
+
+    pub async fn probe_pending_initial(&self, timeout: Duration) -> Option<Duration> {
+        let reg = self.health_registry.as_ref()?;
+        let members = self.member_proxies().unwrap_or_default();
+        let candidates = reg.sync_members(&members);
+        if !candidates.is_empty() {
+            let expected = (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
+            reg.probe_candidates(candidates, &self.test_url, expected, timeout)
+                .await;
+        }
+        reg.next_pending_delay()
+    }
+
+    pub async fn run_periodic_health_sweep(&self, timeout: Duration) -> (usize, usize, Option<Duration>) {
+        let Some(reg) = &self.health_registry else {
+            return (0, 0, None);
+        };
+        let members = self.member_proxies().unwrap_or_default();
+        let candidates = reg.all_candidates(&members);
+        let total = candidates.len();
+        let expected = (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
+        let passed = reg
+            .probe_candidates(candidates, &self.test_url, expected, timeout)
+            .await;
+        (passed, total, reg.next_pending_delay())
+    }
+
+    pub async fn run_due_retests(&self, timeout: Duration, include_probing: bool) -> Option<Duration> {
+        let reg = self.health_registry.as_ref()?;
+        let members = self.member_proxies().unwrap_or_default();
+        let candidates = reg.drain_due_retests(&members, include_probing);
+        if !candidates.is_empty() {
+            let expected = (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
+            reg.probe_candidates(candidates, &self.test_url, expected, timeout)
+                .await;
+        }
+        reg.next_pending_delay()
+    }
+
+    pub fn next_retest_delay(&self) -> Option<Duration> {
+        self.health_registry
+            .as_ref()
+            .and_then(LbHealthRegistry::next_pending_delay)
+    }
+
+    pub fn health_snapshot(&self) -> GroupHealthSnapshot {
+        let members = self.member_proxies().unwrap_or_default();
+        if let Some(reg) = &self.health_registry {
+            return reg.snapshot(
+                lb_health::GroupSnapshotMeta {
+                    group_name: &self.name,
+                    strategy: self.strategy.as_str(),
+                    probe_url: &self.test_url,
+                    expected_status: &self.expected_status,
+                    interval_secs: self.interval_secs,
+                    timeout_ms: self.timeout_ms,
+                    lazy: self.lazy,
+                },
+                &members,
+            );
+        }
+
+        let mut healthy_count = 0usize;
+        let mut evicted_count = 0usize;
+        let mut member_snaps = Vec::with_capacity(members.len());
+        for proxy in &members {
+            let (key, source_label, _) = lb_health::member_identity(proxy);
+            let alive = proxy.alive_for_url(&self.test_url);
+            if alive {
+                healthy_count += 1;
+            } else {
+                evicted_count += 1;
+            }
+            let delay = proxy.last_delay_for_url(&self.test_url);
+            let history = proxy.delay_history();
+            let last_checked_at = history.last().map(|h| h.time);
+            member_snaps.push(MemberHealthSnapshot {
+                source: key.source,
+                source_label,
+                name: key.name,
+                adapter_type: proxy.adapter_type(),
+                udp: proxy.support_udp(),
+                status: if alive {
+                    MemberProbeStatus::Healthy
+                } else {
+                    MemberProbeStatus::Evicted
+                },
+                consecutive_successes: u32::from(alive),
+                consecutive_failures: u32::from(!alive),
+                last_delay_ms: (delay > 0).then_some(delay),
+                last_error: (!alive).then(|| "probe failed".to_string()),
+                last_checked_at,
+                reason: None,
+            });
+        }
+        let matched_count = member_snaps.len();
+        let group_status = if matched_count == 0 {
+            GroupHealthStatus::NoMatchedNodes
+        } else if healthy_count > 0 {
+            GroupHealthStatus::Available
+        } else {
+            GroupHealthStatus::NoHealthyNodes
+        };
+        GroupHealthSnapshot {
+            group: self.name.clone(),
+            strategy: self.strategy.as_str(),
+            health_policy_enabled: false,
+            probe_url: self.test_url.clone(),
+            expected_status: self.expected_status.clone(),
+            interval_secs: self.interval_secs,
+            timeout_ms: self.timeout_ms,
+            lazy: self.lazy,
+            matched_count,
+            healthy_count,
+            probing_count: 0,
+            evicted_count,
+            group_status,
+            members: member_snaps,
+            last_failover: None,
+        }
+    }
+
+    pub async fn manual_retest(
+        &self,
+        target: Option<(&str, &str)>,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<GroupHealthSnapshot, String> {
+        let members = self.member_proxies().unwrap_or_default();
+        let effective_timeout = timeout.unwrap_or_else(|| self.probe_timeout());
+        let expected = (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
+
+        if let Some(reg) = &self.health_registry {
+            let mut candidates = reg.all_candidates(&members);
+            if let Some((source, name)) = target {
+                candidates.retain(|c| c.key.source == source && c.key.name == name);
+                if candidates.is_empty() {
+                    return Err(format!(
+                        "member (source='{source}', name='{name}') not found in group '{}'",
+                        self.name
+                    ));
+                }
+            }
+            reg.probe_candidates(candidates, &self.test_url, expected, effective_timeout)
+                .await;
+            return Ok(self.health_snapshot());
+        }
+
+        let mut legacy_targets = Vec::new();
+        for proxy in &members {
+            let (key, _, _) = lb_health::member_identity(proxy);
+            if let Some((source, name)) = target {
+                if key.source != source || key.name != name {
+                    continue;
+                }
+            }
+            legacy_targets.push((proxy.name().to_string(), Arc::clone(proxy)));
+        }
+        if let Some((source, name)) = target {
+            if legacy_targets.is_empty() {
+                return Err(format!(
+                    "member (source='{source}', name='{name}') not found in group '{}'",
+                    self.name
+                ));
+            }
+        }
+        let _ = crate::health::probe_many_bounded(
+            legacy_targets,
+            &self.test_url,
+            expected,
+            effective_timeout,
+            crate::health::PROVIDER_HEALTHCHECK_CONCURRENCY,
+        )
+        .await;
+        Ok(self.health_snapshot())
+    }
+
+    pub fn prepare_handoff(&self, prior: &Self) -> Option<LbHealthHandoff> {
+        let next_reg = self.health_registry.as_ref()?;
+        let prior_reg = prior.health_registry.as_ref()?;
+        if self.test_url != prior.test_url
+            || self.expected_status != prior.expected_status
+            || next_reg.policy() != prior_reg.policy()
+        {
+            return None;
+        }
+        Some(prior_reg.export_handoff())
+    }
+
+    pub fn install_handoff(&self, handoff: LbHealthHandoff) {
+        if let Some(reg) = &self.health_registry {
+            let members = self.member_proxies().unwrap_or_default();
+            reg.install_handoff(handoff, &members);
+        }
+    }
+
     /// Select a proxy from the alive set for a TCP connection.
     ///
     /// Returns `None` if no alive proxy exists.
@@ -177,13 +460,15 @@ impl LoadBalanceGroup {
         self.pick(metadata, true, true)
     }
 
-    /// Eligibility for a pick: alive for the group's test URL (upstream
-    /// `AliveForTestUrl(testUrl)` — for leaf adapters the single health
-    /// flag makes this identical to `alive()`), and UDP-capable when the
-    /// pick is for a UDP flow (upstream LB does not filter by UDP — that
-    /// asymmetry is local).
+    /// Eligibility for a pick: alive for the group's test URL (or healthy in
+    /// the group-isolated `LbHealthRegistry` when `health_policy` is active),
+    /// and UDP-capable when the pick is for a UDP flow.
     fn eligible(&self, p: &Arc<dyn Proxy>, udp_only: bool) -> bool {
-        p.alive_for_url(&self.test_url) && (!udp_only || p.support_udp())
+        let healthy = match &self.health_registry {
+            Some(reg) => reg.is_healthy(p),
+            None => p.alive_for_url(&self.test_url),
+        };
+        healthy && (!udp_only || p.support_udp())
     }
 
     /// One immutable member snapshot per pick — statics first, then each
@@ -259,6 +544,14 @@ impl LoadBalanceGroup {
                 };
                 Some(eligible[c % eligible.len()])
             }
+            LbStrategy::Random => {
+                let eligible: Vec<usize> = (0..count).filter(|&i| usable(i)).collect();
+                if eligible.is_empty() {
+                    return None;
+                }
+                let idx = rand::rng().random_range(0..eligible.len());
+                Some(eligible[idx])
+            }
             LbStrategy::ConsistentHashing => {
                 // mihomo `strategyConsistentHashing`: jump-hash the
                 // destination key over the FULL member list; on an
@@ -285,6 +578,134 @@ impl LoadBalanceGroup {
         if matches!(self.strategy, LbStrategy::RoundRobin) {
             self.counter.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn pick_failover_member(
+        &self,
+        metadata: &Metadata,
+        preferred: &Arc<dyn Proxy>,
+        blocked: &[(SmolStr, Duration)],
+    ) -> Option<Arc<dyn Proxy>> {
+        let members = self.member_proxies().unwrap_or_default();
+        let (preferred_key, _, _) = lb_health::member_identity(preferred);
+        let usable = |p: &Arc<dyn Proxy>| {
+            self.eligible(p, false)
+                && !blocked.iter().any(|(name, _)| name == p.name())
+                && lb_health::member_identity(p).0 != preferred_key
+        };
+        match self.strategy {
+            LbStrategy::RoundRobin => {
+                let count = members.len();
+                if count == 0 {
+                    return None;
+                }
+                let start = members
+                    .iter()
+                    .position(|p| lb_health::member_identity(p).0 == preferred_key)
+                    .map_or(0, |pos| (pos + 1) % count);
+                (0..count)
+                    .map(|off| (start + off) % count)
+                    .find(|&i| usable(&members[i]))
+                    .map(|i| Arc::clone(&members[i]))
+            }
+            LbStrategy::Random => {
+                let eligible: Vec<usize> = (0..members.len())
+                    .filter(|&i| usable(&members[i]))
+                    .collect();
+                if eligible.is_empty() {
+                    return None;
+                }
+                let idx = rand::rng().random_range(0..eligible.len());
+                Some(Arc::clone(&members[eligible[idx]]))
+            }
+            LbStrategy::ConsistentHashing => {
+                let count = members.len();
+                if count == 0 {
+                    return None;
+                }
+                let mut key = fnv1a64(get_key(metadata).as_bytes());
+                for _ in 0..5 {
+                    let idx = jump_hash(key, count) as usize;
+                    if usable(&members[idx]) {
+                        return Some(Arc::clone(&members[idx]));
+                    }
+                    key = key.wrapping_add(1);
+                }
+                (0..count)
+                    .find(|&i| usable(&members[i]))
+                    .map(|i| Arc::clone(&members[i]))
+            }
+        }
+    }
+
+    fn handle_policy_dial_failure(&self, reg: &LbHealthRegistry, member: &Arc<dyn Proxy>, err: &MeowError) {
+        if is_exempt_from_member_health(member)
+            || err.is_capability_error()
+            || err.is_local_resource_error()
+            || is_explicit_target_rejection(err)
+        {
+            return;
+        }
+        if reg.policy().evict_on_refused && is_proxy_connection_refused(err) {
+            reg.evict_immediately(member, err.to_string());
+        } else {
+            let (key, _, _) = lb_health::member_identity(member);
+            reg.request_retest(key, Duration::ZERO);
+        }
+    }
+}
+
+fn is_exempt_from_member_health(member: &Arc<dyn Proxy>) -> bool {
+    matches!(
+        member.adapter_type(),
+        AdapterType::Direct
+            | AdapterType::Compatible
+            | AdapterType::Reject
+            | AdapterType::RejectDrop
+            | AdapterType::Pass
+            | AdapterType::PassRule
+    )
+}
+
+fn is_explicit_target_rejection(err: &MeowError) -> bool {
+    match err {
+        MeowError::Socks5ConnectFailed(0x02 | 0x05)
+        | MeowError::HttpConnectFailed(403 | 404 | 410 | 451) => true,
+        MeowError::RelayHopFailed { source, .. } => is_explicit_target_rejection(source),
+        _ => false,
+    }
+}
+
+fn is_proxy_connection_refused(err: &MeowError) -> bool {
+    if is_explicit_target_rejection(err)
+        || err.is_capability_error()
+        || err.is_local_resource_error()
+    {
+        return false;
+    }
+    err.is_io_kind(std::io::ErrorKind::ConnectionRefused)
+        || err.to_string().to_ascii_lowercase().contains("connection refused")
+}
+
+/// Wait until any live provider watch updates. Closed watches are pruned so
+/// dropped senders never cause a busy wake loop.
+pub async fn wait_any_provider_watch(watches: &mut Vec<tokio::sync::watch::Receiver<u64>>) {
+    loop {
+        if watches.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        let (res, idx) = {
+            let futs: Vec<_> = watches
+                .iter_mut()
+                .map(|rx| Box::pin(rx.changed()))
+                .collect();
+            let (res, idx, _) = futures::future::select_all(futs).await;
+            (res, idx)
+        };
+        if res.is_ok() {
+            return;
+        }
+        watches.swap_remove(idx);
     }
 }
 
@@ -410,14 +831,123 @@ impl ProxyAdapter for LoadBalanceGroup {
         if let Some(target) = &front_hop {
             super::note_front_hop_member(&self.chain_health, target, &proxy);
         }
-        let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
-        Ok(match front_hop {
-            Some(target) => {
-                super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
+        let Some(reg) = &self.health_registry else {
+            let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
+            let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
+            return Ok(match front_hop {
+                Some(target) => {
+                    super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
+                }
+                None => conn,
+            });
+        };
+
+        let deadline = meow_common::dial::dial_deadline();
+        struct PolicyDeadlineGuard<'a> {
+            reg: &'a LbHealthRegistry,
+            member: &'a Arc<dyn Proxy>,
+            deadline: Option<tokio::time::Instant>,
+        }
+        impl Drop for PolicyDeadlineGuard<'_> {
+            fn drop(&mut self) {
+                if self
+                    .deadline
+                    .is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
+                    let (key, _, _) = lb_health::member_identity(self.member);
+                    self.reg.request_retest(key, Duration::ZERO);
+                }
             }
-            None => conn,
-        })
+        }
+
+        let mut drop_guard = PolicyDeadlineGuard {
+            reg,
+            member: &proxy,
+            deadline,
+        };
+        let (result, front_failed, _) =
+            super::dial_scoped(&proxy, deadline, proxy.dial_tcp(metadata)).await;
+        drop_guard.deadline = None;
+
+        let err = match result {
+            Ok(conn) => {
+                return Ok(match front_hop {
+                    Some(target) => super::watch_front_hop(
+                        conn,
+                        &self.name,
+                        &self.chain_health,
+                        target,
+                        &proxy,
+                    ),
+                    None => conn,
+                });
+            }
+            Err(err) => err,
+        };
+
+        if front_failed {
+            return Err(err);
+        }
+
+        self.handle_policy_dial_failure(reg, &proxy, &err);
+
+        let node_attributable = !err.is_capability_error()
+            && !err.is_local_resource_error()
+            && !is_explicit_target_rejection(&err);
+        let within_budget = deadline.is_none_or(|d| tokio::time::Instant::now() < d);
+
+        if node_attributable && reg.policy().dial_failover && within_budget {
+            let blocked = front_hop
+                .as_ref()
+                .map(|target| self.chain_health.blocked(target))
+                .unwrap_or_default();
+            if let Some(alt) = self.pick_failover_member(metadata, &proxy, &blocked) {
+                if let Some(target) = &front_hop {
+                    super::note_front_hop_member(&self.chain_health, target, &alt);
+                }
+                let mut alt_guard = PolicyDeadlineGuard {
+                    reg,
+                    member: &alt,
+                    deadline,
+                };
+                let (alt_res, alt_front_failed, _) =
+                    super::dial_scoped(&alt, deadline, alt.dial_tcp(metadata)).await;
+                alt_guard.deadline = None;
+
+                let (from_key, _, _) = lb_health::member_identity(&proxy);
+                let (to_key, _, _) = lb_health::member_identity(&alt);
+                reg.record_failover(FailoverRecord {
+                    at: SystemTime::now(),
+                    from_source: from_key.source,
+                    from_name: from_key.name,
+                    to_source: to_key.source,
+                    to_name: to_key.name,
+                    reason: err.to_string(),
+                    succeeded: alt_res.is_ok(),
+                });
+
+                return match alt_res {
+                    Ok(conn) => Ok(match front_hop {
+                        Some(target) => super::watch_front_hop(
+                            conn,
+                            &self.name,
+                            &self.chain_health,
+                            target,
+                            &alt,
+                        ),
+                        None => conn,
+                    }),
+                    Err(alt_err) => {
+                        if !alt_front_failed {
+                            self.handle_policy_dial_failure(reg, &alt, &alt_err);
+                        }
+                        Err(alt_err)
+                    }
+                };
+            }
+        }
+
+        Err(err)
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
@@ -437,8 +967,19 @@ impl ProxyAdapter for LoadBalanceGroup {
                     MeowError::NoProxyAvailable
                 }
             })?;
-        let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        attempt.run(proxy.dial_udp(metadata)).await
+        let Some(reg) = &self.health_registry else {
+            let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
+            return attempt.run(proxy.dial_udp(metadata)).await;
+        };
+        let deadline = meow_common::dial::dial_deadline();
+        let (result, front_failed, _) =
+            super::dial_scoped(&proxy, deadline, proxy.dial_udp(metadata)).await;
+        if let Err(err) = &result {
+            if !front_failed {
+                self.handle_policy_dial_failure(reg, &proxy, err);
+            }
+        }
+        result
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
@@ -471,10 +1012,16 @@ impl Proxy for LoadBalanceGroup {
     fn alive(&self) -> bool {
         // Own `health` bit AND delegated member liveness — see
         // `FallbackGroup::alive` (issue #681).
+        if self.health_registry.is_some() {
+            return self.health.alive() && self.any_member(|p| self.eligible(p, false));
+        }
         self.health.alive() && self.any_member(|p| p.alive())
     }
 
     fn alive_for_url(&self, url: &str) -> bool {
+        if self.health_registry.is_some() {
+            return self.alive();
+        }
         self.health.alive() && self.any_member(|p| p.alive_for_url(url))
     }
 
@@ -1628,5 +2175,484 @@ mod tests {
         assert!(!g.alive() && !g.alive_for_url("https://x"));
         g.health().record_delay(50);
         assert!(g.alive());
+    }
+
+    #[derive(Clone)]
+    enum MockDialBehavior {
+        Ok,
+        Fail(fn() -> MeowError),
+        Hang,
+    }
+
+    struct PolicyMockProxy {
+        name: String,
+        node: meow_common::adapter::AppRouteNode,
+        health: ProxyHealth,
+        udp: bool,
+        probe_status: std::sync::Mutex<Option<u16>>,
+        dial_behavior: std::sync::Mutex<MockDialBehavior>,
+        dials: AtomicUsize,
+        probes: AtomicUsize,
+    }
+
+    impl PolicyMockProxy {
+        fn new(name: &str, source: &str, digest_seed: u8, udp: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                node: meow_common::adapter::AppRouteNode::new(Some(source), [digest_seed; 32])
+                    .with_source_metadata(Some(source), Some(&format!("Label {source}"))),
+                health: ProxyHealth::new(),
+                udp,
+                probe_status: std::sync::Mutex::new(Some(204)),
+                dial_behavior: std::sync::Mutex::new(MockDialBehavior::Ok),
+                dials: AtomicUsize::new(0),
+                probes: AtomicUsize::new(0),
+            })
+        }
+
+        fn set_probe_status(&self, status: Option<u16>) {
+            *self.probe_status.lock().unwrap() = status;
+        }
+
+        fn set_dial_behavior(&self, behavior: MockDialBehavior) {
+            *self.dial_behavior.lock().unwrap() = behavior;
+        }
+
+        fn dial_count(&self) -> usize {
+            self.dials.load(Ordering::Relaxed)
+        }
+
+        fn probe_count(&self) -> usize {
+            self.probes.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl ProxyAdapter for PolicyMockProxy {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn adapter_type(&self) -> AdapterType {
+            AdapterType::Shadowsocks
+        }
+        fn addr(&self) -> &str {
+            "127.0.0.1:443"
+        }
+        fn support_udp(&self) -> bool {
+            self.udp
+        }
+        async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+            if metadata.conn_type == meow_common::ConnType::Tunnel {
+                self.probes.fetch_add(1, Ordering::Relaxed);
+                let status = *self.probe_status.lock().unwrap();
+                let Some(code) = status else {
+                    return Err(MeowError::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "probe refused",
+                    )));
+                };
+                let (client, mut server) = tokio::io::duplex(512);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 256];
+                    let _ = server.read(&mut buf).await;
+                    let resp = format!("HTTP/1.1 {code} Test\r\nContent-Length: 0\r\n\r\n");
+                    let _ = server.write_all(resp.as_bytes()).await;
+                    let _ = server.shutdown().await;
+                });
+                return Ok(Box::new(crate::group::test_support::DuplexConn(client)));
+            }
+
+            self.dials.fetch_add(1, Ordering::Relaxed);
+            let behavior = self.dial_behavior.lock().unwrap().clone();
+            match behavior {
+                MockDialBehavior::Ok => {
+                    let (client, _server) = tokio::io::duplex(256);
+                    Ok(Box::new(crate::group::test_support::DuplexConn(client)))
+                }
+                MockDialBehavior::Fail(make_err) => Err(make_err()),
+                MockDialBehavior::Hang => std::future::pending().await,
+            }
+        }
+        async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+            self.dials.fetch_add(1, Ordering::Relaxed);
+            let behavior = self.dial_behavior.lock().unwrap().clone();
+            match behavior {
+                MockDialBehavior::Ok => Err(MeowError::Proxy("mock udp ok-marker".into())),
+                MockDialBehavior::Fail(make_err) => Err(make_err()),
+                MockDialBehavior::Hang => std::future::pending().await,
+            }
+        }
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl Proxy for PolicyMockProxy {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            self.health.last_delay()
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            self.health.delay_history()
+        }
+        fn app_route_node(&self) -> Option<&meow_common::adapter::AppRouteNode> {
+            Some(&self.node)
+        }
+    }
+
+    fn policy_group(
+        name: &str,
+        strategy: LbStrategy,
+        slots: Vec<ProviderSlot>,
+        policy: LbHealthPolicy,
+    ) -> LoadBalanceGroup {
+        LoadBalanceGroup::new_with_providers(name, vec![], strategy, slots)
+            .with_test_url("http://probe.test/204".to_string())
+            .with_expected_status("204".to_string())
+            .with_probe_timing(30, 1000, true)
+            .with_health_policy(policy)
+    }
+
+    #[test]
+    fn random_strategy_picks_across_eligible_members() {
+        let a = MockProxy::new("A");
+        let b = MockProxy::new("B");
+        let c = MockProxy::new("C");
+        c.set_alive(false);
+        let group = LoadBalanceGroup::new("rand", vec![a, b, c], LbStrategy::Random);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let pick = group.select(&Metadata::default()).unwrap();
+            assert_ne!(pick.name(), "C", "dead member must never be picked");
+            seen.insert(pick.name().to_string());
+        }
+        assert_eq!(seen.len(), 2, "random must distribute across both alive members");
+    }
+
+    #[tokio::test]
+    async fn health_policy_initial_probing_blocks_until_first_probe_passes() {
+        let a = PolicyMockProxy::new("HK-01", "sub-a", 1, false);
+        let b = PolicyMockProxy::new("HK-02", "sub-b", 2, false);
+        b.set_probe_status(Some(500));
+        let group = policy_group(
+            "lb-init",
+            LbStrategy::RoundRobin,
+            vec![slot_of(vec![Arc::clone(&a) as Arc<dyn Proxy>]), slot_of(vec![Arc::clone(&b) as Arc<dyn Proxy>])],
+            LbHealthPolicy::default(),
+        );
+
+        let snap_before = group.health_snapshot();
+        assert_eq!(snap_before.group_status, GroupHealthStatus::Probing);
+        assert_eq!(snap_before.probing_count, 2);
+        assert!(group.select(&Metadata::default()).is_none());
+
+        group.probe_pending_initial(Duration::from_secs(1)).await;
+        let snap_after = group.health_snapshot();
+        assert_eq!(snap_after.group_status, GroupHealthStatus::Available);
+        assert_eq!(snap_after.healthy_count, 1);
+        assert_eq!(snap_after.probing_count, 1);
+        assert_eq!(group.select(&Metadata::default()).unwrap().name(), "HK-01");
+    }
+
+    #[tokio::test]
+    async fn health_policy_two_consecutive_failures_evict_and_two_successes_recover() {
+        let a = PolicyMockProxy::new("HK-01", "sub-a", 1, false);
+        let group = policy_group(
+            "lb-thresh",
+            LbStrategy::RoundRobin,
+            vec![slot_of(vec![Arc::clone(&a) as Arc<dyn Proxy>])],
+            LbHealthPolicy {
+                confirm_delay: Duration::from_millis(5),
+                ..LbHealthPolicy::default()
+            },
+        );
+        group.probe_pending_initial(Duration::from_secs(1)).await;
+        assert_eq!(group.health_snapshot().healthy_count, 1);
+
+        // 1st failure: stays healthy and schedules confirmation probe.
+        a.set_probe_status(Some(500));
+        let (_, _, next_confirm) = group.run_periodic_health_sweep(Duration::from_secs(1)).await;
+        assert!(next_confirm.is_some());
+        let s1 = group.health_snapshot();
+        assert_eq!(s1.members[0].status, MemberProbeStatus::Healthy);
+        assert_eq!(s1.members[0].consecutive_failures, 1);
+
+        // Wait confirm delay and run 2nd failure -> evicted.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        group.run_due_retests(Duration::from_secs(1), true).await;
+        let s2 = group.health_snapshot();
+        assert_eq!(s2.members[0].status, MemberProbeStatus::Evicted);
+        assert_eq!(s2.group_status, GroupHealthStatus::NoHealthyNodes);
+        assert!(group.select(&Metadata::default()).is_none());
+
+        // 1st recovery probe: still evicted (recovery_threshold = 2).
+        a.set_probe_status(Some(204));
+        group.run_periodic_health_sweep(Duration::from_secs(1)).await;
+        let s3 = group.health_snapshot();
+        assert_eq!(s3.members[0].status, MemberProbeStatus::Evicted);
+        assert_eq!(s3.members[0].consecutive_successes, 1);
+
+        // 2nd recovery probe: transitions back to Healthy.
+        group.run_periodic_health_sweep(Duration::from_secs(1)).await;
+        let s4 = group.health_snapshot();
+        assert_eq!(s4.members[0].status, MemberProbeStatus::Healthy);
+        assert_eq!(s4.members[0].consecutive_successes, 2);
+        assert!(group.select(&Metadata::default()).is_some());
+    }
+
+    #[tokio::test]
+    async fn health_policy_same_name_across_sources_isolated_and_failover() {
+        let a = PolicyMockProxy::new("香港 01", "sub-a", 1, false);
+        let b = PolicyMockProxy::new("香港 01", "sub-b", 2, false);
+        a.set_dial_behavior(MockDialBehavior::Fail(|| {
+            MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "connection refused",
+            ))
+        }));
+        let group = policy_group(
+            "lb-dup",
+            LbStrategy::RoundRobin,
+            vec![
+                slot_of(vec![Arc::clone(&a) as Arc<dyn Proxy>]),
+                slot_of(vec![Arc::clone(&b) as Arc<dyn Proxy>]),
+            ],
+            LbHealthPolicy::default(),
+        );
+        group.probe_pending_initial(Duration::from_secs(1)).await;
+        assert_eq!(group.health_snapshot().healthy_count, 2);
+
+        // First dial picks sub-a's 香港 01, refuses, evicts ONLY sub-a, and fails over to sub-b's 香港 01!
+        let conn = group.dial_tcp(&meta_dst_host("example.com")).await;
+        assert!(conn.is_ok(), "failover must succeed via sub-b same-name node");
+        assert_eq!(a.dial_count(), 1);
+        assert_eq!(b.dial_count(), 1);
+
+        let snap = group.health_snapshot();
+        assert_eq!(snap.healthy_count, 1);
+        assert_eq!(snap.evicted_count, 1);
+        let sub_a = snap.members.iter().find(|m| m.source == "sub-a").unwrap();
+        let sub_b = snap.members.iter().find(|m| m.source == "sub-b").unwrap();
+        assert_eq!(sub_a.status, MemberProbeStatus::Evicted);
+        assert_eq!(sub_b.status, MemberProbeStatus::Healthy);
+        let failover = snap.last_failover.expect("failover must be recorded");
+        assert!(failover.succeeded);
+        assert_eq!(failover.from_source, "sub-a");
+        assert_eq!(failover.to_source, "sub-b");
+        assert_eq!(failover.from_name, "香港 01");
+        assert_eq!(failover.to_name, "香港 01");
+    }
+
+    #[tokio::test]
+    async fn health_policy_tcp_single_failover_strategies_and_exemptions() {
+        for strategy in [
+            LbStrategy::RoundRobin,
+            LbStrategy::Random,
+            LbStrategy::ConsistentHashing,
+        ] {
+            let a = PolicyMockProxy::new("n1", "s1", 1, false);
+            let b = PolicyMockProxy::new("n2", "s2", 2, false);
+            let c = PolicyMockProxy::new("n3", "s3", 3, false);
+            a.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("handshake failed".into())));
+            b.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("handshake failed".into())));
+            c.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("handshake failed".into())));
+            let group = policy_group(
+                "lb-single-retry",
+                strategy,
+                vec![slot_of(vec![
+                    Arc::clone(&a) as Arc<dyn Proxy>,
+                    Arc::clone(&b) as Arc<dyn Proxy>,
+                    Arc::clone(&c) as Arc<dyn Proxy>,
+                ])],
+                LbHealthPolicy::default(),
+            );
+            group.probe_pending_initial(Duration::from_secs(1)).await;
+            let err = group.dial_tcp(&meta_dst_host("example.com")).await;
+            assert!(err.is_err());
+            let total_dials = a.dial_count() + b.dial_count() + c.dial_count();
+            assert_eq!(
+                total_dials, 2,
+                "strategy {strategy:?} must attempt preferred + at most 1 failover candidate"
+            );
+            assert!(!group.health_snapshot().last_failover.unwrap().succeeded);
+        }
+
+        // Target rejection, capability error, local resource error must NOT failover or evict.
+        for make_err in [
+            (|| MeowError::Socks5ConnectFailed(0x05)) as fn() -> MeowError,
+            || MeowError::NotSupported("no".into()),
+            || MeowError::Io(meow_common::local_resource_limit("fd limit")),
+        ] {
+            let a = PolicyMockProxy::new("n1", "s1", 1, false);
+            let b = PolicyMockProxy::new("n2", "s2", 2, false);
+            a.set_dial_behavior(MockDialBehavior::Fail(make_err));
+            let group = policy_group(
+                "lb-exempt",
+                LbStrategy::RoundRobin,
+                vec![slot_of(vec![
+                    Arc::clone(&a) as Arc<dyn Proxy>,
+                    Arc::clone(&b) as Arc<dyn Proxy>,
+                ])],
+                LbHealthPolicy::default(),
+            );
+            group.probe_pending_initial(Duration::from_secs(1)).await;
+            assert!(group.dial_tcp(&meta_dst_host("example.com")).await.is_err());
+            assert_eq!(a.dial_count(), 1);
+            assert_eq!(b.dial_count(), 0, "exempt errors must not trigger failover");
+            assert_eq!(group.health_snapshot().healthy_count, 2);
+            assert!(group.health_snapshot().last_failover.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn health_policy_timeout_exhausting_budget_skips_failover_and_queues_retest() {
+        let a = PolicyMockProxy::new("n1", "s1", 1, false);
+        let b = PolicyMockProxy::new("n2", "s2", 2, false);
+        a.set_dial_behavior(MockDialBehavior::Hang);
+        let group = policy_group(
+            "lb-budget",
+            LbStrategy::RoundRobin,
+            vec![slot_of(vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ])],
+            LbHealthPolicy::default(),
+        );
+        group.probe_pending_initial(Duration::from_secs(1)).await;
+
+        let res = meow_common::dial::with_dial_deadline(
+            tokio::time::Instant::now() + Duration::from_millis(30),
+            group.dial_tcp(&meta_dst_host("example.com")),
+        )
+        .await;
+        let timed_out = match res {
+            Ok(inner) => inner.is_err(),
+            Err(_) => true,
+        };
+        assert!(timed_out, "hanging primary must exhaust dial budget");
+        assert_eq!(a.dial_count(), 1);
+        assert_eq!(
+            b.dial_count(),
+            0,
+            "exhausted dial budget must not redial another candidate"
+        );
+        assert!(
+            group.next_retest_delay().is_some(),
+            "timed-out primary must have a coalesced retest queued for subsequent connections"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_policy_udp_does_not_failover() {
+        let a = PolicyMockProxy::new("u1", "s1", 1, true);
+        let b = PolicyMockProxy::new("u2", "s2", 2, true);
+        a.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("udp fail".into())));
+        let group = policy_group(
+            "lb-udp",
+            LbStrategy::RoundRobin,
+            vec![slot_of(vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ])],
+            LbHealthPolicy::default(),
+        );
+        group.probe_pending_initial(Duration::from_secs(1)).await;
+        let _ = group.dial_udp(&meta_dst_host("example.com")).await;
+        assert_eq!(a.dial_count(), 1);
+        assert_eq!(b.dial_count(), 0, "UDP must never failover");
+    }
+
+    #[tokio::test]
+    async fn health_policy_digest_change_resets_only_changed_member() {
+        let a1 = PolicyMockProxy::new("A", "sub-1", 1, false);
+        let b1 = PolicyMockProxy::new("B", "sub-1", 2, false);
+        let slot = slot_of(vec![
+            Arc::clone(&a1) as Arc<dyn Proxy>,
+            Arc::clone(&b1) as Arc<dyn Proxy>,
+        ]);
+        let group = policy_group(
+            "lb-refresh",
+            LbStrategy::RoundRobin,
+            vec![Arc::clone(&slot)],
+            LbHealthPolicy::default(),
+        );
+        group.probe_pending_initial(Duration::from_secs(1)).await;
+        assert_eq!(group.health_snapshot().healthy_count, 2);
+
+        // Provider refreshes: A keeps digest 1, B changes to digest 99, C is added.
+        let a2 = PolicyMockProxy::new("A", "sub-1", 1, false);
+        let b2 = PolicyMockProxy::new("B", "sub-1", 99, false);
+        let c2 = PolicyMockProxy::new("C", "sub-1", 3, false);
+        *slot.write() = vec![
+            Arc::clone(&a2) as Arc<dyn Proxy>,
+            Arc::clone(&b2) as Arc<dyn Proxy>,
+            Arc::clone(&c2) as Arc<dyn Proxy>,
+        ];
+
+        let snap = group.health_snapshot();
+        assert_eq!(snap.healthy_count, 1, "only unchanged A stays healthy");
+        assert_eq!(snap.probing_count, 2, "changed B and new C reset to probing");
+        let a_snap = snap.members.iter().find(|m| m.name == "A").unwrap();
+        let b_snap = snap.members.iter().find(|m| m.name == "B").unwrap();
+        let c_snap = snap.members.iter().find(|m| m.name == "C").unwrap();
+        assert_eq!(a_snap.status, MemberProbeStatus::Healthy);
+        assert_eq!(b_snap.status, MemberProbeStatus::Probing);
+        assert_eq!(c_snap.status, MemberProbeStatus::Probing);
+    }
+
+    #[tokio::test]
+    async fn health_policy_two_groups_different_probe_targets_isolated() {
+        let shared = PolicyMockProxy::new("shared", "sub-1", 1, false);
+        let shared_dyn: Arc<dyn Proxy> = Arc::clone(&shared) as Arc<dyn Proxy>;
+
+        let g1 = LoadBalanceGroup::new_with_providers(
+            "g1",
+            vec![],
+            LbStrategy::RoundRobin,
+            vec![slot_of(vec![Arc::clone(&shared_dyn)])],
+        )
+        .with_test_url("http://probe-ok.test/204".to_string())
+        .with_expected_status("204".to_string())
+        .with_health_policy(LbHealthPolicy {
+            failure_threshold: 1,
+            ..LbHealthPolicy::default()
+        });
+
+        let g2 = LoadBalanceGroup::new_with_providers(
+            "g2",
+            vec![],
+            LbStrategy::RoundRobin,
+            vec![slot_of(vec![shared_dyn])],
+        )
+        .with_test_url("http://probe-fail.test/204".to_string())
+        .with_expected_status("204".to_string())
+        .with_health_policy(LbHealthPolicy {
+            failure_threshold: 1,
+            ..LbHealthPolicy::default()
+        });
+
+        shared.set_probe_status(Some(204));
+        g1.probe_pending_initial(Duration::from_secs(1)).await;
+        shared.set_probe_status(Some(500));
+        g2.probe_pending_initial(Duration::from_secs(1)).await;
+
+        assert_eq!(g1.health_snapshot().healthy_count, 1);
+        assert_eq!(g2.health_snapshot().healthy_count, 0);
+        assert!(g1.select(&Metadata::default()).is_some());
+        assert!(g2.select(&Metadata::default()).is_none());
+        assert_eq!(
+            shared.probe_count(),
+            2,
+            "each group probed independently without mutating shared leaf health"
+        );
     }
 }

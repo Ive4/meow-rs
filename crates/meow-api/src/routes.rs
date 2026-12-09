@@ -544,6 +544,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/group", get(get_groups))
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
+        .route("/group/{name}/health", get(get_group_health))
+        .route("/group/{name}/health/retest", post(retest_group_health))
         .route(
             "/rules",
             get(get_rules).post(replace_rules).put(update_rule_at_index),
@@ -724,12 +726,14 @@ async fn hello() -> Json<HelloResponse> {
 struct VersionResponse {
     version: String,
     meta: bool,
+    capabilities: &'static [&'static str],
 }
 
 async fn version() -> Json<VersionResponse> {
     Json(VersionResponse {
         version: format!("v{}", meow_common::FORK_VERSION),
         meta: true,
+        capabilities: meow_common::KERNEL_CAPABILITIES,
     })
 }
 
@@ -4578,6 +4582,180 @@ async fn get_group_delay(
         return msg_err(StatusCode::GATEWAY_TIMEOUT, "Timeout");
     }
     Json(result).into_response()
+}
+
+fn system_time_rfc3339(ts: std::time::SystemTime) -> Option<String> {
+    use time::format_description::well_known::Rfc3339;
+    time::OffsetDateTime::from(ts).format(&Rfc3339).ok()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupMemberHealthInfo {
+    source: String,
+    source_label: Option<String>,
+    name: String,
+    #[serde(rename = "type")]
+    proxy_type: String,
+    udp: bool,
+    status: &'static str,
+    consecutive_successes: u32,
+    consecutive_failures: u32,
+    last_delay_ms: Option<u16>,
+    last_error: Option<String>,
+    last_checked_at: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupFailoverInfo {
+    at: Option<String>,
+    from_source: String,
+    from_name: String,
+    to_source: String,
+    to_name: String,
+    reason: String,
+    succeeded: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupHealthResponse {
+    group: String,
+    strategy: &'static str,
+    health_policy_enabled: bool,
+    probe_url: String,
+    expected_status: String,
+    interval_secs: u64,
+    timeout_ms: u64,
+    lazy: bool,
+    matched_count: usize,
+    healthy_count: usize,
+    probing_count: usize,
+    evicted_count: usize,
+    group_status: &'static str,
+    members: Vec<GroupMemberHealthInfo>,
+    last_failover: Option<GroupFailoverInfo>,
+}
+
+impl GroupHealthResponse {
+    fn from_snapshot(snap: meow_proxy::GroupHealthSnapshot) -> Self {
+        Self {
+            group: snap.group.to_string(),
+            strategy: snap.strategy,
+            health_policy_enabled: snap.health_policy_enabled,
+            probe_url: snap.probe_url,
+            expected_status: snap.expected_status,
+            interval_secs: snap.interval_secs,
+            timeout_ms: snap.timeout_ms,
+            lazy: snap.lazy,
+            matched_count: snap.matched_count,
+            healthy_count: snap.healthy_count,
+            probing_count: snap.probing_count,
+            evicted_count: snap.evicted_count,
+            group_status: snap.group_status.as_str(),
+            members: snap
+                .members
+                .into_iter()
+                .map(|m| GroupMemberHealthInfo {
+                    source: m.source.to_string(),
+                    source_label: m.source_label.map(|s| s.to_string()),
+                    name: m.name.to_string(),
+                    proxy_type: m.adapter_type.to_string(),
+                    udp: m.udp,
+                    status: m.status.as_str(),
+                    consecutive_successes: m.consecutive_successes,
+                    consecutive_failures: m.consecutive_failures,
+                    last_delay_ms: m.last_delay_ms,
+                    last_error: m.last_error,
+                    last_checked_at: m.last_checked_at.and_then(system_time_rfc3339),
+                    reason: m.reason,
+                })
+                .collect(),
+            last_failover: snap.last_failover.map(|f| GroupFailoverInfo {
+                at: system_time_rfc3339(f.at),
+                from_source: f.from_source.to_string(),
+                from_name: f.from_name.to_string(),
+                to_source: f.to_source.to_string(),
+                to_name: f.to_name.to_string(),
+                reason: f.reason,
+                succeeded: f.succeeded,
+            }),
+        }
+    }
+}
+
+async fn get_group_health(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let route = state.tunnel.route_snapshot();
+    let Some(lb) = route.proxies.get(name.as_str()).and_then(|proxy| {
+        proxy
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::LoadBalanceGroup>())
+    }) else {
+        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+    };
+    Json(GroupHealthResponse::from_snapshot(lb.health_snapshot())).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RetestGroupBody {
+    source: Option<String>,
+    name: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn retest_group_health(
+    State(state): State<Arc<AppState>>,
+    Path(group_name): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: RetestGroupBody = if body.is_empty() {
+        RetestGroupBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => return msg_err(StatusCode::BAD_REQUEST, &format!("invalid request: {err}")),
+        }
+    };
+
+    if let Some(timeout_ms) = req.timeout_ms {
+        if timeout_ms == 0 || timeout_ms > meow_common::health_check::MAX_DELAY_TEST_TIMEOUT_MS {
+            return msg_err(StatusCode::BAD_REQUEST, "timeoutMs out of range");
+        }
+    }
+    let target = match (req.source.as_deref(), req.name.as_deref()) {
+        (None, None) => None,
+        (src, Some(member_name)) if !member_name.is_empty() => {
+            Some((src.unwrap_or(""), member_name))
+        }
+        _ => {
+            return msg_err(
+                StatusCode::BAD_REQUEST,
+                "name is required when specifying a target member",
+            )
+        }
+    };
+
+    let route = state.tunnel.route_snapshot();
+    let Some(group) = route.proxies.get(group_name.as_str()).cloned() else {
+        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+    };
+    let Some(lb) = group
+        .as_any()
+        .and_then(|any| any.downcast_ref::<meow_proxy::LoadBalanceGroup>())
+    else {
+        return msg_err(StatusCode::NOT_FOUND, "resource not found");
+    };
+    let timeout = req.timeout_ms.map(Duration::from_millis);
+    match lb.manual_retest(target, timeout).await {
+        Ok(snapshot) => Json(GroupHealthResponse::from_snapshot(snapshot)).into_response(),
+        Err(msg) => msg_err(StatusCode::NOT_FOUND, &msg),
+    }
 }
 
 #[derive(Deserialize)]
@@ -8535,6 +8713,7 @@ mod tests {
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         };
         let provider = Arc::new(
             ProxyProvider::new(

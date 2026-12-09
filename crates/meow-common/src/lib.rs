@@ -7,6 +7,17 @@
 /// The fork build version reported to users.
 pub const FORK_VERSION: &str = env!("MEOW_FORK_VERSION");
 
+/// Machine-readable runtime capabilities advertised via `GET /version` and
+/// `meow --capabilities` so clients can distinguish missing kernel support from
+/// user configuration errors.
+pub const KERNEL_CAPABILITIES: &[&str] = &[
+    "lb-random",
+    "lb-health-policy",
+    "lb-dial-failover",
+    "scoped-provider",
+    "group-member-health",
+];
+
 /// Largest `u64` seconds value a config field may carry into
 /// `Duration::from_secs` + `Instant`/`tokio`-timer arithmetic. Beyond a few
 /// hundred years `Instant + Duration` overflows and panics, and the release

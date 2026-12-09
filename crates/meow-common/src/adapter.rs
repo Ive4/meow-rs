@@ -417,6 +417,8 @@ pub fn flclash_namespace(name: &str) -> Option<(&str, &str)> {
 /// only between consecutive snapshots in which this definition is present.
 pub struct AppRouteNode {
     pub provider: Option<smol_str::SmolStr>,
+    pub source_id: Option<smol_str::SmolStr>,
+    pub source_label: Option<smol_str::SmolStr>,
     pub digest: [u8; 32],
     incarnation: std::sync::atomic::AtomicUsize,
 }
@@ -426,9 +428,22 @@ impl AppRouteNode {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         Self {
             provider: provider.map(Into::into),
+            source_id: None,
+            source_label: None,
             digest,
             incarnation: std::sync::atomic::AtomicUsize::new(NEXT.fetch_add(1, Ordering::Relaxed)),
         }
+    }
+
+    #[must_use]
+    pub fn with_source_metadata(
+        mut self,
+        source_id: Option<&str>,
+        source_label: Option<&str>,
+    ) -> Self {
+        self.source_id = source_id.filter(|s| !s.is_empty()).map(Into::into);
+        self.source_label = source_label.filter(|s| !s.is_empty()).map(Into::into);
+        self
     }
 
     pub fn incarnation(&self) -> usize {

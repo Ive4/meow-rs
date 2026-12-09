@@ -168,6 +168,10 @@ pub struct ProxyProvider {
     /// `notify_one` leaves a stored permit when nobody is waiting, so a
     /// commit made before the sweep's first wait still wakes it.
     members_changed: tokio::sync::Notify,
+    members_version: tokio::sync::watch::Sender<u64>,
+    scoped: bool,
+    source_id: Option<String>,
+    source_label: Option<String>,
     /// The committed payload was parsed without its ECH DNS preresolve —
     /// the config-mutation lane's check-only load must not look anything
     /// up, so the detached post-commit fetch owes the slot one off-lane
@@ -254,8 +258,17 @@ impl GroupFilter {
     /// Compile the filter fields of a raw proxy-group. Returns `Ok(None)`
     /// when the group declares no filtering at all.
     pub fn from_raw_group(raw: &crate::raw::RawProxyGroup) -> Result<Option<Self>, String> {
-        let filter = compile_opt_regex(&raw.filter, "filter")?;
-        let exclude_filter = compile_opt_regex(&raw.exclude_filter, "exclude-filter")?;
+        let filter = compile_opt_regex(
+            &raw.filter.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
+            "filter",
+        )?;
+        let exclude_filter = compile_opt_regex(
+            &raw.exclude_filter
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            "exclude-filter",
+        )?;
         let exclude_type = split_exclude_types(raw.exclude_type.as_deref());
         if filter.is_none() && exclude_filter.is_none() && exclude_type.is_empty() {
             return Ok(None);
@@ -578,10 +591,11 @@ impl ProxyProvider {
                 (Vehicle::Http { url, cache_path }, "HTTP")
             }
             "inline" => {
+                let scoped = raw.scoped.unwrap_or(false);
                 let payload = raw
                     .payload
                     .as_deref()
-                    .filter(|nodes| !nodes.is_empty())
+                    .filter(|nodes| scoped || !nodes.is_empty())
                     .ok_or("inline proxy-provider requires a nonempty 'payload' list")?;
                 let mut names = HashSet::new();
                 for node in payload {
@@ -741,6 +755,20 @@ impl ProxyProvider {
             background_pending: AtomicBool::new(false),
             fetched_remote: AtomicBool::new(false),
             members_changed: tokio::sync::Notify::new(),
+            members_version: tokio::sync::watch::channel(0).0,
+            scoped: raw.scoped.unwrap_or(false),
+            source_id: raw
+                .source_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            source_label: raw
+                .source_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             ech_pending: AtomicBool::new(false),
             declared_dialers: RwLock::new(Vec::new()),
             provider_dialer,
@@ -775,6 +803,22 @@ impl ProxyProvider {
     /// strictness (issue #533 review).
     pub fn set_strict(&self, strict: bool) {
         self.strict.store(strict, Ordering::Relaxed);
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.scoped
+    }
+
+    pub fn source_id(&self) -> Option<&str> {
+        self.source_id.as_deref()
+    }
+
+    pub fn source_label(&self) -> Option<&str> {
+        self.source_label.as_deref()
+    }
+
+    pub fn subscribe_members_changed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.members_version.subscribe()
     }
 
     /// `true` when this provider was built from `def` under the same
@@ -1656,7 +1700,7 @@ impl ProxyProvider {
                 }
             }
         }
-        if self.is_inline_vehicle() && !has_valid_node {
+        if self.is_inline_vehicle() && !self.scoped && !has_valid_node {
             anyhow::bail!("inline proxy-provider has no valid nodes after filtering");
         }
         *self.declared_dialers.write() = declared;
@@ -1702,6 +1746,7 @@ impl ProxyProvider {
         // `loadBuf` hash-dedups an unchanged payload before `setProxies`
         // (and the attached `hc.check()`) ever runs, the same early
         // return `ingest` takes ahead of this commit.
+        self.members_version.send_modify(|v| *v = v.wrapping_add(1));
         self.members_changed.notify_one();
     }
 
@@ -1766,7 +1811,11 @@ impl ProxyProvider {
                         proxy.with_declared_name(raw_name)
                     } else {
                         proxy
-                    };
+                    }
+                    .with_source_metadata(
+                        self.source_id.as_deref(),
+                        self.source_label.as_deref(),
+                    );
                 Arc::new(proxy) as Arc<dyn Proxy>
             })
         };
@@ -2486,6 +2535,23 @@ fn yaml_proxy_list(
     }
 }
 
+pub fn validate_filter_regex(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    fancy_regex::Regex::new(pattern)
+        .map(|_| ())
+        .map_err(|e| format!("regex error: {e}"))
+}
+
+pub fn filter_regex_matches(pattern: &str, name: &str) -> Result<bool, String> {
+    if pattern.is_empty() {
+        return Ok(true);
+    }
+    let re = fancy_regex::Regex::new(pattern).map_err(|e| format!("regex error: {e}"))?;
+    Ok(regex_matches(&re, name))
+}
+
 fn compile_opt_regex(
     pattern: &Option<String>,
     field: &str,
@@ -2631,6 +2697,7 @@ mod tests {
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -2702,6 +2769,7 @@ mod tests {
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         };
         let Err(err) = ProxyProvider::new(
             "test",
@@ -2757,6 +2825,7 @@ mod tests {
                 proxy: None,
                 dialer_proxy: None,
                 extra: Default::default(),
+                ..Default::default()
             },
         );
         validate_paths(&map, Some(dir.path())).expect("contained paths must validate");
@@ -2789,6 +2858,7 @@ mod tests {
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         };
         let p = ProxyProvider::new("airport", &raw, None, true, false, Default::default()).unwrap();
         assert_eq!(p.vehicle_type, "HTTP");
@@ -2830,6 +2900,7 @@ mod tests {
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         };
         let p = ProxyProvider::new("airport", &raw, None, true, false, Default::default()).unwrap();
         // Multi-value entries repeat the name (one field line per value),
@@ -4996,6 +5067,7 @@ header:
             proxy: proxy.map(str::to_string),
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         }
     }
 

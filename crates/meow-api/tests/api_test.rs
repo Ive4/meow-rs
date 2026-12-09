@@ -15678,3 +15678,155 @@ async fn rematch_member_group_delay_reports_failed_probe() {
     assert_eq!(history.len(), 1, "the failed probe is still recorded");
     assert_eq!(history[0].delay, 0, "recorded as down");
 }
+
+#[tokio::test]
+async fn version_reports_cross_subscription_lb_capabilities() {
+    let state = test_state_default();
+    let (status, json) = get_json(&state, "/version").await;
+    assert_eq!(status, StatusCode::OK);
+    let caps: Vec<&str> = json["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected in [
+        "lb-random",
+        "lb-health-policy",
+        "lb-dial-failover",
+        "scoped-provider",
+        "group-member-health",
+    ] {
+        assert!(caps.contains(&expected), "missing capability {expected}: {json}");
+    }
+}
+
+#[tokio::test]
+async fn group_health_and_retest_endpoints_report_per_source_members() {
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut stream, _)) = probe_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let probe_url = format!("http://{probe_addr}/generate_204");
+    let relay_addr = spawn_socks5_relay().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.yaml"),
+        format!(
+            "proxies:\n  - {{name: 香港 01, type: socks5, server: 127.0.0.1, port: {}}}\n",
+            relay_addr.port()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("b.yaml"),
+        format!(
+            "proxies:\n  - {{name: 香港 01, type: socks5, server: 127.0.0.1, port: {}}}\n",
+            relay_addr.port()
+        ),
+    )
+    .unwrap();
+    let yaml = format!(
+        "proxy-providers:\n\
+         \x20 sub-a:\n\
+         \x20   type: file\n\
+         \x20   path: a.yaml\n\
+         \x20   scoped: true\n\
+         \x20   source-id: sub-a\n\
+         \x20   source-label: Airport A\n\
+         \x20 sub-b:\n\
+         \x20   type: file\n\
+         \x20   path: b.yaml\n\
+         \x20   scoped: true\n\
+         \x20   source-id: sub-b\n\
+         \x20   source-label: Airport B\n\
+         proxy-groups:\n\
+         \x20 - name: 香港均衡\n\
+         \x20   type: load-balance\n\
+         \x20   strategy: round-robin\n\
+         \x20   use: [sub-a, sub-b]\n\
+         \x20   url: '{probe_url}'\n\
+         \x20   expected-status: 204\n\
+         \x20   health-policy: {{}}\n\
+         rules:\n\
+         \x20 - MATCH,香港均衡\n"
+    );
+    let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+    let rebuilt =
+        meow_config::rebuild_from_raw_with_cache_dir(&raw, Some(dir.path()), None).unwrap();
+    let owned_proxies: Vec<(String, Arc<dyn Proxy>)> = rebuilt
+        .proxies
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let state = test_state_with_route(
+        raw,
+        owned_proxies
+            .iter()
+            .map(|(k, v)| (k.as_str(), Arc::clone(v)))
+            .collect(),
+    );
+
+    let (status, health) = get_json(&state, "/group/%E9%A6%99%E6%B8%AF%E5%9D%87%E8%A1%A1/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["groupStatus"], "probing");
+    assert_eq!(health["matchedCount"], 2);
+    assert_eq!(health["probingCount"], 2);
+    assert_eq!(health["members"][0]["source"], "sub-a");
+    assert_eq!(health["members"][0]["sourceLabel"], "Airport A");
+    assert_eq!(health["members"][1]["source"], "sub-b");
+
+    // Manual retest on just sub-a's 香港 01
+    let app = create_router(Arc::clone(&state));
+    let resp = app
+        .oneshot(
+            Request::post("/group/%E9%A6%99%E6%B8%AF%E5%9D%87%E8%A1%A1/health/retest")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"source":"sub-a","name":"香港 01","timeoutMs":2000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let retest_json = body_json(resp).await;
+    assert_eq!(retest_json["healthyCount"], 1);
+    assert_eq!(retest_json["probingCount"], 1);
+    assert_eq!(retest_json["groupStatus"], "available");
+    let sub_a = retest_json["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["source"] == "sub-a")
+        .unwrap();
+    assert_eq!(sub_a["status"], "healthy");
+    assert!(sub_a["lastCheckedAt"].is_string());
+
+    // Retest all with empty body
+    let app2 = create_router(Arc::clone(&state));
+    let resp2 = app2
+        .oneshot(
+            Request::post("/group/%E9%A6%99%E6%B8%AF%E5%9D%87%E8%A1%A1/health/retest")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let retest_all = body_json(resp2).await;
+    assert_eq!(retest_all["healthyCount"], 2);
+    assert_eq!(retest_all["probingCount"], 0);
+}

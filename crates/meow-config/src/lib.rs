@@ -6123,7 +6123,13 @@ fn reaches_dialer_chain(
                 return true;
             }
             let pulls_providers = include_all || group.include_all_providers.unwrap_or(false);
-            if (pulls_providers && !chained_providers.is_empty())
+            let any_non_scoped_chained = chained_providers.iter().any(|p| {
+                raw.proxy_providers
+                    .as_ref()
+                    .and_then(|defs| defs.get(p))
+                    .is_none_or(|def| !def.scoped.unwrap_or(false))
+            });
+            if (pulls_providers && any_non_scoped_chained)
                 || group
                     .use_providers
                     .as_deref()
@@ -9633,6 +9639,18 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
                 .collect()
         })
         .unwrap_or_default();
+    let non_scoped_providers: std::collections::HashSet<&str> = raw
+        .proxy_providers
+        .as_ref()
+        .map(|defs| {
+            defs.iter()
+                .filter(|(name, def)| {
+                    !def.scoped.unwrap_or(false) && providers.contains(name.as_str())
+                })
+                .map(|(name, _)| name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     let declared: std::collections::HashSet<&str> =
         groups.iter().map(|g| g.name.as_str()).collect();
     let mut landed: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -9660,7 +9678,14 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
                 still.push(g);
                 continue;
             }
-            if declared_group_would_land(g, &resolvable, &providers, &landed_leaves, strict) {
+            if declared_group_would_land(
+                g,
+                &resolvable,
+                &providers,
+                &non_scoped_providers,
+                &landed_leaves,
+                strict,
+            ) {
                 landed.insert(g.name.as_str());
                 resolvable.insert(g.name.as_str());
                 progress = true;
@@ -9673,7 +9698,14 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
         }
         if !progress {
             for g in &still {
-                if declared_group_would_land(g, &resolvable, &providers, &landed_leaves, strict) {
+                if declared_group_would_land(
+                    g,
+                    &resolvable,
+                    &providers,
+                    &non_scoped_providers,
+                    &landed_leaves,
+                    strict,
+                ) {
                     landed.insert(g.name.as_str());
                     resolvable.insert(g.name.as_str());
                 }
@@ -9724,6 +9756,7 @@ fn declared_group_would_land(
     g: &raw::RawProxyGroup,
     resolvable: &std::collections::HashSet<&str>,
     providers: &std::collections::HashSet<&str>,
+    non_scoped_providers: &std::collections::HashSet<&str>,
     landed_leaves: &[&str],
     strict: bool,
 ) -> bool {
@@ -9777,7 +9810,7 @@ fn declared_group_would_land(
     let slots = if is_relay {
         0
     } else if include_all_providers {
-        providers.len()
+        non_scoped_providers.len()
     } else {
         let mut seen = std::collections::HashSet::new();
         g.use_providers
@@ -17366,9 +17399,11 @@ pub fn extract_health_check_specs(
             // `interval: 0` DISABLES periodic checks (manual/on-demand
             // probes still work). Emitting no spec here also makes
             // reconcile remove a previously-running task.
+            let policy_lb = g.group_type == "load-balance" && g.health_policy.is_some();
             let interval_secs = match g.interval {
                 Some(0) => return None,
                 Some(i) => i,
+                None if policy_lb => 30,
                 None => DEFAULT_INTERVAL_SECS,
             };
             Some(meow_common::HealthCheckSpec {
@@ -17386,7 +17421,9 @@ pub fn extract_health_check_specs(
                 // probing matches this port's historical behaviour and
                 // flipping it silently would change idle traffic for
                 // every existing config (Class B, ADR-0002; #555).
-                lazy: g.lazy.unwrap_or(false),
+                // Policy-backed load-balance groups explicitly opt into
+                // idle-pausing (`lazy: true`) by default unless overridden.
+                lazy: g.lazy.unwrap_or(policy_lb),
             })
         })
         .collect()

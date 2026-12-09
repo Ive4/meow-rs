@@ -958,23 +958,7 @@ impl<'a> DialAttempt<'a> {
         mut self,
         dial: impl Future<Output = meow_common::Result<T>>,
     ) -> meow_common::Result<T> {
-        // The member dial enclosing this one learns which member was taken.
-        let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(self.member))));
-        note_dial_pick(self.member);
-        let deadline = self.deadline;
-        let member = self.member.name();
-        let (result, (front_failed, chain)) = MEMBER_DIAL
-            .scope(MemberDial::default(), async {
-                let result = match deadline {
-                    Some(_) => meow_common::with_dial_timeout(member, dial).await,
-                    None => dial.await,
-                };
-                (
-                    result,
-                    MEMBER_DIAL.with(|dial| (dial.front_failed.get(), dial.chain())),
-                )
-            })
-            .await;
+        let (result, front_failed, chain) = dial_scoped(self.member, self.deadline, dial).await;
         self.deadline = None;
         match &result {
             Ok(_) => self.tracker.on_success(),
@@ -994,6 +978,30 @@ impl<'a> DialAttempt<'a> {
         }
         result
     }
+}
+
+pub(super) async fn dial_scoped<T>(
+    member: &Arc<dyn Proxy>,
+    deadline: Option<tokio::time::Instant>,
+    dial: impl Future<Output = meow_common::Result<T>>,
+) -> (meow_common::Result<T>, bool, Option<ChainedDial>) {
+    // The member dial enclosing this one learns which member was taken.
+    let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(member))));
+    note_dial_pick(member);
+    let member_name = member.name();
+    let (result, (front_failed, chain)) = MEMBER_DIAL
+        .scope(MemberDial::default(), async {
+            let result = match deadline {
+                Some(_) => meow_common::with_dial_timeout(member_name, dial).await,
+                None => dial.await,
+            };
+            (
+                result,
+                MEMBER_DIAL.with(|dial| (dial.front_failed.get(), dial.chain())),
+            )
+        })
+        .await;
+    (result, front_failed, chain)
 }
 
 impl Drop for DialAttempt<'_> {
@@ -1341,6 +1349,7 @@ impl ProxyConn for FrontHopConn {
 pub mod app_route;
 pub mod dialer_proxy;
 pub mod fallback;
+pub mod lb_health;
 pub mod load_balance;
 pub mod relay;
 pub mod selector;

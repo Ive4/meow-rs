@@ -1852,6 +1852,23 @@ impl RawAppRouteSourceId {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RawLoadBalanceHealthPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_initial_probe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_on_refused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial_failover: Option<bool>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawProxyGroup {
@@ -1906,6 +1923,8 @@ pub struct RawProxyGroup {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_policy: Option<RawLoadBalanceHealthPolicy>,
     /// Keys no field above models land here — `validation` warns on them
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]
@@ -1921,7 +1940,7 @@ impl RawProxyGroup {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawProxyProvider {
     #[serde(rename = "type")]
@@ -1970,6 +1989,18 @@ pub struct RawProxyProvider {
     /// and name affixes; unknown keys warn at load time.
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     pub override_: Option<HashMap<String, serde_json::Value>>,
+    /// Opt-in scope isolation: exclude this provider from `include-all` /
+    /// `include-all-providers` automatic group expansion so only groups naming
+    /// it in `use:` pull its members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scoped: Option<bool>,
+    /// Optional stable source identity (e.g. subscription UUID) attached to
+    /// parsed nodes for cross-subscription diagnostics and member isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    /// Optional human-readable source label attached to parsed nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,

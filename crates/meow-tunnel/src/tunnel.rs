@@ -2955,6 +2955,24 @@ impl Tunnel {
                 })
                 .collect();
 
+            let lb_handoffs: Vec<_> = route
+                .proxies
+                .iter()
+                .filter_map(|(name, next)| {
+                    let prior = previous.proxies.get(name)?;
+                    if Arc::ptr_eq(prior, next) {
+                        return None;
+                    }
+                    let next = next
+                        .as_any()?
+                        .downcast_ref::<meow_proxy::LoadBalanceGroup>()?;
+                    let prior = prior
+                        .as_any()?
+                        .downcast_ref::<meow_proxy::LoadBalanceGroup>()?;
+                    next.prepare_handoff(prior).map(|handoff| (next, handoff))
+                })
+                .collect();
+
             let mut generation = keep_dns_leaves.map(|_| self.inner.tcp_generation.write());
             let mut current = self.inner.route.write();
             if !Arc::ptr_eq(&current, &previous) {
@@ -2971,6 +2989,9 @@ impl Tunnel {
                 };
             for (next, prior, handoff) in handoffs {
                 next.install_handoff(prior, handoff);
+            }
+            for (next, handoff) in lb_handoffs {
+                next.install_handoff(handoff);
             }
             self.publish_dialer_registry(&route);
             self.inner

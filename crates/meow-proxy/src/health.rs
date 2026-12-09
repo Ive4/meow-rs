@@ -964,7 +964,7 @@ impl ProxyAdapter for ChainProbe {
     }
 }
 
-fn global_delay_probe_limiter() -> &'static Semaphore {
+pub(crate) fn global_delay_probe_limiter() -> &'static Semaphore {
     static LIMITER: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
     LIMITER.get_or_init(|| Semaphore::new(GLOBAL_DELAY_PROBE_CONCURRENCY))
 }

@@ -131,6 +131,17 @@ impl WrappedProxy {
         }
     }
 
+    pub(crate) fn with_source_metadata(
+        mut self,
+        source_id: Option<&str>,
+        source_label: Option<&str>,
+    ) -> Self {
+        if let Some(node) = self.route_node.take() {
+            self.route_node = Some(node.with_source_metadata(source_id, source_label));
+        }
+        self
+    }
+
     pub(super) fn with_declared_name(mut self, name: &str) -> Self {
         self.declared_name = Some(SmolStr::new(name));
         self
@@ -4477,6 +4488,7 @@ fn parse_wg_reserved(
 pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<LbStrategy, String> {
     match strategy.unwrap_or("round-robin") {
         "round-robin" => Ok(LbStrategy::RoundRobin),
+        "random" => Ok(LbStrategy::Random),
         // Upstream maps "" to consistent-hashing (`case "",
         // "consistent-hashing"` in NewLoadBalance — the same arm an
         // absent strategy falls into upstream). Our absent default stays
@@ -4485,7 +4497,7 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
         "" | "consistent-hashing" => Ok(LbStrategy::ConsistentHashing),
         other => Err(format!(
             "load-balance: unknown strategy '{other}'; valid values: \
-             'round-robin' (default), 'consistent-hashing'. \
+             'round-robin' (default), 'random', 'consistent-hashing'. \
              (upstream also rejects via errStrategy — Class A ADR-0002)"
         )),
     }
@@ -6767,11 +6779,17 @@ fn parse_proxy_group_inner(
     let include_all_providers =
         config.include_all.unwrap_or(false) || config.include_all_providers.unwrap_or(false);
     let provider_slots = if include_all_providers {
-        let mut sorted: Vec<_> = providers.iter().collect();
+        let mut sorted: Vec<_> = providers.iter().filter(|(_, p)| !p.is_scoped()).collect();
         sorted.sort_by_key(|(name, _)| name.as_str());
         sorted
             .into_iter()
-            .map(|(_, p)| (p.name.as_str(), provider_slot(p)))
+            .map(|(_, p)| {
+                (
+                    p.name.as_str(),
+                    provider_slot(p),
+                    p.subscribe_members_changed(),
+                )
+            })
             .collect::<Vec<_>>()
     } else {
         // Dedupe `use:` entries: listing the same provider twice would
@@ -6785,7 +6803,11 @@ fn parse_proxy_group_inner(
                 continue;
             }
             match providers.get(pname.as_str()) {
-                Some(p) => slots.push((p.name.as_str(), provider_slot(p))),
+                Some(p) => slots.push((
+                    p.name.as_str(),
+                    provider_slot(p),
+                    p.subscribe_members_changed(),
+                )),
                 // Relay drops provider slots below anyway — an unknown
                 // `use:` name there is inert, not a defect (issue #533).
                 None if strict && config.group_type != "relay" => {
@@ -6813,10 +6835,21 @@ fn parse_proxy_group_inner(
         ));
     }
 
-    let (provider_names, slots): (Vec<_>, Vec<_>) = provider_slots
-        .into_iter()
-        .map(|(name, slot)| (SmolStr::new(name), slot))
-        .unzip();
+    if config.health_policy.is_some() && config.group_type != "load-balance" {
+        return Err(format!(
+            "group '{}': health-policy is only supported on load-balance groups",
+            config.name
+        ));
+    }
+
+    let mut provider_names = Vec::with_capacity(provider_slots.len());
+    let mut slots = Vec::with_capacity(provider_slots.len());
+    let mut provider_watches = Vec::with_capacity(provider_slots.len());
+    for (name, slot, watch) in provider_slots {
+        provider_names.push(SmolStr::new(name));
+        slots.push(slot);
+        provider_watches.push(watch);
+    }
     let app_route_source_options = AppRouteSourceOptions {
         name_prefix: config.source_name_prefix.as_deref().map(Into::into),
         disable_udp: config.disable_udp.unwrap_or(false),
@@ -6882,18 +6915,82 @@ fn parse_proxy_group_inner(
         }
         "load-balance" => {
             let strategy = parse_lb_strategy(config.strategy.as_deref())?;
-            Ok(Arc::new(
-                LoadBalanceGroup::new_with_providers(&config.name, proxies, strategy, slots)
+            let mut group =
+                LoadBalanceGroup::new_with_providers(&config.name, proxies.clone(), strategy, slots)
                     .with_test_url(
                         config
                             .url
                             .clone()
                             .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
                     )
-                    .with_expected_status(config.expected_status.clone().unwrap_or_default())
+                    .with_provider_watches(provider_watches)
                     .with_app_route_source_options(app_route_source_options)
-                    .with_display(group_display(config)),
-            ))
+                    .with_display(group_display(config));
+            if let Some(raw_policy) = &config.health_policy {
+                if let Some(nested) = proxies.iter().find(|p| p.members().is_some()) {
+                    return Err(format!(
+                        "group '{}': load-balance with health-policy does not allow nested group '{}'",
+                        config.name,
+                        nested.name()
+                    ));
+                }
+                let failure_threshold = raw_policy.failure_threshold.unwrap_or(2);
+                if failure_threshold == 0 {
+                    return Err(format!(
+                        "group '{}': health-policy.failure-threshold must be >= 1",
+                        config.name
+                    ));
+                }
+                let recovery_threshold = raw_policy.recovery_threshold.unwrap_or(2);
+                if recovery_threshold == 0 {
+                    return Err(format!(
+                        "group '{}': health-policy.recovery-threshold must be >= 1",
+                        config.name
+                    ));
+                }
+                let confirm_delay_ms = raw_policy.confirm_delay_ms.unwrap_or(1000);
+                if confirm_delay_ms > 30_000 {
+                    return Err(format!(
+                        "group '{}': health-policy.confirm-delay-ms exceeds 30000 ms",
+                        config.name
+                    ));
+                }
+                let policy = meow_proxy::LbHealthPolicy {
+                    require_initial_probe: raw_policy.require_initial_probe.unwrap_or(true),
+                    failure_threshold,
+                    recovery_threshold,
+                    confirm_delay: std::time::Duration::from_millis(confirm_delay_ms),
+                    evict_on_refused: raw_policy.evict_on_refused.unwrap_or(true),
+                    dial_failover: raw_policy.dial_failover.unwrap_or(true),
+                };
+                let interval_secs = config.interval.unwrap_or(30);
+                let timeout_ms = config
+                    .timeout
+                    .filter(|&t| t > 0)
+                    .unwrap_or(meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS)
+                    .min(meow_common::health_check::MAX_DELAY_TEST_TIMEOUT_MS);
+                let lazy = config.lazy.unwrap_or(true);
+                let expected_status = config
+                    .expected_status
+                    .clone()
+                    .unwrap_or_else(|| "204".to_string());
+                group = group
+                    .with_expected_status(expected_status)
+                    .with_probe_timing(interval_secs, timeout_ms, lazy)
+                    .with_health_policy(policy);
+            } else {
+                let interval_secs = config.interval.unwrap_or(300);
+                let timeout_ms = config
+                    .timeout
+                    .filter(|&t| t > 0)
+                    .unwrap_or(meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS)
+                    .min(meow_common::health_check::MAX_DELAY_TEST_TIMEOUT_MS);
+                let lazy = config.lazy.unwrap_or(false);
+                group = group
+                    .with_expected_status(config.expected_status.clone().unwrap_or_default())
+                    .with_probe_timing(interval_secs, timeout_ms, lazy);
+            }
+            Ok(Arc::new(group))
         }
         "relay" => {
             // Relay is a fixed static chain — `use:`/`include-all` provider
@@ -10361,6 +10458,7 @@ tls: true
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         };
         let cache_dir = path.parent().expect("temp file has a parent dir");
         let provider = crate::proxy_provider::ProxyProvider::new(
@@ -11605,5 +11703,120 @@ tls: true
                 "alterId: {bad} must fail"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_providers_stay_isolated_from_include_all_and_feed_policy_load_balance() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_path = dir.path().join("main.yaml");
+        let ext_a_path = dir.path().join("ext_a.yaml");
+        let ext_b_path = dir.path().join("ext_b.yaml");
+        std::fs::write(
+            &main_path,
+            "proxies:\n  - {name: Main-01, type: http, server: 127.0.0.1, port: 18000}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ext_a_path,
+            "proxies:\n  - {name: 香港 01, type: http, server: 127.0.0.1, port: 18001}\n  - {name: 到期提示, type: http, server: 127.0.0.1, port: 18002}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &ext_b_path,
+            "proxies:\n  - {name: 香港 01, type: http, server: 127.0.0.1, port: 18003}\n  - {name: 美国 01, type: http, server: 127.0.0.1, port: 18004}\n",
+        )
+        .unwrap();
+
+        let yaml = "proxy-providers:\n\
+             \x20 main:\n\
+             \x20   type: file\n\
+             \x20   path: main.yaml\n\
+             \x20 ext-a:\n\
+             \x20   type: file\n\
+             \x20   path: ext_a.yaml\n\
+             \x20   scoped: true\n\
+             \x20   source-id: sub-a\n\
+             \x20   source-label: Airport A\n\
+             \x20 ext-b:\n\
+             \x20   type: file\n\
+             \x20   path: ext_b.yaml\n\
+             \x20   scoped: true\n\
+             \x20   source-id: sub-b\n\
+             \x20   source-label: Airport B\n\
+             proxy-groups:\n\
+             \x20 - name: ALL-EXISTING\n\
+             \x20   type: select\n\
+             \x20   include-all: true\n\
+             \x20 - name: 香港均衡\n\
+             \x20   type: load-balance\n\
+             \x20   strategy: random\n\
+             \x20   use: [ext-a, ext-b]\n\
+             \x20   filter: \"香港|HK\"\n\
+             \x20   exclude-filter: \"到期|剩余流量\"\n\
+             \x20   health-policy: {}\n\
+             rules:\n\
+             \x20 - MATCH,ALL-EXISTING\n";
+
+        let raw = crate::parse_raw_yaml(yaml).unwrap();
+        let rebuilt = crate::rebuild_from_raw_with_cache_dir(&raw, Some(dir.path()), None).unwrap();
+
+        let all_group = rebuilt.proxies.get("ALL-EXISTING").unwrap();
+        assert_eq!(
+            all_group.members().unwrap(),
+            vec!["Main-01".to_string()],
+            "include-all must NOT absorb scoped providers"
+        );
+
+        let lb_proxy = rebuilt.proxies.get("香港均衡").unwrap();
+        let lb = lb_proxy
+            .as_any()
+            .unwrap()
+            .downcast_ref::<meow_proxy::LoadBalanceGroup>()
+            .unwrap();
+        assert!(lb.has_health_policy());
+        let snap = lb.health_snapshot();
+        assert_eq!(snap.strategy, "random");
+        assert_eq!(snap.interval_secs, 30);
+        assert_eq!(snap.expected_status, "204");
+        assert!(snap.lazy);
+        assert_eq!(snap.matched_count, 2);
+        assert_eq!(snap.probing_count, 2);
+        assert_eq!(snap.members[0].name, "香港 01");
+        assert_eq!(snap.members[0].source, "sub-a");
+        assert_eq!(snap.members[0].source_label.as_deref(), Some("Airport A"));
+        assert_eq!(snap.members[1].name, "香港 01");
+        assert_eq!(snap.members[1].source, "sub-b");
+        assert_eq!(snap.members[1].source_label.as_deref(), Some("Airport B"));
+
+        let specs = crate::extract_health_check_specs(
+            raw.proxy_groups.as_deref().unwrap_or(&[]),
+            meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS,
+        );
+        let lb_spec = specs.iter().find(|s| s.group_name == "香港均衡").unwrap();
+        assert_eq!(lb_spec.interval_secs, 30);
+        assert!(lb_spec.lazy);
+    }
+
+    #[test]
+    fn health_policy_validation_and_filter_regex_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_yaml in [
+            "proxies:\n  - {name: p1, type: direct}\nproxy-groups:\n  - {name: sel, type: select, proxies: [p1], health-policy: {}}\nrules: ['MATCH,sel']\n",
+            "proxies:\n  - {name: p1, type: direct}\nproxy-groups:\n  - {name: sub, type: select, proxies: [p1]}\n  - {name: lb, type: load-balance, proxies: [sub], health-policy: {}}\nrules: ['MATCH,lb']\n",
+            "proxies:\n  - {name: p1, type: direct}\nproxy-groups:\n  - {name: lb, type: load-balance, proxies: [p1], health-policy: {failure-threshold: 0}}\nrules: ['MATCH,lb']\n",
+            "proxies:\n  - {name: p1, type: direct}\nproxy-groups:\n  - {name: lb, type: load-balance, proxies: [p1], health-policy: {recovery-threshold: 0}}\nrules: ['MATCH,lb']\n",
+        ] {
+            let raw = crate::parse_raw_yaml(bad_yaml).unwrap();
+            assert!(
+                crate::rebuild_from_raw_with_cache_dir(&raw, Some(dir.path()), None).is_err(),
+                "invalid health-policy config must fail:\n{bad_yaml}"
+            );
+        }
+
+        assert!(crate::proxy_provider::validate_filter_regex("^(?!.*到期).*香港").is_ok());
+        assert!(crate::proxy_provider::validate_filter_regex("[unclosed").is_err());
+        assert!(crate::proxy_provider::filter_regex_matches("香港|HK", "HK 01").unwrap());
+        assert!(!crate::proxy_provider::filter_regex_matches("香港|HK", "JP 01").unwrap());
+        assert!(crate::proxy_provider::filter_regex_matches("", "Anything").unwrap());
     }
 }

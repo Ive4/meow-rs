@@ -64,7 +64,27 @@ fn should_probe(lazy: bool, generation: u64, last_probed_generation: u64) -> boo
     !lazy || (generation != 0 && generation != last_probed_generation)
 }
 
-async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) {
+async fn run_health_check_loop(inner_weak: Weak<TunnelInner>, spec: HealthCheckSpec) {
+    // Check upfront whether the target group is a policy-backed LoadBalanceGroup.
+    // Those groups need immediate initial probing for `Probing` members and
+    // reactive wakeups on provider changes / dial-failure retests even when `lazy: true`.
+    if let Some(inner_arc) = inner_weak.upgrade() {
+        let is_policy_lb = inner_arc
+            .route()
+            .proxies
+            .get(spec.group_name.as_str())
+            .and_then(|g| {
+                g.as_any()
+                    .and_then(|any| any.downcast_ref::<meow_proxy::LoadBalanceGroup>())
+            })
+            .is_some_and(meow_proxy::LoadBalanceGroup::has_health_policy);
+        drop(inner_arc);
+        if is_policy_lb {
+            run_policy_lb_health_loop(inner_weak, spec).await;
+            return;
+        }
+    }
+
     // `interval(Duration::ZERO)` panics — extract clamps 0→300, but a
     // spec constructed directly (embedders) must not kill the task.
     // The ceiling matters too: `PUT /configs?force=true` persists a raw
@@ -93,7 +113,7 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
         // Weak capture: a tunnel that no external handle pins means the
         // embedder dropped it — stop probing instead of keeping
         // `TunnelInner` alive forever through this task (issue #514).
-        let Some(inner) = inner.upgrade() else {
+        let Some(inner) = inner_weak.upgrade() else {
             debug!(
                 "health-check: tunnel dropped, stopping '{}'",
                 spec.group_name
@@ -109,6 +129,16 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             );
             continue;
         };
+        if group
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::LoadBalanceGroup>())
+            .is_some_and(meow_proxy::LoadBalanceGroup::has_health_policy)
+        {
+            drop(route);
+            drop(inner);
+            run_policy_lb_health_loop(inner_weak, spec).await;
+            return;
+        }
         let app = group
             .as_any()
             .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>());
@@ -214,6 +244,132 @@ async fn run_health_check_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) 
             // the member again if it is among those the round tries: one
             // that still fails stays blocked, one that passes is cleared.
             probe_chain_targets(&spec, &group, chain, proxies, expected_status, hold).await;
+        }
+    }
+}
+
+async fn run_policy_lb_health_loop(inner: Weak<TunnelInner>, spec: HealthCheckSpec) {
+    let interval_secs = spec.interval_secs.clamp(1, meow_common::MAX_DURATION_SECS);
+    let timeout = Duration::from_millis(spec.timeout_ms.max(1));
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so periodic sweeps occur every `interval_secs`;
+    // initial `Probing` members are probed immediately below regardless of `lazy`.
+    ticker.tick().await;
+
+    let mut last_probed_generation: u64 = 0;
+    let mut last_group: Option<Weak<dyn Proxy>> = None;
+    let mut watches: Vec<tokio::sync::watch::Receiver<u64>> = Vec::new();
+    let mut initial_done = false;
+
+    loop {
+        let Some(inner_arc) = inner.upgrade() else {
+            debug!(
+                "health-check: tunnel dropped, stopping '{}'",
+                spec.group_name
+            );
+            return;
+        };
+        let route = inner_arc.route();
+        let Some(group) = route.proxies.get(spec.group_name.as_str()).cloned() else {
+            drop(route);
+            drop(inner_arc);
+            ticker.tick().await;
+            continue;
+        };
+        let Some(lb) = group
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::LoadBalanceGroup>())
+        else {
+            return;
+        };
+        if !lb.has_health_policy() {
+            return;
+        }
+
+        let current_weak = Arc::downgrade(&group);
+        let group_changed = !last_group
+            .as_ref()
+            .is_some_and(|prev| prev.ptr_eq(&current_weak));
+        if group_changed {
+            last_group = Some(current_weak);
+            last_probed_generation = 0;
+            watches = lb.provider_watches().to_vec();
+            initial_done = false;
+        }
+
+        if !initial_done {
+            lb.probe_pending_initial(timeout).await;
+            initial_done = true;
+        }
+
+        let wake = lb.probe_wake().cloned();
+        let next_delay = lb.next_retest_delay();
+        drop(route);
+        drop(inner_arc);
+
+        enum WakeEvent {
+            Tick,
+            ProviderChanged,
+            ProbeWake,
+            ConfirmDue,
+        }
+
+        let event = tokio::select! {
+            _ = ticker.tick() => WakeEvent::Tick,
+            _ = async {
+                match &wake {
+                    Some(w) => w.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => WakeEvent::ProbeWake,
+            _ = meow_proxy::group::load_balance::wait_any_provider_watch(&mut watches) => {
+                WakeEvent::ProviderChanged
+            }
+            _ = async {
+                match next_delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending().await,
+                }
+            } => WakeEvent::ConfirmDue,
+        };
+
+        let Some(inner_arc) = inner.upgrade() else {
+            return;
+        };
+        let route = inner_arc.route();
+        let Some(group) = route.proxies.get(spec.group_name.as_str()).cloned() else {
+            continue;
+        };
+        let Some(lb) = group
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::LoadBalanceGroup>())
+        else {
+            return;
+        };
+
+        match event {
+            WakeEvent::ProviderChanged => {
+                lb.probe_pending_initial(timeout).await;
+            }
+            WakeEvent::ProbeWake | WakeEvent::ConfirmDue => {
+                lb.run_due_retests(timeout, true).await;
+            }
+            WakeEvent::Tick => {
+                let generation = group.usage_generation();
+                if should_probe(spec.lazy, generation, last_probed_generation) {
+                    let (passed, total, _) = lb.run_periodic_health_sweep(timeout).await;
+                    if total > 0 {
+                        last_probed_generation = generation;
+                    }
+                    info!(
+                        "health-check: {} — {}/{} healthy",
+                        spec.group_name, passed, total
+                    );
+                } else {
+                    lb.probe_pending_initial(timeout).await;
+                }
+            }
         }
     }
 }
@@ -1140,6 +1296,68 @@ mod tests {
             group.alive(),
             "group becomes alive through its provider member"
         );
+
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn policy_lb_lazy_group_probes_initial_members_immediately_and_reacts_to_provider_watch() {
+        let tunnel = stub_tunnel();
+        let m1 = ProbeMock::named("m1");
+        let m2 = ProbeMock::named("m2");
+        let slot: meow_common::ProviderSlot =
+            std::sync::Arc::new(parking_lot::RwLock::new(vec![std::sync::Arc::clone(&m1)
+                as std::sync::Arc<dyn Proxy>]));
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+
+        let group = std::sync::Arc::new(
+            meow_proxy::LoadBalanceGroup::new_with_providers(
+                "policy-lb",
+                vec![],
+                meow_proxy::LbStrategy::RoundRobin,
+                vec![std::sync::Arc::clone(&slot)],
+            )
+            .with_test_url("http://probe.test/204".to_string())
+            .with_expected_status("204".to_string())
+            .with_probe_timing(30, DEFAULT_DELAY_TEST_TIMEOUT_MS, true)
+            .with_provider_watches(vec![rx])
+            .with_health_policy(meow_proxy::LbHealthPolicy::default()),
+        );
+
+        let mut proxies: HashMap<smol_str::SmolStr, std::sync::Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            "policy-lb".into(),
+            std::sync::Arc::<meow_proxy::LoadBalanceGroup>::clone(&group),
+        );
+        tunnel.update_proxies(proxies, Default::default());
+
+        let spec = HealthCheckSpec {
+            group_name: "policy-lb".into(),
+            url: "http://probe.test/204".into(),
+            interval_secs: 30,
+            timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
+            lazy: true,
+        };
+        let task = tokio::spawn(run_health_check_loop(Arc::downgrade(tunnel.inner()), spec));
+
+        until(Duration::from_secs(5), || {
+            group.health_snapshot().healthy_count == 1
+        })
+        .await;
+        assert_eq!(m1.dials(), 1, "initial Probing member must be probed despite lazy=true");
+
+        // Provider refresh adds m2 and keeps m1; watch wake probes m2 without waiting 30s.
+        *slot.write() = vec![
+            std::sync::Arc::clone(&m1) as std::sync::Arc<dyn Proxy>,
+            std::sync::Arc::clone(&m2) as std::sync::Arc<dyn Proxy>,
+        ];
+        tx.send_modify(|v| *v = v.wrapping_add(1));
+
+        until(Duration::from_secs(5), || {
+            group.health_snapshot().healthy_count == 2
+        })
+        .await;
+        assert_eq!(m2.dials(), 1, "new provider member must be probed immediately on refresh");
 
         task.abort();
     }

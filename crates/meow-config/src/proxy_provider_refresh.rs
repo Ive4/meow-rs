@@ -385,6 +385,7 @@ mod tests {
             proxy: None,
             dialer_proxy: None,
             extra: Default::default(),
+            ..Default::default()
         }
     }
 
