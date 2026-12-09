@@ -1673,7 +1673,7 @@ impl TunnelInner {
                     // as a forced `proxy:`), so the outcome is REJECT,
                     // not a doomed relay session.
                     Some(p)
-                        if hit_stats.is_none()
+                        if (hit_stats.is_none() || p.fail_closed_udp())
                             && metadata.network == Network::Udp
                             && !p.support_udp() =>
                     {
@@ -2238,7 +2238,7 @@ impl TargetProbe for RouteTargetProbe<'_> {
             // through that node, so sliding (e.g. to `MATCH,DIRECT`)
             // would silently reroute what the config pinned; the scan
             // stops on the match and the dial fails loudly (issue #969).
-            if p.is_dialer_proxy_non_transparent() {
+            if p.is_dialer_proxy_non_transparent() || p.fail_closed_udp() {
                 return TargetCheck::Unusable;
             }
             // A listener-seeded `sub-rules` block scan fails closed the
@@ -6757,6 +6757,40 @@ sub-rules:
                 .expect("route resolves");
             assert_eq!(target.adapter.name(), "REJECT");
             assert_eq!(md.rematch_name(), "stage1");
+        }
+
+        /// A health-gated load-balance group (cross-subscription LB) with no
+        /// healthy/eligible UDP member must fail closed (`REJECT`) on UDP
+        /// rather than sliding past the matched rule to `MATCH,DIRECT`.
+        #[tokio::test]
+        async fn udp_health_gated_lb_with_no_healthy_member_fails_closed() {
+            let tunnel = rematch_tunnel(
+                r#"
+proxies:
+  - {name: node, type: socks5, server: 127.0.0.1, port: 1080, udp: true}
+proxy-groups:
+  - name: lb
+    type: load-balance
+    proxies: [node]
+    health-policy:
+      require-initial-probe: true
+rules:
+  - DOMAIN-SUFFIX,example.test,lb
+  - MATCH,DIRECT
+"#,
+            );
+            let mut md = Metadata {
+                host: "example.test".into(),
+                dst_port: 53,
+                network: Network::Udp,
+                ..Default::default()
+            };
+            let target = tunnel
+                .inner()
+                .resolve_proxy_flow(&mut md)
+                .await
+                .expect("route resolves");
+            assert_eq!(target.adapter.name(), "REJECT");
         }
 
         /// Committed passes count once each on their own vector: the

@@ -1037,6 +1037,10 @@ impl Proxy for LoadBalanceGroup {
         self.any_member(|p| self.eligible(p, false) && p.is_dialer_proxy_non_transparent())
     }
 
+    fn fail_closed_udp(&self) -> bool {
+        self.health_registry.is_some()
+    }
+
     fn last_delay(&self) -> u16 {
         self.min_alive_delay(|p| p.last_delay())
     }

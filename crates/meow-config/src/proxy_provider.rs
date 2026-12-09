@@ -2003,6 +2003,29 @@ impl ProxyProvider {
         }
     }
 
+    /// Hot-update an inline proxy provider with a fresh payload (YAML document
+    /// or JSON array) without reloading the whole tunnel configuration.
+    pub async fn refresh_inline_payload(&self, content: &[u8]) -> Result<(), String> {
+        if !self.is_inline_vehicle() {
+            return Err(format!(
+                "proxy-provider '{}' is not an inline provider",
+                self.name
+            ));
+        }
+        let _generation = self.refresh_lock.lock().await;
+        match self
+            .ingest(content, Source::Fetched(None), EchResolution::Resolve, true)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                warn!(provider = %self.name, error = %e, "inline proxy-provider refresh failed");
+                self.logbook_failed(&e.to_string());
+                Err(e.to_string())
+            }
+        }
+    }
+
     /// Initial acquisition, with HTTP cache fallback.
     ///
     /// Holds `refresh_lock` across fetch+parse+swap: two overlapping

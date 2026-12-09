@@ -554,6 +554,15 @@ pub trait Proxy: ProxyAdapter {
     fn is_dialer_proxy_non_transparent(&self) -> bool {
         false
     }
+    /// Whether a UDP-incapable verdict from this adapter must fail closed
+    /// on the matching rule (`TargetCheck::Unusable`) rather than sliding
+    /// to later rules. True for policy-bound groups (e.g. health-gated
+    /// cross-subscription load-balance groups) whose traffic must never
+    /// leak outside the group's configured source scope when all members
+    /// are currently unhealthy, probing, or empty.
+    fn fail_closed_udp(&self) -> bool {
+        false
+    }
     /// For group adapters: the ordered list of member proxy names.
     /// Leaf adapters return `None`.
     fn members(&self) -> Option<Vec<String>> {

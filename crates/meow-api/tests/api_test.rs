@@ -15832,6 +15832,60 @@ async fn group_health_and_retest_endpoints_report_per_source_members() {
 }
 
 #[tokio::test]
+async fn put_inline_scoped_provider_hot_updates_proxies_without_reload() {
+    use axum::{
+        body::Body,
+        http::{header, Method},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+proxy-providers:
+  __lb_g1_src_a:
+    type: inline
+    scoped: true
+    source-id: src-a
+    source-label: Airport A
+    payload:
+      - {name: 香港 01, type: direct}
+"#;
+    let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+    let rebuilt =
+        meow_config::rebuild_from_raw_with_cache_dir(&raw, Some(dir.path()), None).unwrap();
+    let mut state = test_state(raw);
+    for (k, v) in rebuilt.proxy_providers {
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .proxy_providers
+            .insert(k, v);
+    }
+
+    let app = create_router(Arc::clone(&state));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/providers/proxies/__lb_g1_src_a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"payload":"proxies:\n  - {name: 香港 02, type: direct}\n"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let (_, info) = get_json(&state, "/providers/proxies/__lb_g1_src_a").await;
+    let names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["香港 02"]);
+}
+
+#[tokio::test]
 async fn auth_rejects_query_token_on_rest_and_non_get_ws_upgrade() {
     use axum::{
         body::Body,

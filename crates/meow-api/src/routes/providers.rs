@@ -99,15 +99,39 @@ pub(super) async fn get_provider(
     }
 }
 
+#[derive(Deserialize)]
+struct RefreshProviderPayload {
+    payload: serde_json::Value,
+}
+
 pub(super) async fn refresh_provider(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     let provider = match state.proxy_providers.get(&name) {
         Some(entry) => Arc::clone(entry.value()),
         None => return msg_err(StatusCode::NOT_FOUND, "resource not found"),
     };
-    match provider.refresh().await {
+    let result = if body.is_empty() {
+        provider.refresh().await
+    } else {
+        let parsed: RefreshProviderPayload = match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => return msg_err(StatusCode::BAD_REQUEST, "invalid refresh payload"),
+        };
+        match parsed.payload {
+            serde_json::Value::String(text) => {
+                provider.refresh_inline_payload(text.as_bytes()).await
+            }
+            serde_json::Value::Array(_) => match serde_json::to_vec(&parsed.payload) {
+                Ok(bytes) => provider.refresh_inline_payload(&bytes).await,
+                Err(_) => return msg_err(StatusCode::BAD_REQUEST, "invalid refresh payload"),
+            },
+            _ => return msg_err(StatusCode::BAD_REQUEST, "invalid refresh payload"),
+        }
+    };
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         // Fetch/parser errors can include private URLs, headers or payloads.
         Err(_) => msg_err(

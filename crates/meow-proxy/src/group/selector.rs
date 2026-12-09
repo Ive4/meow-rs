@@ -277,6 +277,11 @@ impl Proxy for SelectorGroup {
             .is_some_and(|p| p.is_dialer_proxy_non_transparent())
     }
 
+    fn fail_closed_udp(&self) -> bool {
+        self.selected_proxy()
+            .is_some_and(|p| p.fail_closed_udp())
+    }
+
     fn last_delay(&self) -> u16 {
         self.selected_proxy().map_or(0, |p| p.last_delay())
     }
