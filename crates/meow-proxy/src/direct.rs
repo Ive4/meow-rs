@@ -462,6 +462,10 @@ struct DirectUdpBound {
 
 #[async_trait]
 impl ProxyPacketConn for DirectPacketConn {
+    fn supports_write_quiescence(&self) -> bool {
+        true
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let (size, source) = match self {
             Self::Single { socket, .. } => {

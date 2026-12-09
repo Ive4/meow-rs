@@ -1,16 +1,19 @@
 use super::{Client, H2Connector, IoStream, Options, StreamConnector};
 use async_trait::async_trait;
 use bytes::Bytes;
+use meow_common::ProxyPacketConn;
 use std::{
+    future::Future,
     io,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 /// Build a client whose pooled connections are mock HTTP/2 peers.
 fn client(mock: Arc<Mock>, options: Options) -> io::Result<Client> {
@@ -32,6 +35,16 @@ struct Mock {
     maximum_udp_reply: bool,
     zero_udp_destination: bool,
     peer_stream_limit: Option<u32>,
+    udp_stream_window: Option<u32>,
+    hold_udp: Option<Arc<HeldUdp>>,
+}
+
+#[derive(Default)]
+struct HeldUdp {
+    started: AtomicBool,
+    received: Notify,
+    release: Notify,
+    datagrams: AtomicUsize,
 }
 #[async_trait]
 impl StreamConnector for Mock {
@@ -46,11 +59,16 @@ impl StreamConnector for Mock {
         let maximum_udp_reply = self.maximum_udp_reply;
         let zero_udp_destination = self.zero_udp_destination;
         let peer_stream_limit = self.peer_stream_limit;
+        let held_udp = self.hold_udp.as_ref().map(Arc::clone);
+        let udp_stream_window = self.udp_stream_window.or(held_udp.is_some().then_some(64));
         let captured = Arc::clone(&self.captured);
         tokio::spawn(async move {
             let mut builder = h2::server::Builder::new();
             if let Some(limit) = peer_stream_limit {
                 builder.max_concurrent_streams(limit);
+            }
+            if let Some(window) = udp_stream_window {
+                builder.initial_window_size(window);
             }
             let mut server = builder.handshake(peer).await.unwrap();
             while let Some(Ok((request, mut response))) = server.accept().await {
@@ -104,6 +122,11 @@ impl StreamConnector for Mock {
                 if goaway && authority == "drain.test:443" {
                     server.graceful_shutdown();
                 }
+                let mut hold = held_udp
+                    .as_ref()
+                    .filter(|_| authority == "_udp2")
+                    .map(Arc::clone);
+                let held_udp = hold.as_ref().map(Arc::clone);
                 tokio::spawn(async move {
                     if reject || refused || authority == "_check" {
                         return;
@@ -137,6 +160,13 @@ impl StreamConnector for Mock {
                     let mut pending = Vec::new();
                     let mut special_reply_sent = false;
                     while let Some(Ok(data)) = recv.data().await {
+                        if let Some(held) = hold
+                            .take()
+                            .filter(|h| !h.started.swap(true, Ordering::Relaxed))
+                        {
+                            held.received.notify_one();
+                            held.release.notified().await;
+                        }
                         recv.flow_control().release_capacity(data.len()).unwrap();
                         if authority == "_udp2" {
                             pending.extend_from_slice(&data);
@@ -145,6 +175,9 @@ impl StreamConnector for Mock {
                                     u32::from_be_bytes(pending[..4].try_into().unwrap()) as usize;
                                 if pending.len() < length + 4 {
                                     break;
+                                }
+                                if let Some(held) = &held_udp {
+                                    held.datagrams.fetch_add(1, Ordering::Relaxed);
                                 }
                                 let body = &pending[4..4 + length];
                                 let app_len = body[36] as usize;
@@ -945,6 +978,331 @@ async fn retirement_udp_echo(association: &super::UdpAssociation) {
         .unwrap();
     assert_eq!(from, target);
     assert_eq!(&bytes[..n], b"alive");
+}
+
+#[tokio::test]
+async fn udp_writes_quiesced_fences_only_the_closed_trusttunnel_association() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let held = Arc::new(HeldUdp::default());
+        let mock = Arc::new(Mock {
+            hold_udp: Some(Arc::clone(&held)),
+            ..Default::default()
+        });
+        let client = client(Arc::clone(&mock), retirement_options()).unwrap();
+        let closed = super::super::PacketConn(client.udp().await.unwrap());
+        let sibling = client.udp().await.unwrap();
+        let target = "192.0.2.1:53".parse().unwrap();
+        assert_eq!(closed.write_packet(&[42; 128], &target).await.unwrap(), 128);
+        held.received.notified().await; // The writer has sent a partial frame.
+        assert_eq!(closed.write_packet(b"discard", &target).await.unwrap(), 7);
+        closed.close().unwrap();
+        let mut settle = std::pin::pin!(closed.writes_quiesced());
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(settle.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(
+            pending,
+            "TrustTunnel closed while the writer held an accepted datagram"
+        );
+        assert!(closed.write_packet(b"late", &target).await.is_err());
+        held.release.notify_one();
+        settle.await;
+        retirement_udp_echo(&sibling).await;
+        assert_eq!(held.datagrams.load(Ordering::Relaxed), 2);
+        assert_eq!(mock.connections.load(Ordering::Relaxed), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_does_not_wait_for_a_queued_frame_behind_a_sibling() {
+    let held = Arc::new(HeldUdp::default());
+    let mock = Arc::new(Mock {
+        hold_udp: Some(Arc::clone(&held)),
+        ..Default::default()
+    });
+    let client = client(Arc::clone(&mock), retirement_options()).unwrap();
+    let writing = client.udp().await.unwrap();
+    let queued = super::super::PacketConn(client.udp().await.unwrap());
+    let target = "192.0.2.1:53".parse().unwrap();
+    writing.send_to(&[42; 128], target).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), held.received.notified())
+        .await
+        .unwrap();
+    queued.write_packet(b"discard", &target).await.unwrap();
+    queued.close().unwrap();
+    tokio::time::timeout(Duration::from_millis(100), queued.writes_quiesced())
+        .await
+        .expect("closed queued datagram must settle despite sibling backpressure");
+    held.release.notify_one();
+
+    let mut reply = [0; 128];
+    let (size, source) =
+        tokio::time::timeout(Duration::from_secs(1), writing.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((size, source), (128, target));
+    assert_eq!(reply, [42; 128]);
+    retirement_udp_echo(&writing).await;
+    assert_eq!(held.datagrams.load(Ordering::Relaxed), 2);
+    assert_eq!(mock.connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_retires_a_mux_after_a_partial_frame_stalls() {
+    let held = Arc::new(HeldUdp::default());
+    let mock = Arc::new(Mock {
+        hold_udp: Some(Arc::clone(&held)),
+        ..Default::default()
+    });
+    let client = client(Arc::clone(&mock), retirement_options()).unwrap();
+    let stalled = super::super::PacketConn(client.udp().await.unwrap());
+    let sibling = client.udp().await.unwrap();
+    let session = Arc::clone(&super::lock(&client.0.sessions)[0]);
+    let mux = Arc::clone(session.udp.lock().await.as_ref().unwrap());
+    let target = "192.0.2.1:53".parse().unwrap();
+    stalled.write_packet(&[42; 128], &target).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), held.received.notified())
+        .await
+        .unwrap();
+    stalled.close().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stalled.writes_quiesced())
+        .await
+        .expect("closed in-flight datagram must settle without peer release");
+    assert!(mux.is_closed(), "a partial frame makes that mux unusable");
+    assert!(sibling.send_to(b"no remainder", target).await.is_err());
+
+    // Even a late window update cannot resume the old writer. A fresh mux
+    // on the same healthy HTTP/2 connection still carries ordinary traffic.
+    held.release.notify_one();
+    let replacement = client.udp().await.unwrap();
+    retirement_udp_echo(&replacement).await;
+    assert_eq!(held.datagrams.load(Ordering::Relaxed), 1);
+    assert_eq!(mock.connections.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_keeps_the_mux_when_close_precedes_the_first_byte() {
+    let client = client(
+        Arc::new(Mock {
+            udp_stream_window: Some(0),
+            ..Default::default()
+        }),
+        retirement_options(),
+    )
+    .unwrap();
+    let blocked = super::super::PacketConn(client.udp().await.unwrap());
+    let sibling = client.udp().await.unwrap();
+    let session = Arc::clone(&super::lock(&client.0.sessions)[0]);
+    let mux = Arc::clone(session.udp.lock().await.as_ref().unwrap());
+    let target = "192.0.2.1:53".parse().unwrap();
+    blocked.write_packet(b"never began", &target).await.unwrap();
+    // Zero H2 capacity prevents any DATA. Wait for the writer to claim the
+    // frame, so close exercises a pending first write instead of the queue.
+    wait_for_udp_writer_claim(&blocked).await;
+    blocked.close().unwrap();
+    tokio::time::timeout(Duration::from_millis(100), blocked.writes_quiesced())
+        .await
+        .expect("close can discard a frame that has not started");
+    assert!(!mux.is_closed());
+    assert_eq!(sibling.send_to(b"sibling", target).await.unwrap(), 7);
+}
+
+async fn wait_for_udp_writer_claim(blocked: &super::super::PacketConn) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let mut settle = std::pin::pin!(blocked.writes_quiesced());
+            if std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(settle.as_mut(), cx).is_pending())
+            })
+            .await
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("UDP writer must claim the frame before close");
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_writes_quiesced_returns_connection_window_credit_to_tcp() {
+    const CONNECTION_WINDOW: u32 = 65_535;
+    const UDP_OVERHEAD: usize = 41;
+    const FILL_DATAGRAM: usize = 65_434;
+    const TAIL_DATAGRAM: usize = CONNECTION_WINDOW as usize - FILL_DATAGRAM - 2 * UDP_OVERHEAD;
+    const TCP_PAYLOAD: &[u8] = b"tcp";
+    const SIBLING_PAYLOAD: &[u8] = b"sibling";
+
+    struct SingleConnection(std::sync::Mutex<Option<tokio::io::DuplexStream>>);
+
+    #[async_trait]
+    impl StreamConnector for SingleConnection {
+        async fn connect(&self) -> io::Result<Box<dyn IoStream>> {
+            Ok(Box::new(
+                self.0.lock().unwrap().take().expect("one H2 connection"),
+            ))
+        }
+    }
+
+    async fn drive_peer<T>(
+        peer: &mut h2::server::Connection<tokio::io::DuplexStream, Bytes>,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::select! {
+            closed = std::future::poll_fn(|cx| peer.poll_closed(cx)) => {
+                panic!("scripted H2 peer closed early: {closed:?}");
+            }
+            result = work => result,
+        }
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (exhausted, window_exhausted) = tokio::sync::oneshot::channel();
+    let (grant, grant_requested) = tokio::sync::oneshot::channel();
+    let peer = async move {
+        let mut peer = h2::server::Builder::new()
+            .initial_window_size(2 * CONNECTION_WINDOW)
+            .handshake(server_io)
+            .await
+            .unwrap();
+        let (udp, mut response) = peer.accept().await.unwrap().unwrap();
+        assert_eq!(udp.method(), http::Method::CONNECT);
+        assert_eq!(udp.uri().authority().unwrap().as_str(), "_udp2");
+        let _udp_send = response
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let mut udp = udp.into_body();
+        drive_peer(&mut peer, async {
+            let mut fill = Vec::new();
+            while fill.len() < CONNECTION_WINDOW as usize {
+                fill.extend_from_slice(&udp.data().await.unwrap().unwrap());
+            }
+            assert_eq!(fill.len(), CONNECTION_WINDOW as usize);
+            assert_eq!(&fill[fill.len() - TAIL_DATAGRAM..], &[2; TAIL_DATAGRAM]);
+        })
+        .await;
+        // Keep the receive stream and its credits held. The UDP stream still
+        // has stream credit, but its DATA has exhausted the connection window.
+        exhausted.send(()).unwrap();
+
+        let (tcp, mut response) = peer.accept().await.unwrap().unwrap();
+        assert_eq!(tcp.method(), http::Method::CONNECT);
+        assert_eq!(tcp.uri().authority().unwrap().as_str(), "ordinary.test:443");
+        let mut tcp_send = response
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        let mut tcp = tcp.into_body();
+        drive_peer(&mut peer, grant_requested).await.unwrap();
+        // This changes only the connection window (WINDOW_UPDATE stream 0).
+        // The grant fits inside the abandoned UDP write's capacity request.
+        let window = CONNECTION_WINDOW + TCP_PAYLOAD.len() as u32;
+        peer.set_target_window_size(window);
+        drive_peer(&mut peer, async {
+            let data = tcp.data().await.unwrap().unwrap();
+            assert_eq!(data, TCP_PAYLOAD);
+            tcp_send.send_data(data, false).unwrap();
+        })
+        .await;
+
+        let sibling_len = UDP_OVERHEAD + SIBLING_PAYLOAD.len();
+        peer.set_target_window_size(window + sibling_len as u32);
+        drive_peer(&mut peer, async {
+            let mut frame = Vec::new();
+            while frame.len() < sibling_len {
+                frame.extend_from_slice(&udp.data().await.unwrap().unwrap());
+            }
+            assert_eq!(frame.len(), sibling_len);
+            assert_eq!(&frame[UDP_OVERHEAD..], SIBLING_PAYLOAD);
+        })
+        .await;
+    };
+    let exercise = async move {
+        let client = Client::new(
+            Arc::new(H2Connector::new(Arc::new(SingleConnection(
+                std::sync::Mutex::new(Some(client_io)),
+            )))),
+            retirement_options(),
+        )
+        .unwrap();
+        let blocked = super::super::PacketConn(client.udp().await.unwrap());
+        let sibling = client.udp().await.unwrap();
+        let target = "192.0.2.1:53".parse().unwrap();
+        sibling.send_to(&[1; FILL_DATAGRAM], target).await.unwrap();
+        sibling.send_to(&[2; TAIL_DATAGRAM], target).await.unwrap();
+        window_exhausted.await.unwrap();
+
+        blocked.write_packet(b"never began", &target).await.unwrap();
+        wait_for_udp_writer_claim(&blocked).await;
+        blocked.close().unwrap();
+        tokio::time::timeout(Duration::from_millis(100), blocked.writes_quiesced())
+            .await
+            .expect("close can discard a frame that has not started");
+
+        let mut tcp = client.tcp("ordinary.test:443").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let mut write = std::pin::pin!(tcp.write_all(TCP_PAYLOAD));
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(pending, "TCP must first wait for connection credit");
+            grant.send(()).unwrap();
+            write.await.unwrap();
+        })
+        .await
+        .expect("ordinary TCP CONNECT did not obtain the connection WINDOW_UPDATE");
+        let mut reply = [0; TCP_PAYLOAD.len()];
+        tcp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, TCP_PAYLOAD);
+        sibling.send_to(SIBLING_PAYLOAD, target).await.unwrap();
+        // Keep the connection alive until the peer has verified the sibling.
+        (client, sibling, tcp)
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(peer, exercise)
+    })
+    .await
+    .expect("scripted H2 flow did not finish");
+}
+
+#[tokio::test]
+async fn private_first_trusttunnel_mux_keeps_shared_reader_diagnostics() {
+    let mock = Arc::new(Mock {
+        zero_udp_destination: true,
+        ..Default::default()
+    });
+    let client = client(mock, retirement_options()).unwrap();
+    let logs = crate::capture_test_logs(async {
+        let private = meow_common::flow_diagnostics::private_routing(client.udp())
+            .await
+            .unwrap();
+        let ordinary = client.udp().await.unwrap();
+        let session = Arc::clone(&super::lock(&client.0.sessions)[0]);
+        let mux = Arc::clone(session.udp.lock().await.as_ref().unwrap());
+        private
+            .send_to(b"unmatched", "192.0.2.21:53".parse().unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while mux.dropped_unmatched.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        retirement_udp_echo(&ordinary).await;
+    })
+    .await;
+    assert!(
+        logs.contains("TrustTunnel UDP reply has no matching association"),
+        "{logs}"
+    );
+    assert!(!logs.contains("192.0.2.21"), "{logs}");
 }
 
 fn retirement_options() -> Options {

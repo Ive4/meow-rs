@@ -10,6 +10,7 @@ use meow_common::traffic_ledger::Route;
 use meow_common::{with_dial_timeout, Metadata, Proxy, ProxyAdapter, ProxyConn, WriteBytes};
 use smallvec::{smallvec, SmallVec};
 use smol_str::SmolStr;
+use std::io;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
@@ -446,7 +447,7 @@ pub async fn route_inbound_tcp<C>(
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let notes = inner.connection_notes();
-    ConnNotes::scope(
+    let _ = ConnNotes::scope(
         notes,
         route_inbound_tcp_scoped(inner, conn, metadata, prefix, RoutingIngress::Ordinary),
     )
@@ -463,7 +464,8 @@ pub(crate) async fn route_application_tcp<C>(
     conn: &mut C,
     metadata: Metadata,
     image: Option<String>,
-) where
+) -> io::Result<()>
+where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     route_inbound_tcp_scoped(
@@ -473,7 +475,7 @@ pub(crate) async fn route_application_tcp<C>(
         &[],
         RoutingIngress::Application(image),
     )
-    .await;
+    .await
 }
 
 /// The inbound's socket when the listener hands over a bare `TcpStream`.
@@ -510,7 +512,8 @@ async fn route_inbound_tcp_scoped<C>(
     mut metadata: Metadata,
     prefix: &[u8],
     ingress: RoutingIngress,
-) where
+) -> io::Result<()>
+where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     if conn_notes::recording() {
@@ -536,7 +539,10 @@ async fn route_inbound_tcp_scoped<C>(
         RoutingIngress::Application(image) => inner.routing_view().with_application_image(image),
     };
     if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "route destination unavailable",
+        ));
     }
 
     // Match rules with lazy enrichment: DNS pre-resolution and process
@@ -548,7 +554,10 @@ async fn route_inbound_tcp_scoped<C>(
             metadata.remote_address()
         );
         remember_tcp_route_failure(inner, &metadata);
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no matching route",
+        ));
     };
     drop(routing);
 
@@ -581,7 +590,10 @@ async fn route_inbound_tcp_scoped<C>(
     // API-only metadata and the proxy chain are built only when needed.
     let Some(guard) = admission.track_named(&metadata, rule_name, rule_payload, proxy.as_ref())
     else {
-        return;
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "route changed during admission",
+        ));
     };
 
     // Declare relay buffers on the future's stack frame — zero per-relay heap
@@ -630,7 +642,7 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_notes::with_current(|notes| {
                                 notes.record_outcome(ConnectionOutcome::RelayFailed, None);
                             });
-                            return;
+                            return Err(io::Error::new(e.kind(), "TCP prefix write failed"));
                         }
                         inner
                             .stats
@@ -666,6 +678,7 @@ async fn route_inbound_tcp_scoped<C>(
                                 down
                             );
                             conn_note!(Relay, "Closed: {up} B up, {down} B down");
+                            Ok(())
                         }
                         Err(e) => {
                             debug!(
@@ -681,6 +694,7 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_notes::with_current(|notes| {
                                 notes.record_outcome(ConnectionOutcome::RelayFailed, None);
                             });
+                            Err(io::Error::new(e.kind(), "TCP relay failed"))
                         }
                     }
                 }
@@ -697,15 +711,26 @@ async fn route_inbound_tcp_scoped<C>(
                         "Failed after {} ms: {e}",
                         started.elapsed().as_millis()
                     );
+                    Err(io::Error::new(
+                        e.into_io_error("TCP dial").kind(),
+                        "TCP dial failed",
+                    ))
                 }
             }
         })
         .await;
-    if outcome.is_none() {
-        conn_note!(Connection, "Closed by the API or a config reload");
-        conn_notes::with_current(|notes| {
-            notes.record_outcome(ConnectionOutcome::Cancelled, None);
-        });
+    match outcome {
+        Some(result) => result,
+        None => {
+            conn_note!(Connection, "Closed by the API or a config reload");
+            conn_notes::with_current(|notes| {
+                notes.record_outcome(ConnectionOutcome::Cancelled, None);
+            });
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TCP relay cancelled",
+            ))
+        }
     }
 }
 

@@ -12,6 +12,7 @@
 use super::{driver, H3Stream, QuicConnector};
 use crate::trusttunnel::protocol::{Client, ExtraHeaders, Options};
 use http::StatusCode;
+use meow_common::ProxyPacketConn;
 use meow_transport::tls::TlsConfig;
 use quiche::h3::{self, NameValue as _};
 use std::{
@@ -99,6 +100,8 @@ struct Wire {
     /// Set to send a lone PING — a sub-100-byte ack-eliciting packet that
     /// carries no stream payload (taken by the endpoint).
     ping: AtomicBool,
+    /// Reset the next stream that delivers data.
+    reset: AtomicBool,
     /// Microseconds from the last payload datagram sent to the next
     /// ACK-only datagram received; `u64::MAX` until that ACK arrives.
     ack_lag_us: AtomicU64,
@@ -114,6 +117,7 @@ impl Default for Wire {
             trickle: AtomicBool::new(false),
             lone: AtomicBool::new(false),
             ping: AtomicBool::new(false),
+            reset: AtomicBool::new(false),
             ack_lag_us: AtomicU64::new(u64::MAX),
         }
     }
@@ -336,18 +340,26 @@ impl Peer {
                         http3.send_goaway(conn, id + 4).expect("send GOAWAY");
                     }
                 }
-                Ok((id, h3::Event::Data)) => loop {
-                    match http3.recv_body(conn, id, body) {
-                        Ok(read) if read > 0 => {
-                            if let Some(stream) = streams.get_mut(&id) {
-                                stream.absorb(&body[..read]);
-                            }
-                        }
-                        // Drained, or gone: either way nothing more to read
-                        // until HTTP/3 re-arms the event.
-                        _ => break,
+                Ok((id, h3::Event::Data)) => {
+                    if wire.reset.swap(false, Ordering::Relaxed) {
+                        conn.stream_shutdown(id, quiche::Shutdown::Write, 0x10c)
+                            .unwrap();
+                        streams.remove(&id);
+                        continue;
                     }
-                },
+                    loop {
+                        match http3.recv_body(conn, id, body) {
+                            Ok(read) if read > 0 => {
+                                if let Some(stream) = streams.get_mut(&id) {
+                                    stream.absorb(&body[..read]);
+                                }
+                            }
+                            // Drained, or gone: either way nothing more to read
+                            // until HTTP/3 re-arms the event.
+                            _ => break,
+                        }
+                    }
+                }
                 Ok((id, h3::Event::Finished)) => {
                     if let Some(stream) = streams.get_mut(&id) {
                         stream.client_fin = true;
@@ -773,6 +785,50 @@ async fn a_dial_abandoned_mid_handshake_leaves_no_driver_behind() {
         "an abandoned dial's driver is still talking to the endpoint"
     );
     sink.abort();
+}
+
+#[tokio::test]
+async fn private_first_h3_keeps_the_ordinary_stream_reset_diagnostic() {
+    let endpoint = endpoint(Behaviour::default()).await;
+    let client = connect(&endpoint, options());
+    let logs = crate::capture_test_logs(async {
+        let _private =
+            meow_common::flow_diagnostics::private_routing(client.tcp("private.fixture.test:443"))
+                .await
+                .unwrap();
+        let mut ordinary = client.tcp("ordinary.fixture.test:443").await.unwrap();
+        endpoint.wire.reset.store(true, Ordering::Relaxed);
+        ordinary.write_all(b"trigger reset").await.unwrap();
+        let result = tokio::time::timeout(TEST_TIMEOUT, ordinary.read(&mut [0]))
+            .await
+            .expect("ordinary stream never received the remote reset");
+        assert!(result.is_err() || matches!(result, Ok(0)), "{result:?}");
+        assert_eq!(endpoint.connections(), 1);
+    })
+    .await;
+    assert!(
+        logs.contains("TrustTunnel H3 stream reset by the endpoint"),
+        "{logs}"
+    );
+    assert!(!logs.contains("private.fixture.test"), "{logs}");
+}
+
+#[tokio::test]
+async fn private_first_h3_udp_is_gated_without_disabling_ordinary_udp() {
+    let endpoint = endpoint(Behaviour::default()).await;
+    let client = connect(&endpoint, options());
+    let association = client.udp().await.unwrap();
+    let conn = crate::trusttunnel::PacketConn(association);
+    let target = "192.0.2.21:53".parse().unwrap();
+    assert_eq!(conn.write_packet(b"ordinary", &target).await.unwrap(), 8);
+    let mut data = [0; 8];
+    let received = tokio::time::timeout(TEST_TIMEOUT, conn.read_packet(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, (8, target));
+    assert_eq!(&data, b"ordinary");
+    assert!(!conn.supports_write_quiescence());
 }
 
 #[tokio::test]

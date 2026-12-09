@@ -89,6 +89,10 @@ struct RejectPacketConn;
 
 #[async_trait]
 impl ProxyPacketConn for RejectPacketConn {
+    fn supports_write_quiescence(&self) -> bool {
+        true
+    }
+
     async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         Err(MeowError::Proxy("rejected".into()))
     }

@@ -1615,6 +1615,19 @@ impl ProxyPacketConn for SsPacketConn {
         }
     }
 
+    fn supports_write_quiescence(&self) -> bool {
+        match &self.io {
+            SsUdpIo::Raw(_) => true,
+            SsUdpIo::Chained { conn, .. } => conn.supports_write_quiescence(),
+        }
+    }
+
+    async fn writes_quiesced(&self) {
+        if let SsUdpIo::Chained { conn, .. } = &self.io {
+            conn.writes_quiesced().await;
+        }
+    }
+
     /// Only the raw-UDP arm is poll-capable: `ProxySocket`'s
     /// encrypt+`poll_send` and `poll_recv`+decrypt each complete inside
     /// one nonblocking call when the kernel socket is ready. The chained

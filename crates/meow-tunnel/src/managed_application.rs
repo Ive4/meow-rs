@@ -1,17 +1,16 @@
 //! Routing entry for a native, authenticated desktop capture adapter.
 
 use crate::{Tunnel, TunnelInner};
-use meow_common::conn_notes::ConnNotes;
+use meow_common::flow_diagnostics::private_routing;
 use meow_common::{canonical_socket_addr, ConnType, Metadata, Network, ProxyPacketConn};
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -54,11 +53,11 @@ impl Lease {
         }
     }
 
-    async fn run<T>(&self, flow: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    async fn run<F: Future>(&self, flow: F) -> Option<F::Output> {
         tokio::select! {
             biased;
-            () = self.closed() => Err(denied()),
-            result = flow => result,
+            () = self.closed() => None,
+            result = flow => Some(result),
         }
     }
 }
@@ -163,12 +162,16 @@ impl AuthorizedApplicationTransport {
     {
         let (metadata, image) = self.admit(flow, Network::Tcp)?;
         let inner = self.tunnel.inner();
-        self.lease
-            .run(private_routing(async {
-                crate::tcp::route_application_tcp(inner, &mut stream, metadata, image).await;
-                Ok(())
-            }))
-            .await
+        let result = self
+            .lease
+            .run(private_routing(crate::tcp::route_application_tcp(
+                inner,
+                &mut stream,
+                metadata,
+                image,
+            )))
+            .await;
+        self.finish_flow(Network::Tcp, result)
     }
 
     /// Relay one UDP association on an authenticated, ordered flow stream.
@@ -183,7 +186,7 @@ impl AuthorizedApplicationTransport {
         let (metadata, image) = self.admit(flow, Network::Udp)?;
         let inner = self.tunnel.inner();
         let mut flush = inner.udp_flush_watch();
-        private_routing(async {
+        let result = private_routing(async {
             // Keep ownership beyond the cancellable packet pumps. Once they
             // are gone, close the outbound and settle any writes it accepted.
             let mut relay = UdpRelay::default();
@@ -198,10 +201,24 @@ impl AuthorizedApplicationTransport {
                 })
                 .await;
             relay.finish().await;
-            // Adapter errors may embed the private original address or name.
-            result.map_err(|error| io::Error::from(error.kind()))
+            result
         })
-        .await
+        .await;
+        self.finish_flow(Network::Udp, result)
+    }
+
+    // The routing boundary constructs these errors from a kind and a static
+    // reason. Do not send raw adapters' or capture streams' errors here.
+    fn finish_flow(&self, network: Network, result: Option<io::Result<()>>) -> io::Result<()> {
+        let result = result.ok_or_else(denied)?;
+        if let Err(error) = &result {
+            tracing::warn!(
+                "managed application {network:?} generation {}: {error} ({:?})",
+                self.lease.generation,
+                error.kind(),
+            );
+        }
+        result
     }
 
     fn admit(
@@ -251,18 +268,6 @@ fn denied() -> io::Error {
         ErrorKind::PermissionDenied,
         "inactive or unauthorized capture lease",
     )
-}
-
-// Shared routing, resolver, and adapter diagnostics may format endpoints.
-// Suppress them while polling this flow, including inherited connection notes.
-async fn private_routing<F: Future>(flow: F) -> F::Output {
-    // Register the no-op dispatcher so a callsite first reached by a
-    // managed flow keeps the ordinary dispatcher's interest too.
-    static PRIVATE: LazyLock<tracing::Dispatch> =
-        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
-    ConnNotes::without(flow)
-        .with_subscriber(PRIVATE.clone())
-        .await
 }
 
 fn valid_endpoint(endpoint: SocketAddr) -> bool {
@@ -327,7 +332,8 @@ where
         crate::udp::DEFAULT_UDP_IDLE,
         read_packet(&mut inbound, &mut outgoing),
     )
-    .await??;
+    .await
+    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "UDP input timeout"))??;
     let Some(first) = first else {
         return Ok(());
     };
@@ -346,7 +352,7 @@ where
         ))
         .await
         .inspect_err(|_| inner.record_udp_route_failure(&metadata, None, &diagnostics))
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::new(ErrorKind::AddrNotAvailable, "UDP hosts override failed"))?;
     let target = diagnostics
         .observe(inner.resolve_proxy_lazy_on(&routing, &mut metadata))
         .await
@@ -364,7 +370,14 @@ where
         &diagnostics,
     )
     .await
-    .map_err(io::Error::other)?;
+    .map_err(|error| io::Error::new(error.into_io_error("UDP dial").kind(), "UDP dial failed"))?;
+    if !conn.supports_write_quiescence() {
+        let _ = conn.close();
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "UDP outbound does not support write settlement",
+        ));
+    }
     let conn = relay.0.insert(conn);
     let local_source = conn
         .local_udp_reply_source(destination)
@@ -382,7 +395,12 @@ where
                     activity.send_replace(Instant::now());
                 }
                 Err(error) if error.is_per_packet_payload_budget() => {}
-                Err(error) => return Err(io::Error::other(error)),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.into_io_error("UDP write").kind(),
+                        "UDP outbound write failed",
+                    ))
+                }
                 Ok(_) => return Err(io::Error::new(ErrorKind::WriteZero, "partial UDP write")),
             }
             match read_packet(&mut inbound, &mut outgoing).await? {
@@ -394,17 +412,22 @@ where
     let downstream = async {
         let mut incoming = vec![0; usize::from(u16::MAX)];
         loop {
-            let (n, source) = conn
-                .read_packet(&mut incoming)
-                .await
-                .map_err(io::Error::other)?;
+            let (n, source) = conn.read_packet(&mut incoming).await.map_err(|error| {
+                io::Error::new(
+                    error.into_io_error("UDP read").kind(),
+                    "UDP outbound read failed",
+                )
+            })?;
             let source = canonical_socket_addr(source);
             // Local evidence includes DIRECT's bound peer or inbound alias.
-            // A proxy can omit source evidence on a bound association, and a
-            // remotely resolved name leaves only its port comparable.
+            // A remotely resolved name can leave only its port comparable.
             let matches = match local_source {
                 Some(expected) => source == expected,
-                None if source.ip().is_unspecified() => true,
+                None if source.ip().is_unspecified() => {
+                    // Domain replies can carry a wire port even when the
+                    // adapter cannot report the source name as an IP.
+                    source.port() == expected_source.port()
+                }
                 None if expected_source.ip().is_unspecified() => {
                     source.port() == expected_source.port()
                 }
@@ -413,9 +436,13 @@ where
             if !matches {
                 continue;
             }
-            replies.write_u16(n as u16).await?;
-            replies.write_all(&incoming[..n]).await?;
-            replies.flush().await?;
+            async {
+                replies.write_u16(n as u16).await?;
+                replies.write_all(&incoming[..n]).await?;
+                replies.flush().await
+            }
+            .await
+            .map_err(|error| io::Error::new(error.kind(), "UDP capture stream write failed"))?;
             activity.send_replace(Instant::now());
         }
     };
@@ -437,6 +464,15 @@ where
 }
 
 async fn read_packet(
+    stream: &mut (impl AsyncRead + Unpin),
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
+    read_packet_frame(stream, buffer)
+        .await
+        .map_err(|error| io::Error::new(error.kind(), "UDP capture stream read failed"))
+}
+
+async fn read_packet_frame(
     stream: &mut (impl AsyncRead + Unpin),
     buffer: &mut [u8],
 ) -> io::Result<Option<usize>> {

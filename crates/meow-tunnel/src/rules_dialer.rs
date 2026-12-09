@@ -239,6 +239,14 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
         self.inner.close()
     }
 
+    fn supports_write_quiescence(&self) -> bool {
+        self.inner.supports_write_quiescence()
+    }
+
+    async fn writes_quiesced(&self) {
+        self.inner.writes_quiesced().await;
+    }
+
     /// Writes are pinned locally, so where a datagram goes *is* local fact
     /// for this wrapper — with one exception: an inner conn that knows
     /// better (a direct socket `connect()`ed elsewhere under

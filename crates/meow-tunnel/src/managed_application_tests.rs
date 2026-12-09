@@ -256,6 +256,80 @@ async fn managed_application_ingress_rejects_stale_session() {
     }
 }
 
+#[tokio::test]
+async fn managed_application_ingress_checks_socks_domain_reply_port() {
+    timeout(Duration::from_secs(3), async {
+        let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut resolver = Resolver::new(
+            vec![], vec![], DnsMode::FakeIp, DomainTrie::new(), true, true,
+        );
+        let pool = Arc::new(meow_dns::fakeip::Pool::new(
+            "198.18.0.1/16".parse().unwrap(),
+            Arc::new(meow_dns::fakeip::MemoryStore::new(32)),
+        ).unwrap());
+        let name = "socks-domain.fixture.test";
+        let fake = pool.lookup(name);
+        resolver.set_fakeip_v4(pool);
+        let tunnel = fixture(resolver);
+        let raw = meow_config::parse_raw_yaml(&format!(
+            "proxies: [{{name: Subscription, type: socks5, server: 127.0.0.1, port: {}, udp: true}}]\nrules: ['MATCH,Subscription']",
+            control.local_addr().unwrap().port()
+        )).unwrap();
+        let routes = meow_config::rebuild_from_raw(&raw).unwrap();
+        tunnel.update_routing(routes.proxies, routes.rules, routes.sub_rules, routes.dialer_registry);
+
+        let generation = Uuid::new_v4();
+        let (mut owner, transport) = ManagedApplicationIngress::prepare(
+            &tunnel, generation, Instant::now() + Duration::from_secs(30), false,
+        );
+        owner.activate().unwrap();
+        let mut captured = flow(generation, SocketAddr::new(fake, 443));
+        captured.image_path = None;
+        let (mut peer, core) = tokio::io::duplex(128);
+        let conversation = async {
+            peer.write_all(&[0, 1, 9]).await.unwrap();
+            let (mut socks, _) = control.accept().await.unwrap();
+            let mut request = [0; 10];
+            socks.read_exact(&mut request[..3]).await.unwrap();
+            assert_eq!(&request[..3], &[5, 1, 0]);
+            socks.write_all(&[5, 0]).await.unwrap();
+            socks.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 3, 0, 1]);
+            let mut response = vec![5, 0, 0, 1, 127, 0, 0, 1];
+            response.extend(relay.local_addr().unwrap().port().to_be_bytes());
+            socks.write_all(&response).await.unwrap();
+
+            let mut packet = [0; 128];
+            let (len, source) = relay.recv_from(&mut packet).await.unwrap();
+            let mut domain_header = vec![0, 0, 0, 3, name.len() as u8];
+            domain_header.extend(name.bytes());
+            let mut expected = domain_header.clone();
+            expected.extend(443u16.to_be_bytes());
+            expected.push(9);
+            assert_eq!(&packet[..len], expected);
+
+            for foreign_port in [0u16, 444] {
+                let mut foreign = domain_header.clone();
+                foreign.extend(foreign_port.to_be_bytes());
+                foreign.push(11);
+                relay.send_to(&foreign, source).await.unwrap();
+            }
+            assert!(timeout(Duration::from_millis(100), peer.read_u16()).await.is_err());
+
+            let mut valid = domain_header;
+            valid.extend(443u16.to_be_bytes());
+            valid.push(10);
+            relay.send_to(&valid, source).await.unwrap();
+            assert_eq!(peer.read_u16().await.unwrap(), 1);
+            assert_eq!(peer.read_u8().await.unwrap(), 10);
+            drop(peer);
+        };
+        let (_, routed) = tokio::join!(conversation, transport.relay_udp(captured, core));
+        routed.unwrap();
+    }).await.unwrap();
+}
+
 #[derive(Clone, Default)]
 struct LogBuffer(Arc<parking_lot::Mutex<Vec<u8>>>);
 
@@ -310,7 +384,7 @@ async fn managed_application_ingress_keeps_tcp_endpoints_out_of_diagnostics() {
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || output.clone())
         .finish();
-    async {
+    let route_error = async {
         let (client, managed) = tokio::io::duplex(128);
         drop(client);
         meow_common::conn_notes::ConnNotes::scope(
@@ -319,6 +393,12 @@ async fn managed_application_ingress_keeps_tcp_endpoints_out_of_diagnostics() {
         )
         .await
         .unwrap();
+
+        let (client, managed) = tokio::io::duplex(128);
+        drop(client);
+        let unmapped = flow(generation, "198.18.240.1:443".parse().unwrap());
+        let route_error = transport.relay_tcp(unmapped, managed).await;
+
         let (client, mut ordinary) = tokio::io::duplex(128);
         drop(client);
         crate::tcp::route_inbound_tcp(
@@ -334,16 +414,67 @@ async fn managed_application_ingress_keeps_tcp_endpoints_out_of_diagnostics() {
             &[],
         )
         .await;
+        tunnel.set_mode(TunnelMode::Global);
+        let refusing = Arc::new(HeldPacket(Arc::new(HeldWrite {
+            refuse_dial: true,
+            ..HeldWrite::default()
+        })));
+        tunnel.update_proxies(
+            [("GLOBAL".into(), refusing as Arc<dyn Proxy>)].into(),
+            Default::default(),
+        );
+        let private_destination = "192.0.2.93:443".parse().unwrap();
+        let (_client, core) = tokio::io::duplex(128);
+        let error = transport
+            .relay_tcp(flow(generation, private_destination), core)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+
+        let (mut client, core) = tokio::io::duplex(128);
+        client.write_all(&[0, 1, 9]).await.unwrap();
+        let error = transport
+            .relay_udp(flow(generation, private_destination), core)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+
+        let (mut client, core) = tokio::io::duplex(128);
+        client.write_all(&[0, 2, 9]).await.unwrap();
+        drop(client);
+        let error = transport
+            .relay_udp(flow(generation, private_destination), core)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        route_error
     }
     .with_subscriber(subscriber)
     .await;
 
+    assert_eq!(route_error.unwrap_err().kind(), ErrorKind::AddrNotAvailable);
     let logs = String::from_utf8(buffer.0.lock().clone()).unwrap();
     assert!(logs.contains("127.0.0.3:45679"), "{logs}");
     assert!(logs.contains("127.0.0.4:443"), "{logs}");
     assert!(!logs.contains(&private_source), "{logs}");
     assert!(!logs.contains(&fake.to_string()), "{logs}");
     assert!(!logs.contains("private.fixture.test"), "{logs}");
+    assert!(!logs.contains("198.18.240.1"), "{logs}");
+    assert!(!logs.contains("192.0.2.93"), "{logs}");
+    assert!(logs.contains(&generation.to_string()), "{logs}");
+    assert!(logs.contains("AddrNotAvailable"), "{logs}");
+    assert!(
+        logs.contains("TCP dial failed (ConnectionRefused)"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("UDP dial failed (ConnectionRefused)"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("UDP capture stream read failed (UnexpectedEof)"),
+        "{logs}"
+    );
     assert!(notes.is_empty());
 }
 
@@ -353,12 +484,18 @@ struct HeldWrite {
     closed: Notify,
     released: Notify,
     health: ProxyHealth,
+    refuse_dial: bool,
+    no_barrier: bool,
 }
 
 struct HeldPacket(Arc<HeldWrite>);
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for HeldPacket {
+    fn supports_write_quiescence(&self) -> bool {
+        !self.0.no_barrier
+    }
+
     async fn read_packet(&self, _buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         std::future::pending().await
     }
@@ -400,14 +537,23 @@ impl ProxyAdapter for HeldPacket {
         true
     }
 
-    async fn dial_tcp(&self, _metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
-        unreachable!("UDP-only fixture")
+    async fn dial_tcp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+        assert!(self.0.refuse_dial);
+        Err(io::Error::new(
+            ErrorKind::ConnectionRefused,
+            metadata.remote_address().to_string(),
+        )
+        .into())
     }
 
-    async fn dial_udp(
-        &self,
-        _metadata: &Metadata,
-    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+    async fn dial_udp(&self, metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        if self.0.refuse_dial {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionRefused,
+                metadata.remote_address().to_string(),
+            )
+            .into());
+        }
         Ok(Box::new(Self(Arc::clone(&self.0))))
     }
 
@@ -436,6 +582,72 @@ impl Proxy for HeldPacket {
     fn delay_history(&self) -> Vec<DelayHistory> {
         vec![]
     }
+}
+
+#[tokio::test]
+async fn managed_application_ingress_requires_udp_write_settlement() {
+    let tunnel = fixture(Resolver::new(
+        vec![],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    let held = Arc::new(HeldWrite {
+        no_barrier: true,
+        ..HeldWrite::default()
+    });
+    let proxy = Arc::new(HeldPacket(Arc::clone(&held)));
+    tunnel.set_mode(TunnelMode::Global);
+    tunnel.update_proxies(
+        [("GLOBAL".into(), Arc::clone(&proxy) as Arc<dyn Proxy>)].into(),
+        Default::default(),
+    );
+    let generation = Uuid::new_v4();
+    let (mut owner, transport) = ManagedApplicationIngress::prepare(
+        &tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        false,
+    );
+    owner.activate().unwrap();
+    let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let (mut peer, core) = tokio::io::duplex(128);
+    peer.write_all(&[0, 1, 9]).await.unwrap();
+    let error = timeout(
+        Duration::from_secs(1),
+        transport.relay_udp(flow(generation, dst), core),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let mut accepted = std::pin::pin!(held.accepted.notified());
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(accepted.as_mut().poll(cx).is_pending())
+        })
+        .await
+    );
+    timeout(Duration::from_secs(1), held.closed.notified())
+        .await
+        .unwrap();
+
+    let ordinary = tunnel
+        .inner()
+        .dial_udp(
+            proxy.as_ref(),
+            &Metadata {
+                network: meow_common::Network::Udp,
+                dst_ip: Some(dst.ip()),
+                dst_port: dst.port(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ordinary.write_packet(b"ordinary", &dst).await.unwrap(), 8);
 }
 
 #[tokio::test]

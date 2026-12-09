@@ -793,6 +793,16 @@ impl ProxyPacketConn for AnytlsPacketConn {
         self.fin_stream();
         Ok(())
     }
+
+    fn supports_write_quiescence(&self) -> bool {
+        true
+    }
+
+    async fn writes_quiesced(&self) {
+        // FIN commits after every accepted data frame on this stream. A
+        // failed commit means the stream can no longer send its queue.
+        let _ = self.stream.shutdown_data().await;
+    }
 }
 
 impl Drop for AnytlsPacketConn {
@@ -1185,6 +1195,39 @@ mod tests {
             [UOT_ATYP_IPV4, 192, 0, 2, 2, 0, 53, 0, 3, b'u', b'd', b'p']
         );
         assert_eq!(wire_frame(&mut peer).await, (Command::Fin, id, vec![]));
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_writes_quiesced_waits_for_anytls_writer() {
+        let (session, mut peer) = test_session().await;
+        let (stream, _) = session.open_stream().await.unwrap();
+        let id = stream.id();
+        assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
+        let conn = AnytlsPacketConn::new(stream, Arc::clone(&session), None);
+        let payload = [42; 128]; // Larger than the transport's 64-byte buffer.
+        let target = "192.0.2.2:53".parse().unwrap();
+        assert_eq!(
+            conn.write_packet(&payload, &target).await.unwrap(),
+            payload.len()
+        );
+        conn.close().unwrap();
+        let mut settle = std::pin::pin!(conn.writes_quiesced());
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(settle.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(
+            pending,
+            "AnyTLS closed while the accepted datagram was still buffered"
+        );
+        let (cmd, stream, frame) = wire_frame(&mut peer).await;
+        assert_eq!((cmd, stream), (Command::Push, id));
+        assert_eq!(&frame[9..], &payload);
+        assert_eq!(wire_frame(&mut peer).await, (Command::Fin, id, vec![]));
+        tokio::time::timeout(Duration::from_secs(2), settle)
+            .await
+            .unwrap();
         session.close().await.unwrap();
     }
 

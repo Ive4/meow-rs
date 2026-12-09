@@ -1119,6 +1119,19 @@ impl ProxyPacketConn for Socks5UdpConn {
             Socks5UdpTransport::Raw(_) => Ok(()),
         }
     }
+
+    fn supports_write_quiescence(&self) -> bool {
+        match &self.transport {
+            Socks5UdpTransport::Raw(_) => true,
+            Socks5UdpTransport::Chained(conn) => conn.supports_write_quiescence(),
+        }
+    }
+
+    async fn writes_quiesced(&self) {
+        if let Socks5UdpTransport::Chained(conn) = &self.transport {
+            conn.writes_quiesced().await;
+        }
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
