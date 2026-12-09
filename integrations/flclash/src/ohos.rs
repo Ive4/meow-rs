@@ -863,7 +863,7 @@ mod h2_tests {
             Vec::new(),
             Vec::new(),
             DnsMode::FakeIp,
-            Default::default(),
+            Arc::default(),
             false,
             true,
         );

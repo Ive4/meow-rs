@@ -23,10 +23,11 @@ async fn reload_updates_the_resolver_slot_held_by_the_tcp_dns_listener() {
                 .resolver
                 .lookup_hosts_all("dns-test.example")
                 .unwrap(),
-            &[
+            [
                 IpAddr::from([192, 0, 2, last]),
                 format!("2001:db8::{last}").parse::<IpAddr>().unwrap()
             ]
+            .as_slice()
         );
     }
     engine.shutdown().await;
