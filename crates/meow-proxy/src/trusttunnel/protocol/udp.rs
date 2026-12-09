@@ -1,6 +1,6 @@
 use super::{lock, TunnelStream};
 use bytes::{BufMut, Bytes, BytesMut};
-use meow_common::{flow_diagnostics::shared_dispatch, WritePermit, WriteTracker};
+use meow_common::flow_diagnostics::shared_dispatch;
 use std::{
     collections::HashMap,
     io,
@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,71 @@ struct Packet {
 struct Outbound {
     bytes: Bytes,
     writes: Arc<AssociationWrites>,
+}
+
+struct WriteTrackerInner {
+    pending: Mutex<usize>,
+    changed: watch::Sender<usize>,
+}
+
+impl WriteTrackerInner {
+    fn add_one(&self) {
+        let mut pending = lock(&self.pending);
+        *pending = pending.checked_add(1).expect("write tracker overflow");
+        self.changed.send_replace(*pending);
+    }
+
+    fn sub_one(&self) {
+        let mut pending = lock(&self.pending);
+        assert!(*pending > 0, "write permit settled twice");
+        *pending -= 1;
+        self.changed.send_replace(*pending);
+    }
+}
+
+struct WriteTracker {
+    inner: Arc<WriteTrackerInner>,
+}
+
+impl WriteTracker {
+    fn new() -> Self {
+        let (changed, _) = watch::channel(0usize);
+        Self {
+            inner: Arc::new(WriteTrackerInner {
+                pending: Mutex::new(0),
+                changed,
+            }),
+        }
+    }
+
+    fn permit(&self) -> WritePermit {
+        self.inner.add_one();
+        WritePermit {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    async fn quiesced(&self) {
+        let mut rx = self.inner.changed.subscribe();
+        loop {
+            if *rx.borrow_and_update() == 0 {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+struct WritePermit {
+    inner: Arc<WriteTrackerInner>,
+}
+
+impl Drop for WritePermit {
+    fn drop(&mut self) {
+        self.inner.sub_one();
+    }
 }
 
 struct AssociationWrites {
