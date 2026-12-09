@@ -157,7 +157,7 @@ The workspace has 17 crates:
 | `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over workspace RustCrypto |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound listeners |
 | `meow-transport` | Composable stream transports — BoringSSL TLS/ECH/uTLS, REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
-| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
+| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Auto, Fallback, LoadBalance, Relay) |
 | `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, process, logic composition) |
 | `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), FakeIP, DoH/DoT/DoQ, UDP/TCP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, compiled rule IR dispatch, connection statistics |

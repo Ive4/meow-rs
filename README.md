@@ -39,10 +39,12 @@ meow-rs is the engine of the meow apps:
 
 ### Proxy Groups
 - **Selector** -- Manual proxy selection via REST API or web UI
-- **URLTest** -- Automatic selection based on latency with tolerance threshold
-- **Fallback** -- Automatic failover to first alive proxy
+- **URLTest** -- Automatic selection based on latency with tolerance threshold (optional `dial-failover` / `hedge-dial`)
+- **Auto** -- Resilient quality-based switching with per-member sliding-window circuit breaker, passive TTFB/early-close/throughput observation, multi-dimensional `EffectiveCost` scoring, anti-flapping hysteresis, and staggered hedged dialing
+- **Fallback** -- Automatic failover to first alive proxy (optional `dial-failover` / `hedge-dial`)
 - **LoadBalance** -- Round-robin or consistent-hashing distribution
 - **Relay** -- Chained proxy tunneling through multiple hops
+- **Wildcard members** -- Glob patterns (`*`, `?`) directly inside `proxy-groups[].proxies` with literal-first precedence, order-preserving deduplication, and provider refresh support
 
 ### Dialer-Proxy Chains
 

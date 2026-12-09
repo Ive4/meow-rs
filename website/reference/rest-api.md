@@ -71,7 +71,10 @@ Every proxy object carries `provider-name`: the name of the proxy-provider
 that supplied the node, or `""` for `proxies:` entries, groups and the
 built-ins. Every group object carries `hidden` and `icon`, the group's
 `hidden:` / `icon:` keys (`false` / `""` when unset); GUIs use them to leave a
-group out of their list and to draw its icon.
+group out of their list and to draw its icon. `type: auto` groups also include
+an `autoQuality` object reporting `lastSwitchReason`, `lastSwitchAt` (Unix
+seconds), and per-member `circuitState`, `effectiveCostMs`, `rttEwmaMs`,
+`jitterMs`, `ttfbEwmaMs`, `failRate`, and `throughputKbps`.
 
 `GET /proxies` lists the route table, as mihomo does, so the nodes a
 proxy-provider supplies appear there only by name, in their groups' `all`.
