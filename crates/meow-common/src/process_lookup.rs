@@ -1316,10 +1316,10 @@ mod platform {
         }
         match network {
             Network::Tcp => {
-                append_managed_rows::<MIB_TCP6ROW_OWNER_PID>(&v6, local, remote, &mut candidates)?
+                append_managed_rows::<MIB_TCP6ROW_OWNER_PID>(&v6, local, remote, &mut candidates)?;
             }
             Network::Udp => {
-                append_managed_rows::<MIB_UDP6ROW_OWNER_PID>(&v6, local, remote, &mut candidates)?
+                append_managed_rows::<MIB_UDP6ROW_OWNER_PID>(&v6, local, remote, &mut candidates)?;
             }
         }
         unique_owner(candidates).filter(|pid| *pid != 0)

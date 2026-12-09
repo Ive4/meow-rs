@@ -354,16 +354,35 @@ mod tests {
         reply.to_bytes().unwrap()
     }
 
+    async fn paired_loopback_sockets() -> (TcpListener, UdpSocket) {
+        // Windows can allocate consecutive TCP ports that are reserved for UDP.
+        for _ in 0..128 {
+            let port = rand::random_range(10_000..60_000);
+            let address = ("127.0.0.1", port);
+            let Ok(tcp) = TcpListener::bind(address).await else {
+                continue;
+            };
+            if let Ok(udp) = UdpSocket::bind(address).await {
+                return (tcp, udp);
+            }
+        }
+        panic!("no available TCP/UDP loopback port pair");
+    }
+
     async fn local_server(data: RData, truncated: bool) -> SocketAddr {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
+        let (tcp, udp) = if truncated {
+            let (tcp, udp) = paired_loopback_sockets().await;
+            (Some(tcp), udp)
+        } else {
+            (None, UdpSocket::bind("127.0.0.1:0").await.unwrap())
+        };
+        let address = udp.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
             let reply = answer(&buf[..len], data.clone(), truncated);
             udp.send_to(&reply, peer).await.unwrap();
-            if truncated {
+            if let Some(tcp) = tcp {
                 let (mut stream, _) = tcp.accept().await.unwrap();
                 let len = stream.read_u16().await.unwrap() as usize;
                 stream.read_exact(&mut buf[..len]).await.unwrap();

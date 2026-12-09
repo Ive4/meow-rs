@@ -366,8 +366,8 @@ impl StartupGeoCache {
         bytes: Vec<u8>,
         publish: impl FnOnce(tempfile::TempPath, &Path) -> anyhow::Result<()> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let writer = self.writes.clone().lock_owned().await;
-        let cancelled = self.cancelled.clone();
+        let writer = Arc::clone(&self.writes).lock_owned().await;
+        let cancelled = Arc::clone(&self.cancelled);
         crate::spawn_blocking_with_current_dispatcher(move || {
             use std::io::Write as _;
 
