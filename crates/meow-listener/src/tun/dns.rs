@@ -13,7 +13,7 @@
 //! Windows setup failure aborts TUN startup. Teardown errors are logged.
 
 use std::net::{IpAddr, Ipv4Addr};
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 use tracing::debug;
 use tracing::warn;
 
@@ -53,6 +53,8 @@ pub(super) struct DnsGuard {
     #[cfg(target_os = "windows")]
     _guard: windows::DnsGuard,
     #[cfg(target_os = "macos")]
+    dns_addr: IpAddr,
+    #[cfg(target_os = "macos")]
     backup: Vec<(String, Vec<IpAddr>)>,
     #[cfg(target_os = "linux")]
     backup: Option<linux::ResolvConfBackup>,
@@ -81,14 +83,17 @@ impl DnsGuard {
             let dns_addr = addrs.dns;
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
-                    if let Err(e) = macos::set_all(dns_addr, &backup) {
-                        warn!("tun dns-guard: failed to set DNS to {dns_addr}: {e}");
-                    }
+                    meow_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
+                    let claimed = macos::set_all(dns_addr, &backup);
                     debug!(
-                        "tun dns-guard: DNS set to {dns_addr} on {} network services",
+                        "tun dns-guard: DNS set to {dns_addr} on {} of {} network services",
+                        claimed.len(),
                         backup.len()
                     );
-                    Some(Self { backup })
+                    Some(Self {
+                        dns_addr,
+                        backup: claimed,
+                    })
                 }
                 Err(e) => {
                     warn!("tun dns-guard: failed to back up DNS settings: {e}");
@@ -99,6 +104,7 @@ impl DnsGuard {
         #[cfg(target_os = "linux")]
         {
             let dns_addr = addrs.dns;
+            meow_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
             match linux::backup_and_set(dns_addr) {
                 Ok(backup) => {
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
@@ -107,6 +113,7 @@ impl DnsGuard {
                     })
                 }
                 Err(e) => {
+                    meow_dns::set_tun_dns_guard_exclusions(Vec::new());
                     warn!("tun dns-guard: failed to configure DNS: {e}");
                     None
                 }
@@ -130,11 +137,12 @@ impl Drop for DnsGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         {
-            if let Err(e) = macos::restore(&self.backup) {
+            if let Err(e) = macos::restore(self.dns_addr, &self.backup) {
                 warn!("tun dns-guard: failed to restore DNS settings: {e}");
             } else {
                 debug!("tun dns-guard: DNS settings restored");
             }
+            meow_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
         #[cfg(target_os = "linux")]
         {
@@ -145,6 +153,7 @@ impl Drop for DnsGuard {
                     debug!("tun dns-guard: /etc/resolv.conf restored");
                 }
             }
+            meow_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
     }
 }
@@ -187,20 +196,42 @@ mod macos {
         Ok(result)
     }
 
-    pub(super) fn set_all(dns_addr: IpAddr, saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
-        let mut failed = 0usize;
-        for (svc, _) in saved {
-            if let Err(e) = set_dns(svc, std::slice::from_ref(&dns_addr)) {
-                super::warn!("tun dns-guard: failed to set DNS on '{svc}': {e}");
-                failed += 1;
+    pub(super) fn set_all(
+        dns_addr: IpAddr,
+        saved: &[(String, Vec<IpAddr>)],
+    ) -> Vec<(String, Vec<IpAddr>)> {
+        let mut claimed = Vec::with_capacity(saved.len());
+        for (svc, servers) in saved {
+            match set_dns(svc, std::slice::from_ref(&dns_addr)) {
+                Ok(()) => claimed.push((svc.clone(), servers.clone())),
+                Err(e) => super::warn!("tun dns-guard: failed to set DNS on '{svc}': {e}"),
             }
         }
-        summarize(failed, saved.len())
+        claimed
     }
 
-    pub(super) fn restore(saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
+    pub(super) fn restore(dns_addr: IpAddr, saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
         let mut failed = 0usize;
         for (svc, servers) in saved {
+            // Compare-and-restore: only overwrite if the service still holds
+            // meow's injected address so user edits made while running are
+            // never clobbered.
+            match get_dns(svc, &[]) {
+                Ok(current) if !networksetup::still_holds_injected(&current, dns_addr) => {
+                    super::debug!(
+                        "tun dns-guard: '{svc}' DNS changed externally ({current:?}); skipping restore"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    super::warn!(
+                        "tun dns-guard: failed to verify current DNS on '{svc}' before restore: {e}"
+                    );
+                    failed += 1;
+                    continue;
+                }
+            }
             if let Err(e) = set_dns(svc, servers) {
                 super::warn!("tun dns-guard: failed to restore DNS on '{svc}': {e}");
                 failed += 1;
@@ -349,6 +380,12 @@ mod networksetup {
         } else {
             servers.iter().map(ToString::to_string).collect()
         }
+    }
+
+    /// True iff `current` still equals the single address meow injected,
+    /// meaning no external edit has replaced our override.
+    pub(super) fn still_holds_injected(current: &[IpAddr], injected: IpAddr) -> bool {
+        current == [injected]
     }
 
     #[cfg(test)]
@@ -532,6 +569,18 @@ mod networksetup {
             );
             assert!(parse_services("").is_empty());
         }
+
+        #[test]
+        fn compare_and_restore_only_matches_exact_injected_address() {
+            let injected: IpAddr = "198.18.0.2".parse().unwrap();
+            assert!(still_holds_injected(&ips(&["198.18.0.2"]), injected));
+            assert!(!still_holds_injected(&ips(&["1.1.1.1"]), injected));
+            assert!(!still_holds_injected(
+                &ips(&["198.18.0.2", "1.1.1.1"]),
+                injected
+            ));
+            assert!(!still_holds_injected(&[], injected));
+        }
     }
 }
 
@@ -539,44 +588,113 @@ mod networksetup {
 // Linux backend — /etc/resolv.conf
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod linux {
     use std::fs;
     use std::io;
     use std::net::IpAddr;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const MARKER: &str = "# Generated by meow-rs TUN dns-guard";
     /// On-disk copy of the pre-meow resolv.conf, written before we touch
     /// the real file so the original survives an unclean shutdown.
+    #[cfg(target_os = "linux")]
     const SIDECAR: &str = "/etc/resolv.conf.meow-backup";
 
     pub(super) struct ResolvConfBackup {
         path: PathBuf,
+        sidecar: PathBuf,
         content: Vec<u8>,
+        installed: Vec<u8>,
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn backup_and_set(dns_addr: IpAddr) -> io::Result<ResolvConfBackup> {
-        let path = PathBuf::from("/etc/resolv.conf");
-        let current = fs::read(&path)?;
+        backup_and_set_at(Path::new("/etc/resolv.conf"), Path::new(SIDECAR), dns_addr)
+    }
+
+    fn write_atomic_or_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        // Preserve symlinks (e.g. systemd-resolved's /etc/resolv.conf ->
+        // /run/systemd/resolve/stub-resolv.conf): never replace a symlink
+        // with a regular file via rename.
+        if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+            return fs::write(target, bytes);
+        }
+
+        let Some(parent) = target.parent() else {
+            return fs::write(target, bytes);
+        };
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("resolv.conf");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{file_name}.meow-tmp.{}.{seq}",
+            std::process::id()
+        ));
+        fs::write(&tmp, bytes)?;
+
+        // Preserve existing permissions (or default to 0644 on Unix) so a
+        // restrictive root umask (e.g. 0077) never makes /etc/resolv.conf
+        // unreadable to non-root processes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(target).map_or(0o644, |m| m.permissions().mode() & 0o777);
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        }
+
+        match fs::rename(&tmp, target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                // Bind-mounted /etc/resolv.conf (e.g. Docker) rejects rename
+                // with EBUSY/EXDEV; fall back to an in-place write.
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ResourceBusy
+                        | io::ErrorKind::CrossesDevices
+                        | io::ErrorKind::PermissionDenied
+                ) {
+                    fs::write(target, bytes)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub(super) fn backup_and_set_at(
+        path: &Path,
+        sidecar: &Path,
+        dns_addr: IpAddr,
+    ) -> io::Result<ResolvConfBackup> {
+        let current = fs::read(path)?;
 
         let content = if current.starts_with(MARKER.as_bytes()) {
             // resolv.conf is our own generated file — a previous run exited
             // uncleanly. Recover the true original from the sidecar instead
             // of backing up (and later "restoring") the broken state.
-            match fs::read(SIDECAR) {
+            match fs::read(sidecar) {
                 Ok(original) => {
                     super::warn!(
-                        "tun dns-guard: /etc/resolv.conf was left over from an unclean \
-                         shutdown; recovered the original from {SIDECAR}"
+                        "tun dns-guard: {} was left over from an unclean \
+                         shutdown; recovered the original from {}",
+                        path.display(),
+                        sidecar.display()
                     );
                     original
                 }
                 Err(e) => {
                     super::warn!(
-                        "tun dns-guard: /etc/resolv.conf was left over from an unclean \
+                        "tun dns-guard: {} was left over from an unclean \
                          shutdown and no sidecar backup exists ({e}); will restore public \
-                         resolvers on exit — reconfigure your resolver manually if needed"
+                         resolvers on exit — reconfigure your resolver manually if needed",
+                        path.display()
                     );
                     b"# meow-rs tun dns-guard: the original /etc/resolv.conf was lost in an\n\
                       # unclean shutdown; falling back to public resolvers.\n\
@@ -585,19 +703,123 @@ mod linux {
                 }
             }
         } else {
-            fs::write(SIDECAR, &current)?;
+            write_atomic_or_in_place(sidecar, &current)?;
             current
         };
 
         let new_content = format!("{MARKER}\nnameserver {dns_addr}\n");
-        fs::write(&path, new_content.as_bytes())?;
-        Ok(ResolvConfBackup { path, content })
+        let installed = new_content.into_bytes();
+        write_atomic_or_in_place(path, &installed)?;
+        Ok(ResolvConfBackup {
+            path: path.to_path_buf(),
+            sidecar: sidecar.to_path_buf(),
+            content,
+            installed,
+        })
     }
 
     pub(super) fn restore(backup: &ResolvConfBackup) -> io::Result<()> {
-        fs::write(&backup.path, &backup.content)?;
-        let _ = fs::remove_file(SIDECAR);
+        // Compare-and-restore: only overwrite if resolv.conf still matches
+        // the exact bytes this guard installed (or was removed). Read errors
+        // propagate without deleting the sidecar backup.
+        match fs::read(&backup.path) {
+            Ok(current) if current == backup.installed => {
+                write_atomic_or_in_place(&backup.path, &backup.content)?;
+            }
+            Ok(_) => {
+                super::debug!(
+                    "tun dns-guard: {} was modified externally; skipping restore",
+                    backup.path.display()
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                write_atomic_or_in_place(&backup.path, &backup.content)?;
+            }
+            Err(err) => return Err(err),
+        }
+        let _ = fs::remove_file(&backup.sidecar);
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(tag: &str) -> Self {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let dir = std::env::temp_dir().join(format!(
+                    "meow-tun-dns-guard-{tag}-{}-{nanos}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn backup_set_and_restore_round_trips_atomically() {
+            let dir = TempDir::new("roundtrip");
+            let resolv = dir.0.join("resolv.conf");
+            let sidecar = dir.0.join("resolv.conf.meow-backup");
+            let original = b"nameserver 192.168.1.1\n";
+            fs::write(&resolv, original).unwrap();
+
+            let guard =
+                backup_and_set_at(&resolv, &sidecar, "198.18.0.2".parse().unwrap()).unwrap();
+            assert_eq!(fs::read(&sidecar).unwrap(), original);
+            assert_eq!(
+                fs::read_to_string(&resolv).unwrap(),
+                format!("{MARKER}\nnameserver 198.18.0.2\n")
+            );
+
+            restore(&guard).unwrap();
+            assert_eq!(fs::read(&resolv).unwrap(), original);
+            assert!(!sidecar.exists());
+        }
+
+        #[test]
+        fn restore_preserves_external_edits_even_if_marker_kept() {
+            let dir = TempDir::new("external");
+            let resolv = dir.0.join("resolv.conf");
+            let sidecar = dir.0.join("resolv.conf.meow-backup");
+            fs::write(&resolv, b"nameserver 192.168.1.1\n").unwrap();
+
+            let guard =
+                backup_and_set_at(&resolv, &sidecar, "198.18.0.2".parse().unwrap()).unwrap();
+            let user_edit = format!("{MARKER}\nnameserver 9.9.9.9\n");
+            fs::write(&resolv, user_edit.as_bytes()).unwrap();
+
+            restore(&guard).unwrap();
+            assert_eq!(fs::read_to_string(&resolv).unwrap(), user_edit);
+            assert!(!sidecar.exists());
+        }
+
+        #[test]
+        fn crash_recovery_reuses_sidecar_instead_of_backing_up_marker() {
+            let dir = TempDir::new("crash");
+            let resolv = dir.0.join("resolv.conf");
+            let sidecar = dir.0.join("resolv.conf.meow-backup");
+            let original = b"nameserver 10.0.0.1\n";
+            fs::write(&sidecar, original).unwrap();
+            fs::write(&resolv, format!("{MARKER}\nnameserver 198.18.0.2\n")).unwrap();
+
+            let guard =
+                backup_and_set_at(&resolv, &sidecar, "198.18.0.2".parse().unwrap()).unwrap();
+            restore(&guard).unwrap();
+            assert_eq!(fs::read(&resolv).unwrap(), original);
+        }
     }
 }
 

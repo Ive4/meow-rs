@@ -231,6 +231,14 @@ impl SharedSecret {
     }
 }
 
+fn reality_group_name(group: u16) -> &'static str {
+    match group {
+        GROUP_X25519 => "X25519",
+        GROUP_X25519_MLKEM768 => "X25519MLKEM768",
+        _ => "other",
+    }
+}
+
 async fn reality_handshake(
     mut inner: Box<dyn Stream>,
     server_name: &str,
@@ -298,8 +306,9 @@ async fn reality_handshake(
             "Reality TLS: server did not echo ClientHello session_id".into(),
         ));
     }
+    let negotiated_group = parsed_server_hello.group;
     let shared_secret =
-        match parsed_server_hello.group {
+        match negotiated_group {
             GROUP_X25519 => {
                 let mut share = [0u8; 32];
                 share.copy_from_slice(parsed_server_hello.key_share);
@@ -457,7 +466,10 @@ async fn reality_handshake(
     inner.write_all(&encrypted_finished).await?;
     inner.flush().await?;
 
-    tracing::debug!("Reality TLS handshake complete");
+    tracing::debug!(
+        kex = reality_group_name(negotiated_group),
+        "Reality TLS handshake complete"
+    );
     Ok(RealityConnected {
         inner,
         read_key: app.server,
@@ -1025,6 +1037,11 @@ struct ParsedServerHello<'a> {
     key_share: &'a [u8],
 }
 
+pub(crate) const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
 fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello<'_>> {
     if raw.len() < 42 || raw[0] != HS_SERVER_HELLO {
         return Err(TransportError::Tls("invalid ServerHello".into()));
@@ -1039,13 +1056,7 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello<'_>> {
             "Reality TLS: server selected a non-TLS1.3 legacy version".into(),
         ));
     }
-    if body[2..34]
-        == [
-            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
-            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
-            0xc8, 0xa8, 0x33, 0x9c,
-        ]
-    {
+    if body[2..34] == HRR_RANDOM {
         return Err(TransportError::Tls(
             "Reality TLS: HelloRetryRequest is not supported".into(),
         ));
@@ -1085,6 +1096,7 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello<'_>> {
                 }
                 tracing::debug!(
                     group = format_args!("0x{group:04x}"),
+                    kex = reality_group_name(group),
                     key_len = bytes.len(),
                     "Reality TLS ServerHello key_share"
                 );

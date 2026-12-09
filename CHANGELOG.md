@@ -13,6 +13,10 @@ the canonical, in-repo source a release is cut from.
 - With `connection-notes` enabled, the recent connection history keeps
   completed UDP flows and UDP dial failures, including byte counts and
   available relay or dial notes.
+- `--pin-routing-mark` (Linux) keeps the configured `routing-mark` fixed
+  until exit, as meow's managed tproxy rules already do, for deployments whose
+  own firewall rules exempt that mark. A reload that would change it is
+  refused until restart.
 - Accept `system` and `system://` DNS upstreams, including the legacy
   `dhcp://system` spelling. Hosts can supply the OS network’s recursive server
   list. System queries use normal DNS over UDP with TCP retry on truncation.
@@ -63,12 +67,22 @@ the canonical, in-repo source a release is cut from.
 
 ### Changed
 
+- Unversioned `client-fingerprint` values `safari`, `ios` and `edge` also lead with `X25519MLKEM768`. `safari16`, `ios14` and `edge85` keep the historical lists. `android` stays the OkHttp parrot. `random` draws only chrome, safari, ios and firefox, so every draw offers the hybrid group. shadow-tls v2 still strips it afterwards. REALITY's own ClientHello encoder is unchanged: the hybrid share there is still `support-x25519mlkem768`.
+- `client-fingerprint: chrome` and `firefox` offer `X25519MLKEM768` ahead of the classical groups. `chrome120` and `firefox120` keep the historical lists. shadow-tls v2 still removes the hybrid group after the profile is chosen, including `random`, and keeps the rest of that profile's group list.
+- REALITY `support-x25519mlkem768` now defaults to on when the key is omitted or null. Current Xray servers divert a hello that lacks the hybrid share; set `false` for a server that rejects it. A non-boolean value stays off.
+- restls and jls ClientHellos offer `X25519MLKEM768` ahead of X25519, P-256 and P-384. A peer that selects the hybrid group completes it; a peer that only knows the classical groups still selects one of those shares. HelloRetryRequest is still rejected.
+- Cloudflare WARP WireGuard cannot set a custom pre-shared key, so that path stays pure X25519. `type: masque` is the WARP outbound whose QUIC session key is BoringSSL's default hybrid group; the P-256 key there is only the client certificate.
+- Completed BoringSSL and REALITY handshakes log the negotiated group name (`kex`) at debug, so a classical group is visible without a packet capture. QUIC does not: quiche keeps BoringSSL's default groups but does not expose the negotiated name.
+- Inbound VLESS `reality-config.require-x25519mlkem768` (default `false`) admits only a usable X25519MLKEM768 share when set. Other hellos, including a valid classical REALITY client, are cover-relayed instead of completing a session.
+
 - **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
 
 ### Fixed
 
 - Avoid a Windows allocation-failure crash during controller RSS sampling by
   querying the current process working set directly.
+- Direct UDP and `system` DNS queries now keep the socket factory selected
+  for the UDP exchange when a truncated response triggers a TCP retry.
 - Resolve cold proxy server hostnames through applicable unproxied DNS
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
 - SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when

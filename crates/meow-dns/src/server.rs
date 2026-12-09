@@ -1,4 +1,4 @@
-use crate::resolver::{AddressLookupResult, Resolver};
+use crate::resolver::{AddressLookupResult, HostsLookup, Resolver};
 use crate::response_policy::ResponseAction;
 use futures::FutureExt;
 use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
@@ -222,14 +222,39 @@ impl DnsServer {
         self.bind().await?.run().await
     }
 
+    /// Answer one UDP query, fitted to the client hop's advertised payload.
+    /// TCP callers use `Self::handle_query_charged` through the stream
+    /// serving path instead, where the 512-byte/EDNS datagram ceiling does
+    /// not apply.
     pub async fn handle_query(
         data: &[u8],
         resolver: &Resolver,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        Self::handle_query_charged(data, resolver, None).await
+        Self::handle_query_charged_udp(data, resolver, None).await
     }
 
     pub(crate) async fn handle_query_charged(
+        data: &[u8],
+        resolver: &Resolver,
+        charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::handle_query_inner(data, resolver, charge).await
+    }
+
+    /// [`Self::handle_query_charged`] plus UDP payload fitting. Kept
+    /// separate from the TCP-facing charged entry point: the truncation
+    /// decision is a datagram-transport property, not a property of the
+    /// upstream answer itself.
+    pub(crate) async fn handle_query_charged_udp(
+        data: &[u8],
+        resolver: &Resolver,
+        charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        let response = Self::handle_query_inner(data, resolver, charge).await?;
+        Ok(fit_udp_response_wire(data, response))
+    }
+
+    async fn handle_query_inner(
         data: &[u8],
         resolver: &Resolver,
         charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
@@ -311,31 +336,38 @@ impl DnsServer {
             .await;
         }
 
-        if let Some(answer) = Self::try_response_rule(data, question_len, &domain, qtype, resolver)
-        {
-            // A static-address answer feeds the nftset hook exactly like
-            // the hosts arm below — run it inline. Normally unreachable
-            // (`try_answer_local` answers matching rules first), but a
-            // resolver-generation swap mid-dispatch or a future caller
-            // skipping the probe must not skip the element add.
-            if let Some((addr, ttl)) = answer.emitted {
-                if let Some(work) = crate::answer_hook::pending(
-                    resolver,
-                    &domain,
-                    addr,
-                    std::time::Duration::from_secs(u64::from(ttl)),
-                ) {
-                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+        // Take one hosts decision for the entire A/AAAA evaluation so a
+        // concurrent system-hosts refresh cannot split response-rule
+        // suppression from address selection.
+        let hosts_entry = resolver.lookup_hosts_entry(&domain);
+        if hosts_entry.is_none() {
+            if let Some(answer) =
+                Self::try_response_rule(data, question_len, &domain, qtype, resolver)
+            {
+                // A static-address answer feeds the nftset hook exactly like
+                // the hosts arm below — run it inline. Normally unreachable
+                // (`try_answer_local` answers matching rules first), but a
+                // resolver-generation swap mid-dispatch or a future caller
+                // skipping the probe must not skip the element add.
+                if let Some((addr, ttl)) = answer.emitted {
+                    if let Some(work) = crate::answer_hook::pending(
+                        resolver,
+                        &domain,
+                        addr,
+                        std::time::Duration::from_secs(u64::from(ttl)),
+                    ) {
+                        crate::answer_hook::run_blocking(work, charge.clone()).await;
+                    }
                 }
+                return Ok(answer.response);
             }
-            return Ok(answer.response);
         }
 
-        // Check hosts trie first. If the domain is present in the hosts table
+        // Check hosts entry first. If the domain is present in the hosts table
         // but has no IPs of the queried family, return NOERROR with zero answers
         // rather than NXDOMAIN — clients may retry on NXDOMAIN but not on an
         // empty-answer NOERROR response.
-        if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
+        if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
             // When IPv6 is disabled, an AAAA query for a hosts entry that
             // *does* have a v6 address still returns that address — the
             // hosts file is an explicit user override that takes priority
@@ -347,6 +379,7 @@ impl DnsServer {
             } else {
                 all_ips.iter().find(|ip| ip.is_ipv6()).copied()
             };
+            drop(all_ips);
             return Ok(match ip {
                 Some(addr) => {
                     // The answer hook runs on the blocking pool (it can
@@ -391,9 +424,13 @@ impl DnsServer {
         // expire their own caches on the upstream's schedule instead of a
         // synthetic constant.
         let lookup = if qtype == 1 {
-            resolver.lookup_ipv4_result(&domain).await
+            resolver
+                .lookup_ipv4_result_with_hosts(&domain, hosts_entry)
+                .await
         } else {
-            resolver.lookup_ipv6_result(&domain).await
+            resolver
+                .lookup_ipv6_result_with_hosts(&domain, hosts_entry)
+                .await
         };
 
         Ok(match lookup {
@@ -414,13 +451,16 @@ impl DnsServer {
                 // per-hop rewriting; this cold error path can afford that
                 // decode. If it fails, keep the pre-existing local SERVFAIL
                 // rather than guessing at the client's question echo.
-                match Message::from_vec(data) {
+                match Self::parse_request(data, question_len) {
                     Ok(req) => {
                         Self::relay_upstream_response(message.as_ref().clone(), &req, resolver)
                             .to_vec()
                             .unwrap_or_else(|_| Self::build_servfail(id, data, flags, question_len))
                     }
-                    Err(_) => Self::build_servfail(id, data, flags, question_len),
+                    // Validation responses (FORMERR/BADVERS) are already
+                    // wire-ready and must not be replaced by the upstream
+                    // error being relayed.
+                    Err(response) => response,
                 }
             }
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
@@ -492,32 +532,28 @@ impl DnsServer {
                 arcount > 0,
             )));
         }
-        // Response rules are checked BEFORE the A/AAAA gate: a REFUSED/
-        // NODATA/static-address verdict on a generic qtype (TXT, MX, …)
-        // is fully locally answerable, so it must never draw an upstream
-        // permit or queue behind a saturated in-flight pool — the same
-        // ordering `handle_generic_forward` keeps before forwarding
-        // (issue #974 review).
-        if let Some(answer) = Self::try_response_rule(data, question_len, &domain, qtype, resolver)
-        {
-            return LocalAnswer::Answer(LocalResponse {
-                response: answer.response,
-                // A static-address answer emits an IP the client will
-                // connect to — `dns.nftset` must see it exactly like a
-                // hosts answer. NODATA/REFUSED and error answers emit no
-                // address; `pending` drops fake-IP answers by design.
-                hook: answer.emitted.and_then(|(addr, ttl)| {
-                    crate::answer_hook::pending(
-                        resolver,
-                        &domain,
-                        addr,
-                        std::time::Duration::from_secs(u64::from(ttl)),
-                    )
-                }),
-            });
-        }
-
         if qtype != 1 && qtype != 28 {
+            // Response rules are checked BEFORE escalating generic queries: a
+            // REFUSED/NODATA/static-address verdict on a generic qtype (TXT,
+            // MX, …) is fully locally answerable, so it must never draw an
+            // upstream permit or queue behind a saturated in-flight pool — the
+            // same ordering `handle_generic_forward` keeps before forwarding
+            // (issue #974 review).
+            if let Some(answer) =
+                Self::try_response_rule(data, question_len, &domain, qtype, resolver)
+            {
+                return LocalAnswer::Answer(LocalResponse {
+                    response: answer.response,
+                    hook: answer.emitted.and_then(|(addr, ttl)| {
+                        crate::answer_hook::pending(
+                            resolver,
+                            &domain,
+                            addr,
+                            std::time::Duration::from_secs(u64::from(ttl)),
+                        )
+                    }),
+                });
+            }
             // Generic queries escalate to the task path — the remaining
             // gates there (record-count FORMERR, hickory-parse FORMERR,
             // BADVERS) may not even reach upstream, and they are not
@@ -525,14 +561,40 @@ impl DnsServer {
             return LocalAnswer::Upstream;
         }
 
+        // Take one hosts decision for the entire A/AAAA local evaluation so a
+        // concurrent system-hosts refresh cannot split response-rule
+        // suppression from address selection.
+        let hosts_entry = resolver.lookup_hosts_entry(&domain);
+        if hosts_entry.is_none() {
+            if let Some(answer) =
+                Self::try_response_rule(data, question_len, &domain, qtype, resolver)
+            {
+                return LocalAnswer::Answer(LocalResponse {
+                    response: answer.response,
+                    // A static-address answer emits an IP the client will
+                    // connect to — `dns.nftset` must see it exactly like a
+                    // hosts answer. NODATA/REFUSED and error answers emit no
+                    // address; `pending` drops fake-IP answers by design.
+                    hook: answer.emitted.and_then(|(addr, ttl)| {
+                        crate::answer_hook::pending(
+                            resolver,
+                            &domain,
+                            addr,
+                            std::time::Duration::from_secs(u64::from(ttl)),
+                        )
+                    }),
+                });
+            }
+        }
+
         let outcome = {
-            // Mirror handle_query's ordering exactly: check the hosts trie
+            // Mirror handle_query's ordering exactly: check the hosts entry
             // BEFORE the IPv6-disable short-circuit — an AAAA query for a
             // hosts entry with a v6 address must still be answered under
             // `ipv6: false`. (The resolver-internal `lookup_ipv6_local`
             // suppresses v6 first, which is correct for name resolution but
             // not on the wire.)
-            if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
+            if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
                 let ip = if qtype == 1 {
                     all_ips.iter().find(|ip| ip.is_ipv4()).copied()
                 } else {
@@ -574,13 +636,13 @@ impl DnsServer {
                     question_len,
                 )))
             } else {
-                // lookup_*_local covers the remaining local decisions:
-                // hosts alias → upstream, fake-IP synthesis, and fresh
-                // per-family cache hits.
+                // lookup_*_local_with_hosts covers the remaining local
+                // decisions: hosts alias → upstream, fake-IP synthesis, and
+                // fresh per-family cache hits.
                 let local = if qtype == 1 {
-                    resolver.lookup_ipv4_local(&domain)
+                    resolver.lookup_ipv4_local_with_hosts(&domain, hosts_entry)
                 } else {
-                    resolver.lookup_ipv6_local(&domain)
+                    resolver.lookup_ipv6_local_with_hosts(&domain, hosts_entry)
                 };
                 match local {
                     crate::resolver::LocalLookup::Decided(lookup) => {
@@ -666,7 +728,7 @@ impl DnsServer {
             Ok(req) => req,
             Err(response) => return Ok(response),
         };
-        if let Some(action) = resolver.response_action(domain, qtype) {
+        if let Some(action) = resolver.match_response_rule(domain, qtype) {
             if let Some(answer) =
                 Self::build_rule_response(&req, flags, domain, qtype, action, resolver)
             {
@@ -860,11 +922,11 @@ impl DnsServer {
         response
     }
 
-    /// Probe the response rules for an address query. The rule scan is
-    /// cheap — a hosts-trie lookup plus a linear rule scan — so a `forward`
-    /// verdict and no-match leave without touching the wire bytes;
-    /// [`Self::parse_request`]'s full decode only runs when a rule will
-    /// actually synthesize the reply.
+    /// Probe `dns.response-rules` once the caller has already handled hosts
+    /// suppression for A/AAAA (or for non-address qtypes where hosts never
+    /// applies). A `forward` verdict and no-match leave without decoding the
+    /// wire bytes; [`Self::parse_request`] only runs when a rule will
+    /// synthesize the reply.
     fn try_response_rule(
         data: &[u8],
         question_len: usize,
@@ -872,11 +934,10 @@ impl DnsServer {
         qtype: u16,
         resolver: &Resolver,
     ) -> Option<RuleAnswer> {
-        // Keep the ordinary hot path free of full-message decoding.
         if !resolver.has_response_rules() {
             return None;
         }
-        let action = resolver.response_action(domain, qtype)?;
+        let action = resolver.match_response_rule(domain, qtype)?;
         if action == ResponseAction::Forward {
             return None;
         }
@@ -900,7 +961,7 @@ impl DnsServer {
     /// emitted (for the `dns.nftset` answer hook; `answer_hook::pending`
     /// drops fake-IP addresses by design). A family-mismatched `address`
     /// action answers NODATA and reports nothing. `action` comes from the
-    /// caller's `response_action` scan so a matching query pays one rule
+    /// caller's `match_response_rule` scan so a matching query pays one rule
     /// walk, not two.
     fn build_rule_response(
         req: &Message,
@@ -1443,7 +1504,7 @@ impl BoundDnsServer {
                 let resolver = Arc::clone(&resolver_slot.read().resolver);
                 // Panic guard: a panicked task would drop the query, so keep
                 // the panic scoped to this one request and log it loudly.
-                let outcome = AssertUnwindSafe(DnsServer::handle_query_charged(
+                let outcome = AssertUnwindSafe(DnsServer::handle_query_charged_udp(
                     &data,
                     &resolver,
                     Some(charge),
@@ -1809,42 +1870,119 @@ pub async fn answer_outbound_datagram(
             }
         },
     };
-    Some(fit_udp_response(&query, &response))
+    Some(fit_udp_response(&query, response))
 }
 
 /// Bound `response` to the payload the query's OPT record advertised
 /// (no OPT → the classic 512 floor), at most `MAX_OUTBOUND_UDP_REPLY`.
-/// Oversize answers drop whole additional, then authority, then answer
-/// records and set TC — the truncation a stub retries over TCP on. A
-/// response that cannot be re-decoded passes through unfit rather than
-/// being silently mauled.
-fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
+/// Responses at or under the 512-byte classic UDP floor bypass query
+/// decoding and cloning altogether; undecodable requests pass through
+/// unchanged because the serving path's ordinary parse gates own that verdict.
+fn fit_udp_response_wire(query_wire: &[u8], response: Vec<u8>) -> Vec<u8> {
+    if response.len() <= 512 {
+        return response;
+    }
+    match Message::from_vec(query_wire) {
+        Ok(query) => fit_udp_response(&query, response),
+        Err(_) => response,
+    }
+}
+
+/// Drop whole additional/authority/answer records and set TC — the
+/// truncation a stub retries over TCP on. A response that cannot be
+/// re-decoded passes through unfit rather than being silently mauled.
+fn fit_udp_response(query: &Message, response: Vec<u8>) -> Vec<u8> {
     // `Message::max_payload` reads the OPT's advertised size, defaulting
     // to (and flooring at) the classic 512 without one.
     let bound = usize::from(query.max_payload()).min(MAX_OUTBOUND_UDP_REPLY);
     if response.len() <= bound {
-        return response.to_vec();
+        return response;
     }
-    let Ok(mut msg) = Message::from_vec(response) else {
-        return response.to_vec();
+    let Ok(mut msg) = Message::from_vec(&response) else {
+        return response;
     };
-    loop {
-        let removed = msg
-            .additionals
-            .pop()
-            .or_else(|| msg.authorities.pop())
-            .or_else(|| msg.answers.pop());
-        if removed.is_none() {
-            break;
+    let answer_total = msg.answers.len();
+    let authority_total = msg.authorities.len();
+    let additional_total = msg.additionals.len();
+    if answer_total + authority_total + additional_total == 0 {
+        return msg.to_vec().unwrap_or(response);
+    }
+    msg.metadata.truncation = true;
+
+    // Records are removed only from the tail of a section, and DNS name
+    // compression never refers forwards. Truncating a suffix therefore
+    // cannot make the retained prefix encode larger, so the number of
+    // records that fit is monotone and can be binary-searched. The old
+    // pop-and-reencode loop turned a large upstream error relay into
+    // hundreds of increasingly large serializations; this does at most a
+    // few logarithmic trials per section and re-encodes once at the end.
+    let encoded_len = |answers: usize, authorities: usize, additionals: usize| {
+        let mut trial = msg.clone();
+        trial.answers.truncate(answers);
+        trial.authorities.truncate(authorities);
+        trial.additionals.truncate(additionals);
+        trial.to_vec().ok().map(|bytes| bytes.len())
+    };
+    let max_fitting = |total: usize, fits: &mut dyn FnMut(usize) -> bool| -> Option<usize> {
+        if !fits(0) {
+            return None;
         }
-        msg.metadata.truncation = true;
-        match msg.to_vec() {
-            Ok(bytes) if bytes.len() <= bound => return bytes,
-            Ok(_) => {}
-            Err(_) => return response.to_vec(),
+        let mut lo = 0usize;
+        let mut hi = total;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Some(lo)
+    };
+
+    // The legacy pop loop always removed the final record of a non-empty
+    // section before its first size check in that section. Batch each
+    // section the same way: entering it already costs one record, then the
+    // fitting suffix is binary-searched. Only when even zero records there
+    // overshoot the bound does fitting move to the next section.
+    let mut answer_keep = answer_total;
+    let mut authority_keep = authority_total;
+    let mut additional_keep = additional_total;
+    let mut fitted = false;
+
+    if additional_total > 0 {
+        match max_fitting(additional_total - 1, &mut |keep| {
+            encoded_len(answer_keep, authority_keep, keep).is_some_and(|len| len <= bound)
+        }) {
+            Some(keep) => {
+                additional_keep = keep;
+                fitted = true;
+            }
+            None => additional_keep = 0,
         }
     }
-    msg.to_vec().unwrap_or_else(|_| response.to_vec())
+    if !fitted && authority_total > 0 {
+        match max_fitting(authority_total - 1, &mut |keep| {
+            encoded_len(answer_keep, keep, 0).is_some_and(|len| len <= bound)
+        }) {
+            Some(keep) => {
+                authority_keep = keep;
+                fitted = true;
+            }
+            None => authority_keep = 0,
+        }
+    }
+    if !fitted && answer_total > 0 {
+        answer_keep = max_fitting(answer_total - 1, &mut |keep| {
+            encoded_len(keep, 0, 0).is_some_and(|len| len <= bound)
+        })
+        .unwrap_or(0);
+    }
+
+    msg.answers.truncate(answer_keep);
+    msg.authorities.truncate(authority_keep);
+    msg.additionals.truncate(additional_keep);
+    msg.to_vec().unwrap_or(response)
 }
 
 /// `try_send_to`, not `send_to().await`: a transient full send buffer
@@ -3136,6 +3274,128 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A system upstream that truncates every UDP answer, then serves a
+    /// large REFUSED over TCP. The two query types keep the two listener
+    /// probes below in separate cache buckets.
+    async fn resolver_with_truncating_system_refused() -> crate::resolver::Resolver {
+        use hickory_proto::rr::rdata::TXT;
+        use hickory_proto::rr::{Name, RData};
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(("127.0.0.1", addr.port())).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap() as usize;
+                let mut wire = vec![0u8; len];
+                stream.read_exact(&mut wire).await.unwrap();
+                let request = Message::from_bytes(&wire).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.response_code = ResponseCode::Refused;
+                for i in 0..24u8 {
+                    response.add_additional(Record::from_rdata(
+                        Name::from_ascii(format!("extra{i}.example.")).unwrap(),
+                        60,
+                        RData::TXT(TXT::new(vec!["large-upstream-error-section".into()])),
+                    ));
+                }
+                let wire = response.to_bytes().unwrap();
+                assert!(
+                    wire.len() > 512,
+                    "fixture must exceed the classic UDP bound"
+                );
+                stream.write_u16(wire.len() as u16).await.unwrap();
+                stream.write_all(&wire).await.unwrap();
+            }
+        });
+        crate::system::update_system_nameservers(Some(vec![addr]));
+        crate::resolver::Resolver::new_with_bootstrap(
+            vec![crate::NameServerUrl::System],
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn udp_error_relay_is_truncated_but_tcp_stays_full_sized() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        let resolver = resolver_with_truncating_system_refused().await;
+
+        let udp = DnsServer::handle_query(&sample_query(7, u16::from(RecordType::A)), &resolver)
+            .await
+            .unwrap();
+        assert!(
+            udp.len() <= 512,
+            "plain-UDP relay exceeded the classic bound: {} bytes",
+            udp.len()
+        );
+        assert_ne!(udp[2] & 0x02, 0, "truncated UDP relay must set TC");
+        assert_eq!(udp[3] & 0x0f, ResponseCode::Refused.low());
+
+        // The fitting decision belongs to the datagram hop. The same upstream
+        // error relayed on the TCP serving path remains the full response.
+        let tcp = DnsServer::handle_query_charged(
+            &sample_query(8, u16::from(RecordType::AAAA)),
+            &resolver,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(tcp.len() > 512, "TCP relay must remain full-sized");
+        assert_eq!(tcp[2] & 0x02, 0, "TCP relay must not be marked truncated");
+    }
+
+    #[tokio::test]
+    async fn address_error_relay_preserves_badvers_validation() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        let resolver = resolver_with_system_upstream_message(|response| {
+            response.metadata.response_code = ResponseCode::Refused;
+        })
+        .await;
+        let mut query = Message::from_vec(&sample_edns_query(7, RecordType::A, false)).unwrap();
+        query.edns.as_mut().unwrap().set_version(1);
+        let query = query.to_vec().unwrap();
+
+        let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+        let response = Message::from_vec(&response).unwrap();
+        assert!(
+            matches!(
+                response.metadata.response_code,
+                ResponseCode::BADVERS | ResponseCode::BADSIG
+            ),
+            "EDNS version validation must win over relaying REFUSED, got {:?}",
+            response.metadata.response_code
+        );
+        assert_eq!(response.edns.unwrap().version(), 0);
     }
 
     #[tokio::test]
@@ -5308,6 +5568,40 @@ mod tests {
         assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
     }
 
+    /// Large upstream error relays are fitted in bounded work. This is a
+    /// performance regression test as much as a correctness one: dropping
+    /// one record at a time re-encodes the whole message hundreds of times.
+    #[test]
+    fn fit_udp_response_large_additional_is_fast_and_correct() {
+        use hickory_proto::rr::rdata::A;
+        use std::str::FromStr;
+        let mut response = Message::new(42, MessageType::Response, OpCode::Query);
+        response.metadata.response_code = ResponseCode::Refused;
+        for i in 0..1200u32 {
+            response.add_additional(Record::from_rdata(
+                hickory_proto::rr::Name::from_str(&format!("a{i}.example.com.")).unwrap(),
+                300,
+                RData::A(A::new(192, 0, 2, (i % 250 + 1) as u8)),
+            ));
+        }
+        let response = response.to_vec().unwrap();
+        assert!(response.len() > 512);
+        let query = Message::from_vec(&sample_query(42, 1)).unwrap();
+        let start = std::time::Instant::now();
+        let fitted = fit_udp_response(&query, response);
+        let elapsed = start.elapsed();
+        eprintln!("fit 1200-additional response in {elapsed:?}");
+        let msg = Message::from_vec(&fitted).unwrap();
+        assert!(fitted.len() <= 512, "fitted {} bytes", fitted.len());
+        assert!(msg.metadata.truncation);
+        assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        assert!(msg.additionals.len() < 1200);
+        assert!(
+            elapsed < std::time::Duration::from_millis(75),
+            "fitting took {elapsed:?}; record-at-a-time re-encoding is quadratic"
+        );
+    }
+
     /// `fit_udp_response` honours the advertised EDNS bound — an oversize
     /// answer drops records back-to-front and sets TC like a real UDP
     /// server, and a query without OPT keeps the classic 512 ceiling.
@@ -5331,7 +5625,7 @@ mod tests {
         assert!(response.len() > 512);
         // No OPT on the query → 512 bound, TC set, still decodable.
         let plain_query = Message::from_vec(&sample_query(1, 1)).unwrap();
-        let fitted = fit_udp_response(&plain_query, &response);
+        let fitted = fit_udp_response(&plain_query, response.clone());
         assert!(fitted.len() <= 512);
         let msg = Message::from_vec(&fitted).unwrap();
         assert!(msg.metadata.truncation);
@@ -5340,8 +5634,150 @@ mod tests {
         let mut edns = hickory_proto::op::Edns::new();
         edns.set_max_payload(2048);
         edns_query.set_edns(edns);
-        let fitted = fit_udp_response(&edns_query, &response);
+        let fitted = fit_udp_response(&edns_query, response.clone());
         assert_eq!(fitted, response);
+    }
+
+    #[tokio::test]
+    async fn system_hosts_wire_parity_across_local_and_full_server_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "meow-dns-server-hosts-{}-{id}.hosts",
+            std::process::id()
+        ));
+        std::fs::write(&path, "10.5.0.1 app.test\n2001:db8::5 v6only.test\n").unwrap();
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+
+        let store = Arc::new(
+            crate::SystemHosts::from_path(&path).with_refresh_interval(std::time::Duration::ZERO),
+        );
+        let mut resolver = crate::resolver::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            true,
+            /* ipv6 = */ false,
+        )
+        .with_system_hosts(Some(store));
+        resolver.set_fakeip_v4(Arc::new(
+            crate::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(crate::fakeip::MemoryStore::new(128)),
+            )
+            .unwrap(),
+        ));
+        resolver
+            .set_response_rules(vec![crate::response_policy::ResponseRule {
+                matcher: Arc::new(|name| name.ends_with(".test")),
+                query_types: vec![1, 28, 16],
+                action: crate::response_policy::ResponseAction::Refused,
+            }])
+            .unwrap();
+
+        let assert_both = |q: &[u8]| answered(DnsServer::try_answer_local(q, &resolver));
+
+        // 1. A query for system hosts v4 entry: rule suppressed, returns 10.5.0.1 TTL 60.
+        let q_a = query_named(0x1001, "app.test", 1);
+        let local_a = Message::from_vec(&assert_both(&q_a)).unwrap();
+        let full_a =
+            Message::from_vec(&DnsServer::handle_query(&q_a, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_a, &full_a] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(msg.answers.len(), 1);
+            assert_eq!(msg.answers[0].data, RData::A("10.5.0.1".parse().unwrap()));
+            assert_eq!(msg.answers[0].ttl, DEFAULT_ANSWER_TTL_SECS);
+        }
+
+        // 2. AAAA query for v4-only system hosts entry: NOERROR/NODATA (not Refused).
+        let q_aaaa = query_named(0x1002, "app.test", 28);
+        let local_aaaa = Message::from_vec(&assert_both(&q_aaaa)).unwrap();
+        let full_aaaa =
+            Message::from_vec(&DnsServer::handle_query(&q_aaaa, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_aaaa, &full_aaaa] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert!(msg.answers.is_empty());
+        }
+
+        // 3. AAAA query for v6 system hosts entry wins on wire even under ipv6: false.
+        let q_v6 = query_named(0x1003, "v6only.test", 28);
+        let local_v6 = Message::from_vec(&assert_both(&q_v6)).unwrap();
+        let full_v6 =
+            Message::from_vec(&DnsServer::handle_query(&q_v6, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_v6, &full_v6] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(msg.answers.len(), 1);
+            assert_eq!(
+                msg.answers[0].data,
+                RData::AAAA("2001:db8::5".parse().unwrap())
+            );
+            assert_eq!(msg.answers[0].ttl, DEFAULT_ANSWER_TTL_SECS);
+        }
+
+        // 4. Non-address TXT query still obeys response rule (Refused).
+        let q_txt = query_named(0x1004, "app.test", 16);
+        let local_txt = Message::from_vec(&assert_both(&q_txt)).unwrap();
+        let full_txt =
+            Message::from_vec(&DnsServer::handle_query(&q_txt, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_txt, &full_txt] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        }
+
+        // 5. Runtime edit updates answer; runtime removal restores Refused rule.
+        std::fs::write(&path, "10.5.0.2 app.test\n").unwrap();
+        let local_edit = Message::from_vec(&assert_both(&q_a)).unwrap();
+        let full_edit =
+            Message::from_vec(&DnsServer::handle_query(&q_a, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_edit, &full_edit] {
+            assert_eq!(msg.answers[0].data, RData::A("10.5.0.2".parse().unwrap()));
+        }
+
+        // Removed v6only.test now hits Refused rule in both local and full paths.
+        let local_rm = Message::from_vec(&assert_both(&q_v6)).unwrap();
+        let full_rm =
+            Message::from_vec(&DnsServer::handle_query(&q_v6, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_rm, &full_rm] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        }
+
+        // Clearing the file restores FakeIP/rule behavior for app.test too.
+        assert!(!resolver.fake_ip_active_for("app.test"));
+        std::fs::write(&path, "").unwrap();
+        let local_cleared = Message::from_vec(&assert_both(&q_a)).unwrap();
+        let full_cleared =
+            Message::from_vec(&DnsServer::handle_query(&q_a, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_cleared, &full_cleared] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        }
+
+        // Without a Refused rule, fake_ip_active_for flips back to true once removed
+        // (so HTTPS/SVCB ipv4hint/ipv6hint stripping tracks runtime system hosts).
+        resolver.set_response_rules(vec![]).unwrap();
+        assert!(resolver.fake_ip_active_for("app.test"));
+        std::fs::write(&path, "10.5.0.3 app.test\n").unwrap();
+        assert!(!resolver.fake_ip_active_for("app.test"));
+    }
+
+    #[test]
+    fn fit_udp_response_wire_short_circuits_at_classic_512_floor() {
+        let payload = vec![0xAB; 512];
+        let ptr_before = payload.as_ptr();
+        let fitted = fit_udp_response_wire(b"not-a-dns-query", payload);
+        assert_eq!(fitted.len(), 512);
+        assert_eq!(
+            fitted.as_ptr(),
+            ptr_before,
+            "<= 512 B responses must return the owned buffer untouched without cloning"
+        );
     }
 }
 

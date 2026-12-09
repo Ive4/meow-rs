@@ -228,12 +228,17 @@ impl FlowTable {
     /// Saturating subtract: a delta missed by a future change must never
     /// wrap the shared gauge to `usize::MAX`.
     fn sub(&self, n: usize) {
-        #[allow(deprecated, reason = "AtomicUsize::try_update requires Rust 1.95")]
-        let _ = self
-            .gauge
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(n))
-            });
+        // Hand-written CAS loop instead of `fetch_update`, which Rust 1.99
+        // deprecates in favour of `try_update` (newer than MSRV 1.91).
+        let mut current = self.gauge.load(Ordering::Relaxed);
+        while let Err(actual) = self.gauge.compare_exchange_weak(
+            current,
+            current.saturating_sub(n),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            current = actual;
+        }
     }
 }
 
@@ -822,22 +827,22 @@ async fn relay_flow(
         drop_held(&held);
         return Err("unmapped fake-ip destination".into());
     }
-    // Resolve static hosts against the same generation as rule matching.
+    // A static hosts override is authoritative even if no rule asks for an
+    // IP; the name itself stays available to the rule scan.
     let hosts_override = tokio::select! {
         biased;
         () = flush.flushed() => {
             drop_held(&held);
             return Ok(());
         }
-        result = diagnostics.observe(crate::udp_route::resolve_hosts_override(&routing, &mut metadata)) => result,
-    };
-    let hosts_override = match hosts_override {
-        Ok(overridden) => overridden,
-        Err(e) => {
-            inner.record_udp_route_failure(&metadata, None, &diagnostics);
-            drop_held(&held);
-            return Err(e.to_string());
-        }
+        result = diagnostics.observe(crate::udp_route::resolve_hosts_override(&routing, &mut metadata)) => match result {
+            Ok(overridden) => overridden,
+            Err(e) => {
+                inner.record_udp_route_failure(&metadata, None, &diagnostics);
+                drop_held(&held);
+                return Err(e.to_string());
+            }
+        },
     };
     // Like TCP, resolve the name only if the rule scan needs an IP.
     let target = tokio::select! {
@@ -2359,6 +2364,63 @@ mod cleanup_tests {
         assert!(done.unwrap().unwrap().is_ok());
         assert_eq!(count, 1, "resolving flows must already hold a flush watch");
         assert!(!probe.read_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flush_cancels_pending_udp_hosts_lookup() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "pending.example",
+            meow_dns::HostEntry::Alias("backend.example".into()),
+        );
+        let pool = std::sync::Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
+            )
+            .unwrap(),
+        );
+        // Allocate in the pool directly: once the hosts alias is installed a
+        // normal lookup intentionally resolves the override instead of
+        // synthesising fake-IP. TUN can still learn the same name by sniffing
+        // an arbitrary destination, so the pre-scan itself remains reachable.
+        let fake = pool.lookup("pending.example");
+        let mut resolver = meow_dns::Resolver::new(
+            vec![upstream.local_addr().unwrap()],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            hosts,
+            true,
+            true,
+        );
+        resolver.set_fakeip_v4(pool);
+        let resolver = std::sync::Arc::new(resolver);
+        let (tunnel, mut spec, _tx, _probe) = fixture();
+        tunnel.set_resolver(resolver, true);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
+            "cleanup-fixture",
+        ))]);
+        spec.key.1.set_ip(fake);
+        let worker_tunnel = tunnel.clone();
+        let mut task = tokio::spawn(async move {
+            let diagnostics = worker_tunnel.inner().udp_diagnostics();
+            relay_flow(&worker_tunnel, spec, diagnostics).await
+        });
+        let mut packet = [0u8; 4096];
+        tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        let count = tunnel.close_all_udp_sessions();
+        let done = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
+        if done.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+        assert!(done.is_ok(), "flush left the hosts pre-scan pending");
+        assert!(done.unwrap().unwrap().is_ok());
+        assert_eq!(count, 1, "hosts-scanning flows must hold a flush watch");
     }
 
     async fn loop_stop_releases_blocked_flow(abort: bool) {

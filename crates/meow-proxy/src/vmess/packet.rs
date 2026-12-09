@@ -33,6 +33,7 @@ struct Reader {
     resp_key: [u8; 16],
     resp_iv: [u8; 16],
     resp_v: u8,
+    coerced_alter_id: u64,
     buf: Vec<u8>,
 }
 
@@ -41,6 +42,7 @@ pub(super) struct VmessPacketConn {
     writer_arc: Arc<Mutex<(WriteHalf<Half>, BodyCipher)>>,
     poisoned: AtomicBool,
     remote: SocketAddr,
+    delegated: bool,
 }
 
 impl VmessPacketConn {
@@ -50,6 +52,8 @@ impl VmessPacketConn {
         sealed: &SealedHeader,
         security: Security,
         remote: SocketAddr,
+        delegated: bool,
+        coerced_alter_id: u64,
     ) -> Self {
         let (resp_key, resp_iv) = response_body_keys(&sealed.req_key, &sealed.req_iv);
         let (rd, wr) = tokio::io::split(stream);
@@ -61,6 +65,7 @@ impl VmessPacketConn {
                 resp_key,
                 resp_iv,
                 resp_v: sealed.resp_v,
+                coerced_alter_id,
                 buf: Vec::new(),
             }),
             writer_arc: Arc::new(Mutex::new((
@@ -69,12 +74,16 @@ impl VmessPacketConn {
             ))),
             poisoned: AtomicBool::new(false),
             remote,
+            delegated,
         }
     }
 }
 
 #[async_trait]
 impl ProxyPacketConn for VmessPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.delegated
+    }
     /// Returns the bound destination as the source: VMess UDP carries no
     /// per-packet address (unspecified IP when the destination is a name).
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
@@ -87,7 +96,12 @@ impl ProxyPacketConn for VmessPacketConn {
         if r.header_pending {
             read_aead_response_header(&mut r.half, &r.resp_key, &r.resp_iv, r.resp_v)
                 .await
-                .map_err(MeowError::Io)?;
+                .map_err(|e| {
+                    MeowError::Io(super::conn::format_response_header_error(
+                        &e,
+                        r.coerced_alter_id,
+                    ))
+                })?;
             r.header_pending = false;
         }
         // A truncated datagram is still one datagram: copy what fits and log

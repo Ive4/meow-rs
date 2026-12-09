@@ -13,6 +13,9 @@ pub mod respect_rules;
 pub mod response_policy;
 pub mod server;
 mod system;
+pub mod system_hosts;
+mod system_macos;
+mod system_windows;
 pub mod upstream;
 
 #[cfg(feature = "quic-dns")]
@@ -25,7 +28,8 @@ pub use client::{
 pub use fakeip::{FileStore, MemoryStore, Pool, PoolError, Skipper, SkipperMode, Store};
 pub use host_resolver_hook::ResolverHostHook;
 pub use resolver::{
-    BootstrapError, FallbackFilter, HostEntry, NameserverPolicy, PolicyEntry, Resolver,
+    BootstrapError, FallbackFilter, HostEntry, HostsIps, HostsOverride, NameserverPolicy,
+    PolicyEntry, Resolver, ReverseLookupHit, ReverseLookupSource,
 };
 pub use respect_rules::{
     new_respect_rules_cell, RespectRulesCell, RespectRulesProxy, RESPECT_RULES_PROXY,
@@ -34,11 +38,12 @@ pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
     DnsOutboundCell, DnsServer, LocalAnswer, ResolverGen, ResolverSlot,
 };
-pub use system::update_system_nameservers;
 #[doc(hidden)]
 // Workspace-internal sharing with meow-config's ECH bootstrap parser; not
 // public API.
 pub use system::{
     parse_nameserver_token as parse_system_nameserver_token, resolv_conf_nameservers,
 };
+pub use system::{set_tun_dns_guard_exclusions, update_system_nameservers};
+pub use system_hosts::SystemHosts;
 pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};

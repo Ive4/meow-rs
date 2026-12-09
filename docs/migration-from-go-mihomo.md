@@ -111,7 +111,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `tproxy-port` | ✓ | Linux nftables / macOS pf. Managed-REDIRECT semantic (TCP, host `output` chain) — mihomo's real-TPROXY shorthand maps to `listeners:` `type: tproxy transparent: true` instead. |
 | `redir-port` | ✓ | Deployer-REDIRECT listener, meow owns no rules. Same as `listeners:` `type: redir`. |
 | `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
-| `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. |
+| `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. Unversioned `chrome`, `firefox`, `safari`, `ios` and `edge` offer `X25519MLKEM768` ahead of the classical groups; `chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical group lists. `android` stays classical. shadow-tls v2 removes the hybrid group after shaping. |
 | `global-ua` | ✓ | `User-Agent` override on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""`/unset = `clash.meta/<version>`. A request-supplied `User-Agent` still wins; values with CR/LF/NUL/control bytes are rejected at admission. `PATCH /configs` applies it live. |
 | `proxy-providers:` | ✓ | http/file sources, provider filters, health checks, and group `use:`. |
 | `geodata:` | ✓ | Path overrides, auto-update, interval, and download URL overrides. |
@@ -309,6 +309,7 @@ proxies:
 | `smux: {enabled: true}` | Multiplexes | Implemented as sing-mux (smux/yamux/h2mux; default h2mux) for sing-box/mihomo servers, plus Xray Mux.Cool (`protocol: muxcool`, VLESS/VMess) for Xray servers. Legacy `mux:` remains accepted. |
 | `tls: false` with no outer encryption | Accepted silently | Warn-once at load — traffic is plaintext. |
 | `flow: xtls-rprx-vision` over `network: ws`/`grpc`/`h2`/`httpupgrade`/`xhttp` (no `encryption`) | Loads; every dial fails ("failed to use vision") | Hard parse error — Vision needs `network: tcp` with `tls: true` or REALITY. |
+| `reality-opts.support-x25519mlkem768` omitted | Off | On. Current Xray REALITY requires the hybrid share; an older server that understands the group still selects X25519. Set `false` to restore the previous hello. A non-boolean value stays off. |
 
 #### VLESS Vision server inbound (`listeners: type: vless`)
 
@@ -333,6 +334,7 @@ listeners:
       short-id: ["0123456789abcdef"]   # even hex, at most 16 chars
       server-names: ["www.example.com"]
       max-time-difference: 120000000   # microseconds; 0 disables freshness
+      # require-x25519mlkem768: true  # optional; default false keeps X25519 clients
     users:
       - username: alice                # list form, not username: uuid mapping
         uuid: "71884bd4-d6a0-4e19-9895-3e1d8b469317"
@@ -1164,8 +1166,12 @@ The following are unsupported or intentionally rejected:
     handed to the front unresolved so its resolver view decides the
     backend (issue #657); fronts that cannot carry a name refuse
     `NotSupported` and the inner node falls back to a locally-resolved
-    literal. UDP carried inside a mux session (`smux`/`yamux`/`h2mux`)
-    traverses the chain as before.
+    literal. Hysteria2 does not attest which concrete endpoint its server
+    resolved, so split-horizon relay names through Hysteria2 are unsupported
+    when local DNS cannot resolve the same name: setup fails rather than
+    trusting a forwarded source label or silently blackholing replies. UDP
+    carried inside a mux session
+    (`smux`/`yamux`/`h2mux`) traverses the chain as before.
 
   `dialer-proxy` on **provider-sourced nodes** is honoured too (issue #489):
   the name resolves against the live route map at dial time — static proxies

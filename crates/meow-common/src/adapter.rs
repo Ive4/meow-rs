@@ -226,6 +226,14 @@ pub trait ProxyAdapter: Send + Sync {
         None
     }
 
+    /// Prime UDP group member picks using this adapter's real dial path.
+    /// Returns `Some(next)` when the adapter handled the walk itself (relay
+    /// chain flattening or transparent dialer-proxy front resolution),
+    /// yielding an optional next proxy to continue priming iteratively.
+    /// Returns `None` for ordinary adapters, which fall back to `unwrap_proxy`.
+    fn prime_udp_selection_shape(&self, _metadata: &Metadata) -> Option<Option<Arc<dyn Proxy>>> {
+        None
+    }
     /// Whether a dial through this adapter terminates at a hop that
     /// *locally* re-resolves a hostname instead of using the metadata's
     /// `dst_ip` or forwarding the host upstream — in practice the

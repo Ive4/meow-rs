@@ -882,6 +882,12 @@ pub struct VlessRealityConfig {
     /// default is dial-first; `off` is the explicit v1 rollback.
     #[serde(default)]
     pub mimic: meow_common::VlessRealityMimicSpec,
+    /// Authenticate only a ClientHello with a usable X25519MLKEM768 share.
+    /// Omitted and `false` keep the X25519 fallback. `true` sends every
+    /// other hello, including a valid classical REALITY client, to the
+    /// cover target instead of completing the session.
+    #[serde(default)]
+    pub require_x25519_mlkem768: bool,
 }
 
 impl std::fmt::Debug for VlessRealityConfig {
@@ -904,6 +910,7 @@ impl std::fmt::Debug for VlessRealityConfig {
             .field("limit_fallback_upload", &self.limit_fallback_upload)
             .field("limit_fallback_download", &self.limit_fallback_download)
             .field("mimic", &self.mimic)
+            .field("require_x25519_mlkem768", &self.require_x25519_mlkem768)
             .finish()
     }
 }
@@ -3768,140 +3775,10 @@ pub(crate) fn unavailable_placeholder(
 /// `None` means the block was skipped after its own warn.
 type ParsedLeaf = Option<(Arc<dyn Proxy>, bool)>;
 
-/// Credential-bearing keys recognized in structured node fields and in
-/// string-form SIP003 `plugin-opts`.
-const SENSITIVE_VALUE_KEYS: &[&str] = &[
-    "password",
-    "uuid",
-    "psk",
-    "private-key",
-    "public-key",
-    "key",
-    "ipsk",
-    "obfs-password",
-    "token",
-    "auth",
-    "authorization",
-    "secret",
-    "short-id",
-    "username",
-];
-
-/// Schema and parser vocabulary. Redaction exists for high-entropy key
-/// material that regressed into an error; replacing these dictionary words
-/// would instead destroy diagnostics such as `unknown cipher` or
-/// `missing password` while protecting nothing an operator cannot already
-/// guess.
-const DIAGNOSTIC_VOCABULARY: &[&str] = &[
-    "auth", "cipher", "key", "password", "plugin", "port", "secret", "server", "token", "type",
-    "username", "uuid",
-];
-
-fn push_sensitive_value(value: &str, out: &mut Vec<String>) {
-    if value.len() >= 4 && !DIAGNOSTIC_VOCABULARY.contains(&value) {
-        out.push(value.to_string());
-    }
-}
-
-/// Extract sensitive values from string-form SIP003 opts (`key=value;...`).
-/// The config schema otherwise treats this string as one opaque scalar, so
-/// the recursive structured-field walk cannot see the key material inside.
-fn collect_sip003_sensitive_values(opts: &str, out: &mut Vec<String>) {
-    for token in opts.split(';').map(str::trim) {
-        let Some((key, value)) = token.split_once('=') else {
-            continue;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        if SENSITIVE_VALUE_KEYS.iter().any(|k| key == *k) {
-            push_sensitive_value(value.trim(), out);
-        } else if key == "header" {
-            if let Some((name, header_value)) = value.split_once(':') {
-                if SENSITIVE_VALUE_KEYS
-                    .iter()
-                    .any(|k| name.trim().eq_ignore_ascii_case(k))
-                {
-                    push_sensitive_value(header_value.trim(), out);
-                }
-            }
-        }
-    }
-}
-
-/// Credential-shaped string values anywhere under a `proxies:` block —
-/// collected recursively so a misfiled mapping contributes its leaves too.
-/// Redaction is the backstop layer: error sources never interpolate user
-/// values, but if one ever regresses, a verbatim credential must still not
-/// reach the dial log or `-t` output.
-fn sensitive_values(block: &HashMap<String, serde_json::Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    fn walk(value: &serde_json::Value, sensitive: bool, out: &mut Vec<String>) {
-        match value {
-            serde_json::Value::String(s) if sensitive => push_sensitive_value(s, out),
-            serde_json::Value::Object(map) => {
-                for (k, v) in map {
-                    if k.eq_ignore_ascii_case("plugin-opts") {
-                        if let serde_json::Value::String(opts) = v {
-                            collect_sip003_sensitive_values(opts, out);
-                        }
-                    }
-                    let nested = sensitive
-                        || SENSITIVE_VALUE_KEYS
-                            .iter()
-                            .any(|key| k.eq_ignore_ascii_case(key));
-                    walk(v, nested, out);
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    walk(item, sensitive, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    for (key, value) in block {
-        if key.eq_ignore_ascii_case("plugin-opts") {
-            if let serde_json::Value::String(opts) = value {
-                collect_sip003_sensitive_values(opts, &mut out);
-            }
-        }
-        let sensitive = SENSITIVE_VALUE_KEYS
-            .iter()
-            .any(|k| key.eq_ignore_ascii_case(k));
-        walk(value, sensitive, &mut out);
-    }
-    out
-}
-
-/// Replace every verbatim occurrence of the block's credential values in
-/// `text` — see [`sensitive_values`] for the layer this plays.
-fn redact_sensitive_values(text: &str, block: &HashMap<String, serde_json::Value>) -> String {
-    let mut out = text.to_string();
-    for secret in sensitive_values(block) {
-        if out.contains(&secret) {
-            out = out.replace(&secret, "<redacted>");
-        }
-    }
-    out
-}
-
-/// Reason text and class carried by a static-leaf placeholder. The class is
-/// assigned by the parser branch that rejected the node — never recovered by
-/// matching the error string — and the adapter renders the user-facing wording.
-fn static_leaf_failure(
-    raw_proxy: &HashMap<String, serde_json::Value>,
-    error: &proxy_parser::StaticProxyError,
-) -> (proxy_parser::StaticFailureClass, String) {
-    (
-        error.class(),
-        redact_sensitive_values(error.message(), raw_proxy),
-    )
-}
-
 /// The terminal parse-failure error `-t` surfaces for one static leaf. The
 /// node parse error itself often names only the deficient field, so add the
 /// index/name/type context here. `type` is configuration shape, not a secret;
-/// credential-bearing values are never interpolated.
+/// credential-bearing values are never interpolated by error sources.
 fn static_leaf_terminal_error(
     index: usize,
     name: &str,
@@ -3914,8 +3791,7 @@ fn static_leaf_terminal_error(
         None => "<missing type>",
     };
     anyhow::anyhow!(
-        "proxies[{index}] '{name}' (type '{kind}'): terminal static proxy parse failure: {}",
-        redact_sensitive_values(error, raw_proxy)
+        "proxies[{index}] '{name}' (type '{kind}'): terminal static proxy parse failure: {error}"
     )
 }
 
@@ -4002,7 +3878,6 @@ fn parse_dialered_leaf(
             // Under `strict` the dial-time failure the relay wrapper defers
             // to is not acceptable — surface it at load, exactly as the old
             // post-build pass did.
-            let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
             Err(anyhow::anyhow!(
                 "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                  (strict mode): {chain_err}"
@@ -4016,7 +3891,6 @@ fn parse_dialered_leaf(
             Some(dns_cell),
         ) {
             Ok(inner) => {
-                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
                 warn!(
                     "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                      ({chain_err}); falling back to the relay-based wrapper"
@@ -4026,14 +3900,13 @@ fn parse_dialered_leaf(
                 Ok(Some((wrapped, false)))
             }
             Err(parse_err) => {
-                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
-                let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
+                let parse_err_display = parse_err.message();
                 if crate::is_offline_validate() {
                     return Err(static_leaf_terminal_error(
                         index,
                         name,
                         raw_proxy,
-                        parse_err.message(),
+                        parse_err_display,
                     ));
                 }
                 if let Some(existing) = proxies.get(&key) {
@@ -4059,13 +3932,17 @@ fn parse_dialered_leaf(
                     }
                 } else {
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let (cause, reason) = static_leaf_failure(raw_proxy, &parse_err);
                     warn!(
                         "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
                          to an unavailable node so no dial can fall back past it"
                     );
                     Ok(Some((
-                        unavailable_placeholder(name, &reason, declared, cause),
+                        unavailable_placeholder(
+                            name,
+                            parse_err_display,
+                            declared,
+                            parse_err.class(),
+                        ),
                         true,
                     )))
                 }
@@ -4150,9 +4027,9 @@ fn insert_parsed_leaves(
             ) {
                 Ok(proxy) => (proxy, false),
                 Err(e) if strict => {
-                    let e = redact_sensitive_values(e.message(), raw_proxy);
                     return Err(anyhow::anyhow!(
-                        "proxies: failed to parse '{leaf_name}' (strict mode): {e}"
+                        "proxies: failed to parse '{leaf_name}' (strict mode): {}",
+                        e.message()
                     ));
                 }
                 // Every bindable static terminal failure keeps its slot as a
@@ -4179,14 +4056,13 @@ fn insert_parsed_leaves(
                         continue;
                     }
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let (cause, reason) = static_leaf_failure(raw_proxy, &e);
-                    let e_display = redact_sensitive_values(e.message(), raw_proxy);
+                    let reason = e.message();
                     warn!(
-                        "proxies: '{leaf_name}' failed to parse ({e_display}); keeping the name \
+                        "proxies: '{leaf_name}' failed to parse ({reason}); keeping the name \
                          bound to an unavailable node so no dial can fall back past it"
                     );
                     (
-                        unavailable_placeholder(leaf_name, &reason, declared, cause),
+                        unavailable_placeholder(leaf_name, reason, declared, e.class()),
                         true,
                     )
                 }
@@ -7009,6 +6885,7 @@ fn resource_cache_dir_for_config_path_with_home(path: &str, home_dir: Option<Pat
 ///
 /// `listen` may be:
 /// - an IP literal (`127.0.0.1`, `::`, `0.0.0.0`) — combined with `port`
+/// - a bracketed no-port IPv6 literal (`[::]`, `[fd00::1]`) — combined with `port`
 /// - a socket address (`127.0.0.1:0`, `[::1]:7890`) — port taken from the
 ///   address unless it is `0` and an explicit `port` was also given
 ///
@@ -7021,6 +6898,12 @@ pub(crate) fn resolve_listener_bind(
 
     if listen.parse::<IpAddr>().is_ok() {
         return Ok((listen.to_string(), explicit_port));
+    }
+
+    if let Some(inner) = listen.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok((inner.to_string(), explicit_port));
+        }
     }
 
     if let Ok(addr) = listen.parse::<SocketAddr>() {
@@ -7051,6 +6934,8 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
             SocketAddr::V4(_) => 0,
         };
         (addr.ip(), scope)
+    } else if let Some((v6, has_zone)) = parse_bracketed_v6_for_tproxy_validation(listen) {
+        (IpAddr::V6(v6), u32::from(has_zone))
     } else {
         // Not a bind literal at all — `resolve_listener_bind` produces the
         // canonical invalid-address diagnostic just below.
@@ -7085,28 +6970,43 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
     Ok(())
 }
 
+/// Extract an IPv6 literal (and whether it carried a `%zone` suffix) from
+/// bracketed forms that `SocketAddr::from_str` rejects: bracketed no-port
+/// literals (`[::]`, `[fe80::1]`, `[fe80::1%eth0]`) and named-zone socket
+/// forms (`[fe80::1%eth0]:7893`). Ensures UDP TPROXY shape-specific
+/// diagnostics fire before `resolve_listener_bind` (issue #1024).
+fn parse_bracketed_v6_for_tproxy_validation(listen: &str) -> Option<(std::net::Ipv6Addr, bool)> {
+    let rest = listen.strip_prefix('[')?;
+    let (inner, tail) = rest.split_once(']')?;
+    if !tail.is_empty() {
+        let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+    }
+    let (addr_part, has_zone) = match inner.split_once('%') {
+        Some((addr, zone)) if !zone.is_empty() => (addr, true),
+        Some(_) => return None,
+        None => (inner, false),
+    };
+    let v6 = addr_part.parse::<std::net::Ipv6Addr>().ok()?;
+    Some((v6, has_zone))
+}
+
 /// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.
 /// Hard errors on unknown types (Class A per ADR-0002).
 ///
 /// `per-listener` fields (`tproxy-sni`/`firewall`/`udp`/`udp-timeout` on the
-/// raw entry, plus `global_tproxy_sni`) are folded into the `TProxy` variant
-/// here so the returned spec is always complete — callers never need to
-/// overwrite a placeholder value. Fields that don't apply to the listener's
-/// type are ignored; `firewall`/`udp`/`udp-timeout` misuse is diagnosed by
-/// the caller (which has the listener name in scope). `Shadowsocks` returns
-/// a placeholder spec; `build_named_listeners`
-/// completes it via `build_ss_listener_spec`.
+/// Resolve every per-type listener spec directly into a complete
+/// [`ListenerSpec`] — no placeholder variants are ever constructed.
 ///
 /// `sniffer_declared` says the raw config carries an explicit `sniffer:`
 /// block (even `enable: false`) — the deliberate knob then defeats the
-/// deprecated `tproxy-sni` synthesis on every arm that carries `sni`, or
-/// `tproxy-sni: true` + `sniffer.enable: false` would still sniff (the
-/// listener's synthesized runtime survives `with_sniffer`'s off state).
-///
-/// `TProxy` and `WireGuard` are fully resolved here; `Shadowsocks` returns
-/// a placeholder the caller completes via `build_ss_listener_spec`.
+/// deprecated `tproxy-sni` synthesis on every arm that carries `sni`.
 fn parse_listener_spec(
     raw_l: &raw::RawListener,
+    default_bind: &str,
     global_tproxy_sni: bool,
     sniffer_declared: bool,
 ) -> Result<ListenerSpec, anyhow::Error> {
@@ -7227,34 +7127,16 @@ fn parse_listener_spec(
                 transparent,
             })
         }
-        "shadowsocks" | "ss" => Ok(ListenerSpec::Shadowsocks(SsListenerConfig {
-            cipher: String::new(),
-            password: String::new(),
-            udp: true,
-            simple_obfs: None,
-        })),
+        "shadowsocks" | "ss" => Ok(ListenerSpec::Shadowsocks(build_ss_listener_spec(raw_l)?)),
         "wireguard" => Ok(ListenerSpec::WireGuard(build_wg_listener_spec(raw_l)?)),
-        // Placeholder like `Shadowsocks` — `build_named_listeners` fills
-        // the real spec via `build_anytls_listener_spec`, which needs the
-        // (possibly comma-listed) `listen` context.
-        "anytls" => Ok(ListenerSpec::Anytls(AnytlsListenerConfig::default())),
-        // Same placeholder pattern — `build_vless_listener_spec` runs in
-        // `build_named_listeners` with the `listen`/bind context and either
-        // replaces this wholesale or errors the build; the placeholder is
-        // never observed.
-        "vless" => Ok(ListenerSpec::Vless(VlessListenerConfig {
-            users: Vec::new(),
-            security: VlessSecurity::StandardTls {
-                certificate: String::new(),
-                private_key: String::new(),
-                alpn: Vec::new(),
-            },
-            udp: true,
-            addresses: vec![ListenerBind {
-                listen: String::new(),
-                port: 0,
-            }],
-        })),
+        "anytls" => Ok(ListenerSpec::Anytls(build_anytls_listener_spec(
+            raw_l,
+            default_bind,
+        )?)),
+        "vless" => Ok(ListenerSpec::Vless(build_vless_listener_spec(
+            raw_l,
+            default_bind,
+        )?)),
         other => anyhow::bail!(
             "unknown listener type '{other}'; expected mixed, http, socks, socks5, tproxy, redir, shadowsocks, wireguard, anytls, vless, or tun"
         ),
@@ -8261,19 +8143,14 @@ fn parse_limit_fallback(
 
 /// Parse `reality-config.mimic` into the normalized shared runtime spec.
 /// Absent and `{}` both mean the complete default; every explicit key is
-/// validated even when `mode: off` selects the v1 path.
+/// validated via [`meow_common::VlessRealityMimicSpec`]'s serde/range contract
+/// even when `mode: off` selects the v1 path.
 fn parse_vless_reality_mimic(
     obj: &serde_json::Map<String, serde_json::Value>,
     ctx: &str,
 ) -> Result<meow_common::VlessRealityMimicSpec, anyhow::Error> {
-    use meow_common::{
-        VlessRealityMimicMode, VlessRealityMimicSpec, MIMIC_MAX_CONCURRENT_PROBES_RANGE,
-        MIMIC_PROBE_TIMEOUT_MS_RANGE, MIMIC_QUIESCENCE_MAX_MS_RANGE, MIMIC_QUIESCENCE_MIN_MS_RANGE,
-    };
-
-    let mut out = VlessRealityMimicSpec::default();
     let Some(value) = obj.get("mimic") else {
-        return Ok(out);
+        return Ok(meow_common::VlessRealityMimicSpec::default());
     };
     let mctx = format!("{ctx}.mimic");
     if value.is_null() {
@@ -8282,94 +8159,34 @@ fn parse_vless_reality_mimic(
     let Some(mimic) = value.as_object() else {
         anyhow::bail!("{mctx}: must be a mapping");
     };
-    for key in mimic.keys() {
-        if !matches!(
+    for (key, val) in mimic {
+        if val.is_null() {
+            anyhow::bail!("{mctx}.{key}: explicit null is not accepted — omit the key");
+        }
+        if key == "mode" {
+            if !matches!(val.as_str(), Some("dial-first" | "off")) {
+                anyhow::bail!("{mctx}.mode: must be exactly `dial-first` or `off`");
+            }
+        } else if matches!(
             key.as_str(),
-            "mode"
-                | "probe-timeout-ms"
+            "probe-timeout-ms"
                 | "quiescence-min-ms"
                 | "quiescence-max-ms"
                 | "max-concurrent-probes"
-        ) {
-            anyhow::bail!("{mctx}.{key}: unknown key");
+        ) && val.as_u64().is_none()
+        {
+            anyhow::bail!("{mctx}.{key}: must be a non-negative integer");
         }
     }
-
-    if let Some(value) = mimic.get("mode") {
-        let serde_json::Value::String(mode) = value else {
-            anyhow::bail!("{mctx}.mode: must be exactly `dial-first` or `off`");
-        };
-        out.mode = match mode.as_str() {
-            "dial-first" => VlessRealityMimicMode::DialFirst,
-            "off" => VlessRealityMimicMode::Off,
-            _ => anyhow::bail!("{mctx}.mode: must be exactly `dial-first` or `off`"),
-        };
-    }
-
-    fn integer_field(
-        mimic: &serde_json::Map<String, serde_json::Value>,
-        key: &str,
-        range: std::ops::RangeInclusive<u64>,
-        ctx: &str,
-    ) -> Result<Option<u64>, anyhow::Error> {
-        let Some(value) = mimic.get(key) else {
-            return Ok(None);
-        };
-        if value.is_null() {
-            anyhow::bail!("{ctx}.{key}: explicit null is not accepted — omit the key");
-        }
-        let Some(v) = value.as_u64() else {
-            anyhow::bail!("{ctx}.{key}: must be an integer in {range:?}");
-        };
-        if !range.contains(&v) {
-            anyhow::bail!("{ctx}.{key}: outside {range:?}");
-        }
-        Ok(Some(v))
-    }
-
-    if let Some(v) = integer_field(
-        mimic,
-        "probe-timeout-ms",
-        MIMIC_PROBE_TIMEOUT_MS_RANGE,
-        &mctx,
-    )? {
-        out.probe_timeout_ms = v;
-    }
-    if let Some(v) = integer_field(
-        mimic,
-        "quiescence-min-ms",
-        MIMIC_QUIESCENCE_MIN_MS_RANGE,
-        &mctx,
-    )? {
-        out.quiescence_min_ms = v;
-    }
-    if let Some(v) = integer_field(
-        mimic,
-        "quiescence-max-ms",
-        MIMIC_QUIESCENCE_MAX_MS_RANGE,
-        &mctx,
-    )? {
-        out.quiescence_max_ms = v;
-    }
-    if let Some(v) = integer_field(
-        mimic,
-        "max-concurrent-probes",
-        (*MIMIC_MAX_CONCURRENT_PROBES_RANGE.start() as u64)
-            ..=(*MIMIC_MAX_CONCURRENT_PROBES_RANGE.end() as u64),
-        &mctx,
-    )? {
-        out.max_concurrent_probes = usize::try_from(v).expect("bounded by [1,256]");
-    }
-
-    out.validate().map_err(|e| anyhow::anyhow!("{mctx}: {e}"))?;
-    Ok(out)
+    serde_json::from_value(value.clone()).map_err(|e| anyhow::anyhow!("{mctx}: {e}"))
 }
 
 /// Build the `reality-config` block of a `type: vless` listener. Every
 /// key rule follows the mihomo `RealityConfig` shape as the spec
 /// adjudicates it: `dest`/`private-key`/`short-id`/`server-names`
 /// required, `max-time-difference` optional microseconds, the
-/// limit-fallback pair optional, everything else a hard error — unknown,
+/// limit-fallback pair optional, `require-x25519mlkem768` optional (default
+/// false), everything else a hard error — unknown,
 /// Xray-only (`xver`, client-version pins, `show`, `masterKeyLog`), the
 /// outbound spelling, or the unsupported nested `proxy`.
 fn build_vless_reality_config(
@@ -8400,7 +8217,8 @@ fn build_vless_reality_config(
             | "max-time-difference"
             | "mimic"
             | "limit-fallback-upload"
-            | "limit-fallback-download" => {}
+            | "limit-fallback-download"
+            | "require-x25519mlkem768" => {}
             "target" => anyhow::bail!(
                 "{ctx}.target: Xray's spelling — meow follows mihomo: rename it to `dest`"
             ),
@@ -8421,12 +8239,13 @@ fn build_vless_reality_config(
             | "server-name" | "short_ids" | "short-ids" => anyhow::bail!(
                 "{ctx}.{key}: not a meow REALITY server key — supported keys are \
                  `dest`, `private-key`, `short-id`, `server-names`, \
-                 `max-time-difference`, `mimic`, `limit-fallback-upload`, `limit-fallback-download`"
+                 `max-time-difference`, `mimic`, `limit-fallback-upload`, \
+                 `limit-fallback-download`, `require-x25519mlkem768`"
             ),
             other => anyhow::bail!(
                 "{ctx}.{other}: unknown key — supported keys are `dest`, `private-key`, \
                  `short-id`, `server-names`, `max-time-difference`, `mimic`, \
-                 `limit-fallback-upload`, `limit-fallback-download`"
+                 `limit-fallback-upload`, `limit-fallback-download`, `require-x25519mlkem768`"
             ),
         }
     }
@@ -8550,6 +8369,17 @@ fn build_vless_reality_config(
         &format!("{ctx}.limit-fallback-download"),
     )?;
     let mimic = parse_vless_reality_mimic(obj, &ctx)?;
+    // Absent or null keeps the X25519 fallback. Only an explicit true
+    // refuses a hello that cannot offer a usable hybrid share.
+    let require_x25519_mlkem768 = match obj.get("require-x25519mlkem768") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => anyhow::bail!(
+            "{ctx}.require-x25519mlkem768: must be a boolean — true admits only a \
+             usable X25519MLKEM768 share and cover-relays everything else; false \
+             keeps the X25519 fallback"
+        ),
+    };
 
     Ok(VlessRealityConfig {
         dest: dest.to_string(),
@@ -8562,6 +8392,7 @@ fn build_vless_reality_config(
         limit_fallback_upload,
         limit_fallback_download,
         mimic,
+        require_x25519_mlkem768,
     })
 }
 
@@ -9732,9 +9563,8 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 }
                 if bound.is_none() {
                     let declared = proxy_parser::static_placeholder_adapter_type(block);
-                    let (cause, reason) = static_leaf_failure(block, &e);
                     bound = Some((
-                        unavailable_placeholder(name, &reason, declared, cause),
+                        unavailable_placeholder(name, e.message(), declared, e.class()),
                         true,
                     ));
                 }
@@ -10429,7 +10259,7 @@ fn build_named_listeners(
             )?;
             continue;
         }
-        let spec = parse_listener_spec(raw_l, global_tproxy_sni, sniffer_declared)?;
+        let spec = parse_listener_spec(raw_l, default_bind, global_tproxy_sni, sniffer_declared)?;
         // `type: wireguard` entries already warned their extra keys inside
         // `build_wg_listener_spec` (peer extras too); `type: vless`
         // hard-errors every extra key inside its own builder (unknown keys
@@ -10659,23 +10489,6 @@ fn build_named_listeners(
                 "127.0.0.1"
             }
         });
-        // `parse_listener_spec` returns a placeholder for `Shadowsocks` and
-        // `Anytls`; fold the real per-type fields in here BEFORE the bind
-        // resolve — `type: anytls` may carry a comma-separated `listen`
-        // list, which `resolve_listener_bind` cannot split. TProxy's
-        // `sni` is already resolved inside `parse_listener_spec`.
-        let spec = match spec {
-            ListenerSpec::Shadowsocks(_) => {
-                ListenerSpec::Shadowsocks(build_ss_listener_spec(raw_l)?)
-            }
-            ListenerSpec::Anytls(_) => {
-                ListenerSpec::Anytls(build_anytls_listener_spec(raw_l, default_bind)?)
-            }
-            ListenerSpec::Vless(_) => {
-                ListenerSpec::Vless(build_vless_listener_spec(raw_l, default_bind)?)
-            }
-            other => other,
-        };
         // The UDP-TPROXY address-family contract is checked on the raw
         // spelling first: socket normalization below drops an IPv6 zone
         // (`[…%N]:port`), and scoped input must fail rather than lose it.
@@ -14893,6 +14706,48 @@ mod listener_bind_tests {
         let msg = format!("{err}");
         assert!(msg.contains("invalid bind address"), "msg: {msg}");
     }
+
+    #[test]
+    fn bracketed_no_port_ipv6_accepted() {
+        assert_eq!(
+            resolve_listener_bind("[::]", Some(7893)).unwrap(),
+            ("::".into(), 7893)
+        );
+        assert_eq!(
+            resolve_listener_bind("[fd00::1]", None).unwrap(),
+            ("fd00::1".into(), 0)
+        );
+        // Brackets are IPv6-only per RFC 3986.
+        assert!(resolve_listener_bind("[127.0.0.1]", Some(7893)).is_err());
+    }
+
+    #[test]
+    fn tproxy_udp_bracketed_v6_diagnostics() {
+        use super::validate_tproxy_udp_listen;
+
+        validate_tproxy_udp_listen("[::]", "gw").expect("[::] is valid dual-stack");
+        validate_tproxy_udp_listen("[fd00::1]", "gw").expect("[fd00::1] is valid ULA");
+
+        let mapped = validate_tproxy_udp_listen("[::ffff:1.2.3.4]", "gw").unwrap_err();
+        assert!(
+            mapped.to_string().contains("IPv4-mapped"),
+            "unexpected diagnostic: {mapped}"
+        );
+
+        let link_local = validate_tproxy_udp_listen("[fe80::1]", "gw").unwrap_err();
+        assert!(
+            link_local.to_string().contains("link-local"),
+            "unexpected diagnostic: {link_local}"
+        );
+
+        for scoped in ["[fe80::1%2]", "[fe80::1%eth0]", "[fe80::1%eth0]:7893"] {
+            let err = validate_tproxy_udp_listen(scoped, "gw").unwrap_err();
+            assert!(
+                err.to_string().contains("scoped IPv6"),
+                "expected scoped IPv6 diagnostic for '{scoped}', got: {err}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -16321,7 +16176,7 @@ rules:
              udp-timeout: 18446744073709551615\n",
         )
         .unwrap();
-        let err = parse_listener_spec(&raw_l, false, false)
+        let err = parse_listener_spec(&raw_l, "127.0.0.1", false, false)
             .expect_err("absurd listener udp-timeout must be rejected");
         assert!(err.to_string().contains("udp-timeout"), "unexpected: {err}");
     }

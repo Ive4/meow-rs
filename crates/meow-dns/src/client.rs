@@ -275,7 +275,8 @@ static DEFAULT_FACTORY: DefaultSocketFactory = DefaultSocketFactory;
 
 /// Install a custom [`SocketFactory`]. Can only be called once; subsequent
 /// calls return the supplied factory unchanged so the caller can detect the
-/// programming error.
+/// programming error. A UDP exchange already in flight keeps its original
+/// factory for any TCP fallback.
 pub fn set_socket_factory(factory: Arc<dyn SocketFactory>) -> Result<(), Arc<dyn SocketFactory>> {
     SOCKET_FACTORY.set(factory)
 }
@@ -788,6 +789,11 @@ pub(crate) struct FamilySet {
 }
 
 enum Transport {
+    #[cfg(test)]
+    TimedA {
+        address: std::net::Ipv4Addr,
+        delay: Duration,
+    },
     System,
     Udp {
         addr: SocketAddr,
@@ -837,6 +843,8 @@ impl Transport {
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
+            #[cfg(test)]
+            Self::TimedA { .. } => unreachable!("synthetic upstream has no dial address"),
             Self::System | Self::RCode { .. } => {
                 unreachable!("transport has no dial address")
             }
@@ -851,6 +859,14 @@ impl DnsClient {
         // connection of their own.
         let mut client = Self::udp(SocketAddr::from(([0, 0, 0, 0], 0)));
         client.transport = Transport::System;
+        client
+    }
+
+    /// In-memory upstream for paused-clock tests. Only A queries complete.
+    #[cfg(test)]
+    pub(crate) fn timed_a(address: std::net::Ipv4Addr, delay: Duration) -> Self {
+        let mut client = Self::rcode(ResponseCode::NoError);
+        client.transport = Transport::TimedA { address, delay };
         client
     }
 
@@ -1339,6 +1355,8 @@ impl DnsClient {
                     }
                     None => socket_label(*addr, 53),
                 },
+                #[cfg(test)]
+                Transport::TimedA { .. } => "timed-a".to_owned(),
                 Transport::System => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
@@ -2321,6 +2339,8 @@ impl DnsClient {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
                     return decode_validated_response(&response, expected);
                 }
+                #[cfg(test)]
+                Transport::TimedA { .. } => unreachable!("synthetic upstream cannot be proxied"),
                 Transport::System | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
                         "unexpected transport in proxied exchange",
@@ -2339,6 +2359,21 @@ impl DnsClient {
             }
         }
         match &self.transport {
+            #[cfg(test)]
+            Transport::TimedA { address, delay } => {
+                if expected.query.query_type != RecordType::A {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(*delay).await;
+                let mut reply = Message::new(expected.id, MessageType::Response, OpCode::Query);
+                reply.add_query(expected.query.clone());
+                reply.add_answer(Record::from_rdata(
+                    expected.query.name.clone(),
+                    60,
+                    RData::A(hickory_proto::rr::rdata::A(*address)),
+                ));
+                Ok(reply)
+            }
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
             Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
@@ -2881,6 +2916,7 @@ async fn udp_exchange(
     wire: &[u8],
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
+    let factory = factory();
     // A loopback upstream (e.g. the resolver's own `dns.listen` socket,
     // which some subscriptions name in `proxy-server-nameserver`) must be
     // dialed from a loopback-bound socket, not the wildcard the factory
@@ -2899,7 +2935,7 @@ async fn udp_exchange(
         };
         UdpSocket::bind(local).await?
     } else {
-        factory().bind_udp_for_peer(addr.ip()).await?
+        factory.bind_udp_for_peer(addr.ip()).await?
     };
     sock.connect(addr).await?;
     sock.send(wire).await?;
@@ -2916,7 +2952,7 @@ async fn udp_exchange(
             // RFC 7766 §0: retry a truncated UDP answer over TCP with a
             // one-off connection (the truncation fallback is intentionally
             // not pooled).
-            let mut stream = factory().connect_tcp(addr).await?;
+            let mut stream = factory.connect_tcp(addr).await?;
             return tcp_message_exchange(&mut stream, wire, expected).await;
         }
         return Ok(response);
@@ -2937,7 +2973,7 @@ async fn exchange_system(
     deadline: Option<tokio::time::Instant>,
     timeout: Duration,
 ) -> Result<Message, ClientError> {
-    use futures::stream::{FuturesUnordered, StreamExt};
+    use futures::stream::FuturesUnordered;
 
     match servers {
         [] => return Err(no_system_dns_servers()),
@@ -2945,10 +2981,26 @@ async fn exchange_system(
         _ => {}
     }
 
-    let mut pending: FuturesUnordered<_> = servers
+    let pending: FuturesUnordered<_> = servers
         .iter()
         .map(|&addr| udp_exchange(addr, wire, expected))
         .collect();
+    return race_system_exchanges(pending, deadline, timeout).await;
+}
+
+/// Shared body of the multi-system-server race, split from socket creation
+/// so the expiry/error-selection contract can be exercised with
+/// deterministic simulated transport failures.
+async fn race_system_exchanges<F>(
+    mut pending: futures::stream::FuturesUnordered<F>,
+    deadline: Option<tokio::time::Instant>,
+    timeout: Duration,
+) -> Result<Message, ClientError>
+where
+    F: std::future::Future<Output = Result<Message, ClientError>>,
+{
+    use futures::stream::StreamExt;
+
     let expiry = match deadline {
         Some(deadline) => futures::future::Either::Left(tokio::time::sleep_until(deadline)),
         None => futures::future::Either::Right(std::future::pending::<()>()),
@@ -2980,7 +3032,12 @@ async fn exchange_system(
                         }
                     }
                     Ok(reply) => return Ok(reply),
-                    Err(error) => last_error = Some(error),
+                    // An errno-backed local failure (for example EMFILE
+                    // opening one sibling socket) outranks later context-
+                    // only transport errors. It is the signal the caller's
+                    // local-resource classifier needs (#682); preserving
+                    // only the last error would erase it.
+                    Err(error) => last_error = prefer_errno(last_error, Some(error)),
                 }
             }
             _ = &mut expiry => {
@@ -2989,6 +3046,15 @@ async fn exchange_system(
                 // still parked in `recv`.
                 if let Some(reply) = error_reply {
                     return Ok(reply);
+                }
+                // Expiry must not demote a concrete local errno to the
+                // blackholed sibling's timeout: callers use the errno to
+                // distinguish local resource exhaustion from a failed
+                // upstream/proxy member.
+                if let Some(error) = last_error {
+                    if error.is_errno_backed() {
+                        return Err(error);
+                    }
                 }
                 return Err(ClientError::Timeout(timeout));
             }
@@ -4151,6 +4217,29 @@ mod tests {
             reply.additionals.len(),
             1,
             "the retained error reply must keep the upstream sections"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_race_expiry_preserves_simulated_errno() {
+        use futures::stream::FuturesUnordered;
+
+        type Exchange = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Message, ClientError>> + Send>,
+        >;
+        let timeout = Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let blackhole: Exchange = Box::pin(std::future::pending());
+        let errno: Exchange =
+            Box::pin(async { Err(ClientError::Io(io::Error::from_raw_os_error(EMFILE))) });
+        let pending: FuturesUnordered<_> = [blackhole, errno].into_iter().collect();
+
+        let err = race_system_exchanges(pending, Some(deadline), timeout)
+            .await
+            .expect_err("no server produced a DNS answer");
+        assert!(
+            err.is_errno_backed(),
+            "expiry must preserve the errno-bearing sibling failure, got {err:?}"
         );
     }
 

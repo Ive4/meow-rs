@@ -25,9 +25,6 @@ pub use task_scope::ListenerTasks;
 ))]
 mod tcp_posture;
 
-#[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
-mod pem;
-
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Process-wide monotonic timestamp in milliseconds. Used by UDP flow tables
@@ -66,6 +63,8 @@ mod socks5_udp;
 pub mod tproxy;
 #[cfg(feature = "listener-tun")]
 pub mod tun;
+#[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
+pub(crate) mod udp_assoc;
 #[cfg(any(feature = "listener-socks5", feature = "listener-tun"))]
 mod udp_route;
 #[cfg(feature = "listener-vless")]

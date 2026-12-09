@@ -217,6 +217,10 @@ impl ProxyPacketConn for CountedPacketConn {
     fn local_udp_reply_source(&self, requested: SocketAddr) -> Option<SocketAddr> {
         self.conn.local_udp_reply_source(requested)
     }
+
+    fn udp_target_is_delegated(&self) -> bool {
+        self.conn.udp_target_is_delegated()
+    }
 }
 
 impl Drop for CountedPacketConn {
@@ -308,7 +312,7 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &mut Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        self.dial_udp_with_retry(proxy, metadata, &self.resolver(), None, None)
+        self.dial_udp_with_retry(proxy, metadata, None, &self.resolver(), None, None)
             .await
     }
 
@@ -333,28 +337,58 @@ impl TunnelInner {
         resolver: &Resolver,
         diagnostics: &UdpDiagnostics,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_with_observed_retry_and_host(target, metadata, None, resolver, diagnostics)
+            .await
+    }
+
+    /// Dial and retry while preserving an overridden display host for connection
+    /// accounting when a static `hosts:` entry stripped `metadata.host` for the
+    /// terminal wire dial.
+    pub async fn dial_udp_with_observed_retry_and_host(
+        &self,
+        target: &ResolvedTarget,
+        metadata: &mut Metadata,
+        display_host: Option<smol_str::SmolStr>,
+        resolver: &Resolver,
+        diagnostics: &UdpDiagnostics,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let tracking = (!self.stats.is_headless()).then_some(target);
         let notes = tracking.and(diagnostics.0.clone());
-        self.dial_udp_with_retry(target.adapter.as_ref(), metadata, resolver, tracking, notes)
-            .await
+        self.dial_udp_with_retry(
+            target.adapter.as_ref(),
+            metadata,
+            display_host,
+            resolver,
+            tracking,
+            notes,
+        )
+        .await
     }
 
     async fn dial_udp_with_retry(
         &self,
         proxy: &dyn ProxyAdapter,
         metadata: &mut Metadata,
+        display_host: Option<smol_str::SmolStr>,
         resolver: &Resolver,
         tracking: Option<&ResolvedTarget>,
         notes: Option<ConnNotes>,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         if metadata.domain_udp_target().is_none() {
             return self
-                .dial_udp_counted(proxy, metadata, tracking, notes, false)
+                .dial_udp_counted(proxy, metadata, display_host, tracking, notes, false)
                 .await;
         }
         let mut lease = meow_proxy::group::UdpSelectionLease::default();
         match lease
-            .dial(self.dial_udp_counted(proxy, metadata, tracking, notes.clone(), true))
+            .dial(self.dial_udp_counted(
+                proxy,
+                metadata,
+                display_host.clone(),
+                tracking,
+                notes.clone(),
+                true,
+            ))
             .await
         {
             Err(err) if err.is_capability_error() => {
@@ -377,7 +411,7 @@ impl TunnelInner {
                     return Err(error);
                 }
                 lease
-                    .dial(self.dial_udp_counted(proxy, metadata, tracking, notes, false))
+                    .dial(self.dial_udp_counted(proxy, metadata, display_host, tracking, notes, false))
                     .await
             }
             result => result,
@@ -395,7 +429,7 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        self.dial_udp_counted(proxy, metadata, None, None, false)
+        self.dial_udp_counted(proxy, metadata, None, None, None, false)
             .await
     }
 
@@ -419,7 +453,14 @@ impl TunnelInner {
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         let tracking = (!self.stats.is_headless()).then_some(target);
         let notes = tracking.and(diagnostics.0.clone());
-        self.dial_udp_counted(target.adapter.as_ref(), metadata, tracking, notes, false)
+        self.dial_udp_counted(
+            target.adapter.as_ref(),
+            metadata,
+            None,
+            tracking,
+            notes,
+            false,
+        )
             .await
     }
 
@@ -427,6 +468,7 @@ impl TunnelInner {
         &self,
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
+        display_host: Option<smol_str::SmolStr>,
         tracking: Option<&ResolvedTarget>,
         notes: Option<ConnNotes>,
         retry_capability_error: bool,
@@ -444,8 +486,14 @@ impl TunnelInner {
                 .zip(start)
                 .zip(chain)
                 .map(|((target, start), chain)| {
+                    let mut pure = metadata.pure();
+                    if pure.host.is_empty() {
+                        if let Some(host) = &display_host {
+                            pure.host = host.clone();
+                        }
+                    }
                     ConnectionInfo::new(
-                        metadata.pure(),
+                        pure,
                         target.rule_name.clone(),
                         target.rule_payload.clone(),
                         chain,
