@@ -1,0 +1,4 @@
+interface:
+  display_name: "ohmyrust"
+  short_description: "Right Rust tools, build caches, lints, crates, and migration workflows for AI agents."
+  default_prompt: "Audit this Rust project with ohmyrust doctor and configure the right build cache, fast iteration loop, Clippy lints, and crate stack."
