@@ -251,13 +251,51 @@ pub struct GroupFilter {
     filter: Option<fancy_regex::Regex>,
     exclude_filter: Option<fancy_regex::Regex>,
     exclude_type: Vec<String>,
+    wildcard_patterns: Vec<String>,
     source_name_prefix: String,
+}
+
+/// Glob wildcard matcher supporting `*` (0 or more chars) and `?` (single char).
+pub(crate) fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 impl GroupFilter {
     /// Compile the filter fields of a raw proxy-group. Returns `Ok(None)`
     /// when the group declares no filtering at all.
     pub fn from_raw_group(raw: &crate::raw::RawProxyGroup) -> Result<Option<Self>, String> {
+        Self::from_raw_group_with_wildcards(raw, Vec::new())
+    }
+
+    pub fn from_raw_group_with_wildcards(
+        raw: &crate::raw::RawProxyGroup,
+        wildcard_patterns: Vec<String>,
+    ) -> Result<Option<Self>, String> {
         let filter = compile_opt_regex(
             &raw.filter.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
             "filter",
@@ -270,22 +308,35 @@ impl GroupFilter {
             "exclude-filter",
         )?;
         let exclude_type = split_exclude_types(raw.exclude_type.as_deref());
-        if filter.is_none() && exclude_filter.is_none() && exclude_type.is_empty() {
+        if filter.is_none()
+            && exclude_filter.is_none()
+            && exclude_type.is_empty()
+            && wildcard_patterns.is_empty()
+        {
             return Ok(None);
         }
         Ok(Some(Self {
             filter,
             exclude_filter,
             exclude_type,
+            wildcard_patterns,
             source_name_prefix: raw.source_name_prefix.clone().unwrap_or_default(),
         }))
     }
 
-    fn keep(&self, proxy: &dyn Proxy) -> bool {
+    pub(crate) fn keep(&self, proxy: &dyn Proxy) -> bool {
         let name = proxy
             .name()
             .strip_prefix(&self.source_name_prefix)
             .unwrap_or(proxy.name());
+        if !self.wildcard_patterns.is_empty()
+            && !self
+                .wildcard_patterns
+                .iter()
+                .any(|pat| wildcard_matches(pat, name))
+        {
+            return false;
+        }
         if let Some(re) = &self.filter {
             if !regex_matches(re, name) {
                 return false;

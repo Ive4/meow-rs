@@ -148,12 +148,78 @@ fn parse_proxy_group_inner(
         );
     }
     let mut proxies: Vec<Arc<dyn Proxy>> = Vec::new();
+    let mut seen_static: std::collections::HashSet<SmolStr> = std::collections::HashSet::new();
+    let mut wildcard_patterns: Vec<String> = Vec::new();
+    let wildcard_exclude_filter = config
+        .exclude_filter
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(fancy_regex::Regex::new)
+        .transpose()
+        .map_err(|err| format!("group '{}': exclude-filter regex error: {err}", config.name))?;
+    let wildcard_exclude_types: Vec<String> = config
+        .exclude_type
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|s| s.split('|'))
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_providers = config.include_all.unwrap_or(false)
+        || config.include_all_providers.unwrap_or(false)
+        || config.use_providers.as_ref().is_some_and(|u| !u.is_empty());
 
     let proxy_names = config.proxies.as_deref().unwrap_or(&[]);
     for name in proxy_names {
         match existing_proxies.get(name.as_str()) {
-            Some(proxy) if static_filter.keep_explicit(name) => proxies.push(Arc::clone(proxy)),
+            Some(proxy) if static_filter.keep_explicit(name) => {
+                seen_static.insert(SmolStr::from(proxy.name()));
+                proxies.push(Arc::clone(proxy));
+            }
             Some(_) => {}
+            None if name.contains('*') || name.contains('?') => {
+                // Wildcard pattern (literal-first miss): expand against static
+                // leaf proxies (excluding built-ins, groups, and self),
+                // preserving pattern order and deduplicating.
+                wildcard_patterns.push(name.clone());
+                let mut matched_any = false;
+                for leaf in include_all_proxies {
+                    let leaf_name = leaf.name();
+                    if leaf_name == config.name {
+                        continue;
+                    }
+                    if !crate::proxy_provider::wildcard_matches(name, leaf_name) {
+                        continue;
+                    }
+                    if wildcard_exclude_filter
+                        .as_ref()
+                        .is_some_and(|re| re.is_match(leaf_name).unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    if wildcard_exclude_types.iter().any(|t| {
+                        t.eq_ignore_ascii_case(&leaf.adapter_type().to_string())
+                            || (leaf.adapter_type() == meow_common::AdapterType::Shadowsocks
+                                && t.eq_ignore_ascii_case("ss"))
+                            || (leaf.adapter_type() == meow_common::AdapterType::ShadowsocksR
+                                && t.eq_ignore_ascii_case("ssr"))
+                    }) {
+                        continue;
+                    }
+                    matched_any = true;
+                    if seen_static.insert(SmolStr::from(leaf_name)) {
+                        proxies.push(Arc::clone(leaf));
+                    }
+                }
+                if !matched_any && !has_providers {
+                    tracing::warn!(
+                        "Wildcard '{}' matched 0 proxies for group '{}'",
+                        name,
+                        config.name
+                    );
+                }
+            }
             None if strict => {
                 return Err(format!(
                     "group '{}' references unknown proxy '{}'",
@@ -178,11 +244,12 @@ fn parse_proxy_group_inner(
         proxies.append(&mut expanded);
     }
 
-    // Group-level filter/exclude-filter/exclude-type (issue #358): applies to
-    // provider-sourced members only, mirroring mihomo (static `proxies:`
-    // members bypass it — upstream never filters compatible providers).
-    let group_filter = crate::proxy_provider::GroupFilter::from_raw_group(config)
-        .map_err(|e| format!("group '{}': {e}", config.name))?;
+    // Group-level filter/exclude-filter/exclude-type (issue #358) plus any
+    // wildcard entries from `proxies:` so provider refreshes dynamically match
+    // them too.
+    let group_filter =
+        crate::proxy_provider::GroupFilter::from_raw_group_with_wildcards(config, wildcard_patterns)
+            .map_err(|e| format!("group '{}': {e}", config.name))?;
     let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
         Some(f) => p.derived_slot(f),
         None => Arc::clone(&p.slot),
@@ -304,21 +371,36 @@ fn parse_proxy_group_inner(
         }
         "url-test" => {
             let tolerance = config.tolerance.unwrap_or(150);
-            let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
-                .with_runtime_options(
-                    config
-                        .url
-                        .clone()
-                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
-                    config.expected_status.clone().unwrap_or_default(),
-                    selector_store.cloned(),
-                )
-                .with_app_route_source_options(app_route_source_options)
-                .with_display(group_display(config));
+            let mut group =
+                UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
+                    .with_runtime_options(
+                        config
+                            .url
+                            .clone()
+                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                        config.expected_status.clone().unwrap_or_default(),
+                        selector_store.cloned(),
+                    )
+                    .with_app_route_source_options(app_route_source_options)
+                    .with_display(group_display(config));
+            if config.dial_failover.is_some()
+                || config.hedge_dial.is_some()
+                || config.hedge_delay_ms.is_some()
+            {
+                let dial_failover = config.dial_failover.unwrap_or(true);
+                let hedge_dial = config.hedge_dial.unwrap_or(false);
+                group = group.with_resilience(meow_proxy::DialResilienceOptions {
+                    circuit_breaker: dial_failover || hedge_dial,
+                    dial_failover,
+                    hedge_dial,
+                    hedge_delay_ms: config.hedge_delay_ms,
+                    max_attempts: if dial_failover || hedge_dial { 2 } else { 1 },
+                });
+            }
             Ok(Arc::new(group))
         }
         "fallback" => {
-            let group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
+            let mut group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
                 .with_runtime_options(
                     config
                         .url
@@ -329,6 +411,51 @@ fn parse_proxy_group_inner(
                 )
                 .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config));
+            if config.dial_failover.is_some()
+                || config.hedge_dial.is_some()
+                || config.hedge_delay_ms.is_some()
+            {
+                let dial_failover = config.dial_failover.unwrap_or(true);
+                let hedge_dial = config.hedge_dial.unwrap_or(false);
+                group = group.with_resilience(meow_proxy::DialResilienceOptions {
+                    circuit_breaker: dial_failover || hedge_dial,
+                    dial_failover,
+                    hedge_dial,
+                    hedge_delay_ms: config.hedge_delay_ms,
+                    max_attempts: if dial_failover || hedge_dial { 2 } else { 1 },
+                });
+            }
+            Ok(Arc::new(group))
+        }
+        "auto" => {
+            let dial_failover = config.dial_failover.unwrap_or(true);
+            let hedge_dial = config.hedge_dial.unwrap_or(true);
+            let options = meow_proxy::AutoGroupOptions {
+                tolerance_ms: config.tolerance.unwrap_or(50),
+                min_stay: std::time::Duration::from_secs(config.min_stay.unwrap_or(60)),
+                promotion_streak: config.promotion_streak.unwrap_or(2).max(1),
+                resilience: meow_proxy::DialResilienceOptions {
+                    circuit_breaker: true,
+                    dial_failover,
+                    hedge_dial,
+                    hedge_delay_ms: config.hedge_delay_ms,
+                    max_attempts: if dial_failover || hedge_dial { 3 } else { 1 },
+                },
+                slow_throughput_kbps: config.slow_throughput_kbps.unwrap_or(200.0),
+                ..meow_proxy::AutoGroupOptions::default()
+            };
+            let group =
+                meow_proxy::AutoGroup::new_with_providers(&config.name, proxies, slots, options)
+                    .with_runtime_options(
+                        config
+                            .url
+                            .clone()
+                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                        config.expected_status.clone().unwrap_or_default(),
+                        selector_store.cloned(),
+                    )
+                    .with_app_route_source_options(app_route_source_options)
+                    .with_display(group_display(config));
             Ok(Arc::new(group))
         }
         "load-balance" => {
@@ -698,5 +825,169 @@ fn group_display(config: &crate::raw::RawProxyGroup) -> GroupDisplay {
     GroupDisplay {
         hidden: config.hidden.unwrap_or(false),
         icon: config.icon.as_deref().unwrap_or_default().into(),
+    }
+}
+
+#[cfg(test)]
+mod wildcard_and_auto_tests {
+    use super::*;
+    use meow_proxy::direct::DirectAdapter;
+
+    struct TestLeaf {
+        name: String,
+        health: meow_common::ProxyHealth,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for TestLeaf {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Http
+        }
+        fn addr(&self) -> &str {
+            "127.0.0.1:8080"
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+        async fn dial_tcp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            Err(meow_common::MeowError::Proxy("test".into()))
+        }
+        async fn dial_udp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::UdpNotSupported)
+        }
+    }
+
+    impl Proxy for TestLeaf {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            self.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            self.health.last_delay()
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            self.last_delay()
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            self.health.delay_history()
+        }
+    }
+
+    fn leaf(name: &str) -> Arc<dyn Proxy> {
+        Arc::new(TestLeaf {
+            name: name.to_string(),
+            health: meow_common::ProxyHealth::new(),
+        })
+    }
+
+    fn base_group(name: &str, group_type: &str, proxies: Vec<&str>) -> crate::raw::RawProxyGroup {
+        crate::raw::RawProxyGroup {
+            name: name.to_string(),
+            group_type: group_type.to_string(),
+            proxies: Some(proxies.into_iter().map(String::from).collect()),
+            url: None,
+            interval: None,
+            timeout: None,
+            tolerance: None,
+            expected_status: None,
+            strategy: None,
+            lazy: None,
+            use_providers: None,
+            filter: None,
+            exclude_filter: None,
+            exclude_type: None,
+            include_all: None,
+            include_all_proxies: None,
+            include_all_providers: None,
+            source_name_prefix: None,
+            disable_udp: None,
+            node_name_contains: None,
+            app_route_source_ids: None,
+            empty_fallback: None,
+            hidden: None,
+            icon: None,
+            health_policy: None,
+            min_stay: None,
+            promotion_streak: None,
+            dial_failover: None,
+            hedge_dial: None,
+            hedge_delay_ms: None,
+            slow_throughput_kbps: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn wildcard_preserves_tier_order_deduplicates_and_excludes_builtins() {
+        let direct: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
+        let leaves = vec![
+            leaf("HK-01"),
+            leaf("HK-IEPL-01"),
+            leaf("HK-IEPL-02"),
+            leaf("SG-1"),
+            leaf("SG-10"),
+        ];
+        let mut existing: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        existing.insert(SmolStr::new("DIRECT"), Arc::clone(&direct));
+        for p in &leaves {
+            existing.insert(SmolStr::from(p.name()), Arc::clone(p));
+        }
+
+        let cfg = base_group(
+            "Auto-Tiered",
+            "auto",
+            vec!["HK-IEPL-*", "HK-*", "SG-?", "DIRECT"],
+        );
+        assert!(cfg.checks_members());
+        let group =
+            parse_proxy_group(&cfg, &existing, &leaves, &HashMap::new()).expect("group builds");
+        assert_eq!(group.adapter_type(), meow_common::AdapterType::Auto);
+        assert_eq!(
+            group.members().unwrap(),
+            vec!["HK-IEPL-01", "HK-IEPL-02", "HK-01", "SG-1", "DIRECT"]
+        );
+    }
+
+    #[test]
+    fn wildcard_prefers_exact_literal_match_over_glob_expansion() {
+        let leaves = vec![leaf("HK *2.0x"), leaf("HK 1.0x"), leaf("HK-01")];
+        let mut existing: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        for p in &leaves {
+            existing.insert(SmolStr::from(p.name()), Arc::clone(p));
+        }
+
+        let cfg = base_group("Literal", "fallback", vec!["HK *2.0x"]);
+        let group =
+            parse_proxy_group(&cfg, &existing, &leaves, &HashMap::new()).expect("group builds");
+        assert_eq!(group.members().unwrap(), vec!["HK *2.0x"]);
+    }
+
+    #[test]
+    fn wildcard_respects_exclude_filter() {
+        let leaves = vec![leaf("HK-01"), leaf("HK-Expired"), leaf("HK-02")];
+        let mut existing: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        for p in &leaves {
+            existing.insert(SmolStr::from(p.name()), Arc::clone(p));
+        }
+
+        let mut cfg = base_group("Filtered", "auto", vec!["HK-*"]);
+        cfg.exclude_filter = Some("Expired".to_string());
+        let group =
+            parse_proxy_group(&cfg, &existing, &leaves, &HashMap::new()).expect("group builds");
+        assert_eq!(group.members().unwrap(), vec!["HK-01", "HK-02"]);
     }
 }

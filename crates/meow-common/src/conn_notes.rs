@@ -220,6 +220,7 @@ impl ConnNotes {
             AdapterType::Selector
                 | AdapterType::Fallback
                 | AdapterType::UrlTest
+                | AdapterType::Auto
                 | AdapterType::LoadBalance
                 | AdapterType::AppRoute
                 | AdapterType::Relay

@@ -35,6 +35,7 @@ fn selectable(kind: AdapterType) -> bool {
         kind,
         AdapterType::Selector
             | AdapterType::UrlTest
+            | AdapterType::Auto
             | AdapterType::Fallback
             | AdapterType::LoadBalance
     )
@@ -652,8 +653,11 @@ impl<'a> Search<'a> {
             preferred = Some(preferred.unwrap_or(0));
         }
         // Carrier strategies keep their own destination-based choice.
-        let fixed_transit =
-            !exit && matches!(kind, AdapterType::LoadBalance | AdapterType::UrlTest);
+        let fixed_transit = !exit
+            && matches!(
+                kind,
+                AdapterType::LoadBalance | AdapterType::UrlTest | AdapterType::Auto
+            );
         let mut member_path = |search: &mut Self, mut path: Path| {
             path.groups.push(Arc::clone(&group));
             if fixed_transit {
@@ -684,7 +688,7 @@ impl<'a> Search<'a> {
                         .unwrap_or(0);
                     candidates.into_iter().nth(position)
                 }
-                AdapterType::UrlTest => {
+                AdapterType::UrlTest | AdapterType::Auto => {
                     candidates.min_by_key(|pick| pick.delay.unwrap_or(u16::MAX))
                 }
                 _ => candidates.take(1).next(),

@@ -1347,10 +1347,12 @@ impl ProxyConn for FrontHopConn {
 }
 
 pub mod app_route;
+pub mod auto;
 pub mod dialer_proxy;
 pub mod fallback;
 pub mod lb_health;
 pub mod load_balance;
+pub mod quality;
 pub mod relay;
 pub mod selector;
 pub mod selector_store;

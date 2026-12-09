@@ -1,3 +1,7 @@
+use super::quality::{
+    dial_tcp_with_resilience, is_exempt_member, DialResilienceOptions, MemberQualityStore,
+    QualityPolicy,
+};
 use super::selector_store::SelectorWriter;
 use super::{commit_verified_pin, DialFailureTracker, LockedMembers, UsageTracker};
 use async_trait::async_trait;
@@ -35,6 +39,8 @@ pub struct UrlTestGroup {
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    quality: Arc<MemberQualityStore>,
+    resilience: DialResilienceOptions,
 }
 
 impl UrlTestGroup {
@@ -55,6 +61,8 @@ impl UrlTestGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            quality: Arc::new(MemberQualityStore::new(QualityPolicy::default())),
+            resilience: DialResilienceOptions::default(),
         }
     }
 
@@ -80,6 +88,8 @@ impl UrlTestGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            quality: Arc::new(MemberQualityStore::new(QualityPolicy::default())),
+            resilience: DialResilienceOptions::default(),
         }
     }
 
@@ -112,6 +122,12 @@ impl UrlTestGroup {
     #[must_use]
     pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
         self.app_route_source_options = options;
+        self
+    }
+
+    #[must_use]
+    pub fn with_resilience(mut self, options: DialResilienceOptions) -> Self {
+        self.resilience = options;
         self
     }
 
@@ -219,7 +235,7 @@ impl UrlTestGroup {
                 if first_any.is_none() {
                     first_any = Some(Arc::clone(p));
                 }
-                if p.alive() {
+                if p.alive() && (!self.resilience.circuit_breaker || self.quality.is_available(p.name())) {
                     let d = p.last_delay();
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {
@@ -420,8 +436,64 @@ impl ProxyAdapter for UrlTestGroup {
         if let Some(target) = &front_hop {
             super::note_front_hop_member(&self.chain_health, target, &proxy);
         }
+        // Preserve single-candidate path for front-hop chains, explicit pins,
+        // or when dial resilience is disabled.
+        let use_resilience = front_hop.is_none()
+            && self.fixed_proxy_if_alive().is_none()
+            && (self.resilience.dial_failover || self.resilience.hedge_dial)
+            && self.resilience.max_attempts > 1;
+        if use_resilience {
+            let mut candidates = vec![Arc::clone(&proxy)];
+            let mut backups: Vec<Arc<dyn Proxy>> = self
+                .member_proxy_list()
+                .into_iter()
+                .filter(|p| {
+                    p.name() != proxy.name() && p.alive() && self.quality.is_available(p.name())
+                })
+                .collect();
+            backups.sort_by_key(|p| match p.last_delay() {
+                0 => u16::MAX,
+                d => d,
+            });
+            for b in backups.into_iter().take(self.resilience.max_attempts - 1) {
+                candidates.push(b);
+            }
+            if candidates.len() > 1 {
+                let res =
+                    dial_tcp_with_resilience(&candidates, metadata, &self.quality, self.resilience)
+                        .await;
+                return match res {
+                    Ok((winner, conn)) => {
+                        self.dial_failures.on_success();
+                        if winner.name() != proxy.name() {
+                            *self.fastest.write() = Some(SmolStr::from(winner.name()));
+                        }
+                        Ok(conn)
+                    }
+                    Err(err) => {
+                        super::record_dial_failure(
+                            &self.name,
+                            &self.dial_failures,
+                            &proxy,
+                            &err,
+                            None,
+                        );
+                        Err(err)
+                    }
+                };
+            }
+        }
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
+        let res = attempt.run(proxy.dial_tcp(metadata)).await;
+        if !is_exempt_member(&proxy) {
+            match &res {
+                Ok(_) => self.quality.record_dial_success(proxy.name()),
+                Err(err) => {
+                    self.quality.record_dial_failure(proxy.name(), err);
+                }
+            }
+        }
+        let conn = res?;
         Ok(match front_hop {
             Some(target) => {
                 super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
@@ -536,6 +608,10 @@ impl Proxy for UrlTestGroup {
 
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
+    }
+
+    fn on_probe_result(&self, member: &str, delay_ms: u16) {
+        self.quality.record_probe_result(member, delay_ms);
     }
 }
 

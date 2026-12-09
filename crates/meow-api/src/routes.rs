@@ -819,6 +819,33 @@ async fn version() -> Json<VersionResponse> {
 }
 
 #[derive(Serialize)]
+struct AutoMemberQualityInfo {
+    #[serde(rename = "circuitState")]
+    circuit_state: &'static str,
+    #[serde(rename = "effectiveCostMs", skip_serializing_if = "Option::is_none")]
+    effective_cost_ms: Option<f64>,
+    #[serde(rename = "rttEwmaMs", skip_serializing_if = "Option::is_none")]
+    rtt_ewma_ms: Option<f64>,
+    #[serde(rename = "jitterMs")]
+    jitter_ms: f64,
+    #[serde(rename = "ttfbEwmaMs", skip_serializing_if = "Option::is_none")]
+    ttfb_ewma_ms: Option<f64>,
+    #[serde(rename = "failRate")]
+    fail_rate: f64,
+    #[serde(rename = "throughputKbps", skip_serializing_if = "Option::is_none")]
+    throughput_kbps: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct AutoQualityInfo {
+    #[serde(rename = "lastSwitchReason", skip_serializing_if = "Option::is_none")]
+    last_switch_reason: Option<&'static str>,
+    #[serde(rename = "lastSwitchAt", skip_serializing_if = "Option::is_none")]
+    last_switch_at: Option<u64>,
+    members: std::collections::BTreeMap<String, AutoMemberQualityInfo>,
+}
+
+#[derive(Serialize)]
 struct ProxyInfo {
     name: String,
     #[serde(rename = "type")]
@@ -854,6 +881,9 @@ struct ProxyInfo {
     /// Group-only: the group's `icon:` key, `""` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+    /// `type: auto` diagnostic quality snapshot; omitted for all other adapters.
+    #[serde(rename = "autoQuality", skip_serializing_if = "Option::is_none")]
+    auto_quality: Option<AutoQualityInfo>,
 }
 
 impl ProxyInfo {
@@ -875,6 +905,40 @@ impl ProxyInfo {
             "building ProxyInfo",
         );
         let delay = Some(proxy.last_delay()).filter(|&d| d > 0);
+        let auto_quality = proxy
+            .as_any()
+            .and_then(|any| any.downcast_ref::<meow_proxy::AutoGroup>())
+            .map(|auto| {
+                let diag = auto.diagnostics();
+                let last_switch_at = diag.last_switch_at.and_then(|ts| {
+                    ts.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs())
+                });
+                let members = diag
+                    .members
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (
+                            k,
+                            AutoMemberQualityInfo {
+                                circuit_state: v.circuit_state.as_str(),
+                                effective_cost_ms: v.effective_cost_ms,
+                                rtt_ewma_ms: v.rtt_ewma_ms,
+                                jitter_ms: v.jitter_ms,
+                                ttfb_ewma_ms: v.ttfb_ewma_ms,
+                                fail_rate: v.fail_rate,
+                                throughput_kbps: v.throughput_kbps,
+                            },
+                        )
+                    })
+                    .collect();
+                AutoQualityInfo {
+                    last_switch_reason: diag.last_switch_reason,
+                    last_switch_at,
+                    members,
+                }
+            });
         Self {
             name: proxy.name().to_string(),
             proxy_type: proxy.adapter_type().to_string(),
@@ -892,6 +956,7 @@ impl ProxyInfo {
             provider_name: provider.to_string(),
             hidden: display.as_ref().map(|d| d.hidden),
             icon: display.map(|d| d.icon.into_string()),
+            auto_quality,
         }
     }
 }

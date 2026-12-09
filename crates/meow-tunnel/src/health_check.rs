@@ -223,6 +223,7 @@ async fn run_health_check_loop(inner_weak: Weak<TunnelInner>, spec: HealthCheckS
         .await
         {
             total_count += 1;
+            group.on_probe_result(&member.name, member.delay);
             if member.delay > 0 {
                 alive_count += 1;
             } else {
@@ -232,6 +233,7 @@ async fn run_health_check_loop(inner_weak: Weak<TunnelInner>, spec: HealthCheckS
                 );
             }
         }
+        group.on_probe_sweep_complete();
 
         // Record the generation only now that a probe round actually ran
         // (and only the pre-probe snapshot: any use that arrived *during*

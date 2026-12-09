@@ -1,3 +1,7 @@
+use super::quality::{
+    dial_tcp_with_resilience, is_exempt_member, DialResilienceOptions, MemberQualityStore,
+    QualityPolicy,
+};
 use super::selector_store::SelectorWriter;
 use super::{commit_verified_pin, DialFailureTracker, LockedMembers, UsageTracker};
 use async_trait::async_trait;
@@ -29,6 +33,8 @@ pub struct FallbackGroup {
     usage: UsageTracker,
     dial_failures: DialFailureTracker,
     chain_health: Arc<ChainHealth>,
+    quality: Arc<MemberQualityStore>,
+    resilience: DialResilienceOptions,
 }
 
 impl FallbackGroup {
@@ -47,6 +53,8 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            quality: Arc::new(MemberQualityStore::new(QualityPolicy::default())),
+            resilience: DialResilienceOptions::default(),
         }
     }
 
@@ -69,6 +77,8 @@ impl FallbackGroup {
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::new(ChainHealth::tracking_carriers()),
+            quality: Arc::new(MemberQualityStore::new(QualityPolicy::default())),
+            resilience: DialResilienceOptions::default(),
         }
     }
 
@@ -101,6 +111,12 @@ impl FallbackGroup {
     #[must_use]
     pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
         self.app_route_source_options = options;
+        self
+    }
+
+    #[must_use]
+    pub fn with_resilience(mut self, options: DialResilienceOptions) -> Self {
+        self.resilience = options;
         self
     }
 
@@ -196,7 +212,7 @@ impl FallbackGroup {
             if fallback.is_none() {
                 fallback = Some(Arc::clone(p));
             }
-            if p.alive() {
+            if p.alive() && (!self.resilience.circuit_breaker || self.quality.is_available(p.name())) {
                 return Some(Arc::clone(p));
             }
         }
@@ -206,7 +222,7 @@ impl FallbackGroup {
                 if fallback.is_none() {
                     fallback = Some(Arc::clone(p));
                 }
-                if p.alive() {
+                if p.alive() && (!self.resilience.circuit_breaker || self.quality.is_available(p.name())) {
                     return Some(Arc::clone(p));
                 }
             }
@@ -310,8 +326,57 @@ impl ProxyAdapter for FallbackGroup {
         if let Some(target) = &front_hop {
             super::note_front_hop_member(&self.chain_health, target, &proxy);
         }
+        let has_pin = self
+            .effective_fixed()
+            .and_then(|(name, _)| self.find_member(&name))
+            .is_some_and(|p| p.alive_for_url(&self.test_url));
+        let use_resilience = front_hop.is_none()
+            && !has_pin
+            && (self.resilience.dial_failover || self.resilience.hedge_dial)
+            && self.resilience.max_attempts > 1;
+        if use_resilience {
+            let mut candidates = vec![Arc::clone(&proxy)];
+            for p in self.member_proxy_list() {
+                if candidates.len() >= self.resilience.max_attempts {
+                    break;
+                }
+                if p.name() != proxy.name() && p.alive() && self.quality.is_available(p.name()) {
+                    candidates.push(p);
+                }
+            }
+            if candidates.len() > 1 {
+                let res =
+                    dial_tcp_with_resilience(&candidates, metadata, &self.quality, self.resilience)
+                        .await;
+                return match res {
+                    Ok((_winner, conn)) => {
+                        self.dial_failures.on_success();
+                        Ok(conn)
+                    }
+                    Err(err) => {
+                        super::record_dial_failure(
+                            &self.name,
+                            &self.dial_failures,
+                            &proxy,
+                            &err,
+                            None,
+                        );
+                        Err(err)
+                    }
+                };
+            }
+        }
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
-        let conn = attempt.run(proxy.dial_tcp(metadata)).await?;
+        let res = attempt.run(proxy.dial_tcp(metadata)).await;
+        if !is_exempt_member(&proxy) {
+            match &res {
+                Ok(_) => self.quality.record_dial_success(proxy.name()),
+                Err(err) => {
+                    self.quality.record_dial_failure(proxy.name(), err);
+                }
+            }
+        }
+        let conn = res?;
         Ok(match front_hop {
             Some(target) => {
                 super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
@@ -424,6 +489,10 @@ impl Proxy for FallbackGroup {
 
     fn chain_health(&self) -> Option<&Arc<ChainHealth>> {
         Some(&self.chain_health)
+    }
+
+    fn on_probe_result(&self, member: &str, delay_ms: u16) {
+        self.quality.record_probe_result(member, delay_ms);
     }
 }
 

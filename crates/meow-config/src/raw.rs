@@ -1925,6 +1925,24 @@ pub struct RawProxyGroup {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_policy: Option<RawLoadBalanceHealthPolicy>,
+    /// Minimum stay cooldown in seconds after a proactive switch (`type: auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stay: Option<u64>,
+    /// Consecutive winning evaluations required to promote a challenger (`type: auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_streak: Option<u32>,
+    /// Sequential dial failover on retryable TCP dial errors (`auto` / `url-test` / `fallback`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial_failover: Option<bool>,
+    /// Staggered concurrent dial when the primary stalls (`auto` default `true`, others `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hedge_dial: Option<bool>,
+    /// Optional fixed stagger delay in milliseconds before launching the hedged dial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hedge_delay_ms: Option<u64>,
+    /// Throughput threshold in KiB/s below which large flows incur a slow-node penalty (`type: auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_throughput_kbps: Option<f64>,
     /// Keys no field above models land here — `validation` warns on them
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]
@@ -1935,7 +1953,7 @@ impl RawProxyGroup {
     pub fn checks_members(&self) -> bool {
         matches!(
             self.group_type.as_str(),
-            "fallback" | "url-test" | "load-balance" | "app-route"
+            "fallback" | "url-test" | "auto" | "load-balance" | "app-route"
         )
     }
 }

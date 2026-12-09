@@ -11127,6 +11127,7 @@ pub fn extract_health_check_specs(
                 Some(0) => return None,
                 Some(i) => i,
                 None if policy_lb => 30,
+                None if g.group_type == "auto" => 180,
                 None => DEFAULT_INTERVAL_SECS,
             };
             Some(meow_common::HealthCheckSpec {

@@ -599,6 +599,13 @@ pub trait Proxy: ProxyAdapter {
         None
     }
 
+    /// Notify an automatic group of a periodic probe result for one member.
+    /// `delay_ms == 0` indicates probe failure; `> 0` indicates success.
+    fn on_probe_result(&self, _member: &str, _delay_ms: u16) {}
+
+    /// Notify an automatic group that a full periodic probe sweep finished.
+    fn on_probe_sweep_complete(&self) {}
+
     /// For group adapters: the group's `hidden:` / `icon:` config keys.
     /// Leaf adapters return `None`.
     fn group_display(&self) -> Option<&GroupDisplay> {
