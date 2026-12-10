@@ -93,6 +93,10 @@ pub struct RematchAction<'a> {
     /// `target-sub-rule` — replaces the active rule list (`""` returns
     /// the scan to the top-level rules).
     pub sub_rule: Option<&'a str>,
+    /// `reject-missing` — when `true` and `target-sub-rule` names an
+    /// absent `sub-rules` block, reject the flow instead of falling
+    /// back to the main rule list (default `false`).
+    pub reject_missing: bool,
 }
 
 /// Per-adapter liveness + rolling delay history. Owned by every concrete

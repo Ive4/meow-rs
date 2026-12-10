@@ -1012,27 +1012,38 @@ impl TunnelInner {
         }
     }
 
-    /// Listener `rule:` override when the named `sub-rules:` block is not
-    /// in the route table. Deliberate divergence from upstream (which
-    /// falls back to the top-level list): a configured override that
-    /// vanished must not silently change egress policy — reject.
+    /// Fail-closed reject when a required `sub-rules:` block is not in the
+    /// route table — used both for listener `rule:` overrides (deliberate
+    /// divergence from upstream: a configured override that vanished must
+    /// not silently change egress policy) and for `type: rematch` nodes
+    /// configured with `reject-missing: true`.
     fn missing_block_reject(
         &self,
         route: &Arc<RouteTable>,
-        metadata: &Metadata,
+        block_name: &str,
+        listener_seeded: bool,
         record_hit: bool,
         hits: &mut DecisionHits,
     ) -> ResolvedTarget {
-        let name = metadata.special_rules();
-        warn!("listener sub-rules block '{name}' is not in the route table; rejecting flow");
-        hits.outcome = Some(("ListenerProxy", "REJECT"));
+        let rule_name = if listener_seeded {
+            warn!(
+                "listener sub-rules block '{block_name}' is not in the route table; rejecting flow"
+            );
+            "ListenerProxy"
+        } else {
+            warn!(
+                "rematch target-sub-rule '{block_name}' is not in the route table; rejecting flow"
+            );
+            "Rematch"
+        };
+        hits.outcome = Some((rule_name, "REJECT"));
         if record_hit {
             hits.record(route, &self.stats);
         }
         ResolvedTarget {
             adapter: Arc::clone(&self.reject) as Arc<dyn ProxyAdapter>,
-            rule_name: SmolStr::new_static("ListenerProxy"),
-            rule_payload: SmolStr::from(name),
+            rule_name: SmolStr::new_static(rule_name),
+            rule_payload: SmolStr::from(block_name),
             route: Arc::clone(route),
         }
     }
@@ -1311,7 +1322,8 @@ impl TunnelInner {
     ///
     /// A listener-seeded block that is absent rejects (the override owns
     /// the flow's whole policy); a rematch-selected block that is absent
-    /// warns once at build and scans the main list instead.
+    /// warns once at build and scans the main list instead unless the
+    /// rematch node sets `reject-missing: true`, which fails closed.
     async fn rule_route(
         &self,
         view: &RoutingView,
@@ -1324,6 +1336,7 @@ impl TunnelInner {
         const MAX_REMATCH_TRANSITIONS: usize = 32;
         let mut active = SmolStr::from(metadata.special_rules());
         let mut listener_seeded = !active.is_empty();
+        let mut reject_missing_block = false;
         let mut ip_attempted = false;
         let mut visited: std::collections::HashSet<SmolStr> = std::collections::HashSet::new();
         let mut application = self.match_local_application_rule(view, metadata, evaluation);
@@ -1333,10 +1346,11 @@ impl TunnelInner {
             } else {
                 let scan = match Self::rule_scan(route, &active, listener_seeded) {
                     Ok(scan) => scan,
-                    Err(()) if listener_seeded => {
+                    Err(()) if listener_seeded || reject_missing_block => {
                         return Ok(self.missing_block_reject(
                             route,
-                            metadata,
+                            &active,
+                            listener_seeded,
                             evaluation.records_hits(),
                             hits,
                         ));
@@ -1414,6 +1428,7 @@ impl TunnelInner {
                 // transition restarts the *same* list, so the provenance
                 // must survive untouched.
                 listener_seeded = false;
+                reject_missing_block = candidate.reject_missing;
             }
         }
     }
@@ -2059,6 +2074,9 @@ struct RematchCandidate {
     rematch_name: Option<SmolStr>,
     /// `target-sub-rule` verbatim — `Some("")` returns to the main rules.
     sub_rule: Option<SmolStr>,
+    /// `reject-missing` — reject instead of falling back to the main rule
+    /// list when `target-sub-rule` names an absent block.
+    reject_missing: bool,
 }
 
 /// The rule_match metric bucket for an adapter kind — the `action` half of
@@ -2167,6 +2185,7 @@ impl RouteTargetProbe<'_> {
                 name: SmolStr::from(p.name()),
                 rematch_name: action.rematch_name.map(SmolStr::from),
                 sub_rule: action.sub_rule.map(SmolStr::from),
+                reject_missing: action.reject_missing,
             })
         };
         let mut cur = start;
@@ -6505,6 +6524,49 @@ rules:
             // REMATCH-NAME on the *second* committed pass.
             assert_eq!(adapter, "REJECT");
             assert_eq!(md.rematch_name(), "stage1");
+        }
+
+        /// `reject-missing: true` makes a missing `target-sub-rule` block fail
+        /// closed instead of falling back to the main rule list; when the
+        /// block is declared, routing enters it normally.
+        #[tokio::test]
+        async fn unknown_block_with_reject_missing_rejects_instead_of_main_fallback() {
+            let tunnel = rematch_tunnel(
+                r#"
+proxies:
+  - {name: strict-hop, type: rematch, target-rematch-name: after-strict, target-sub-rule: missing, reject-missing: true}
+  - {name: fallback-hop, type: rematch, target-rematch-name: after-fallback, target-sub-rule: missing, reject-missing: false}
+  - {name: present-hop, type: rematch, target-sub-rule: present, reject-missing: true}
+sub-rules:
+  present:
+    - MATCH,DIRECT
+rules:
+  - REMATCH-NAME,after-strict,DIRECT
+  - REMATCH-NAME,after-fallback,DIRECT
+  - DOMAIN,strict.test,strict-hop
+  - DOMAIN,fallback.test,fallback-hop
+  - DOMAIN,present.test,present-hop
+  - MATCH,REJECT
+"#,
+            );
+            let (adapter, _) = routed(&tunnel, "strict.test").await;
+            assert_eq!(
+                adapter, "REJECT",
+                "reject-missing: true must fail closed when target-sub-rule is absent instead of rescanning main rules"
+            );
+
+            let (adapter, md) = routed(&tunnel, "fallback.test").await;
+            assert_eq!(
+                adapter, "DIRECT",
+                "reject-missing: false must preserve upstream main-rule fallback"
+            );
+            assert_eq!(md.rematch_name(), "after-fallback");
+
+            let (adapter, _) = routed(&tunnel, "present.test").await;
+            assert_eq!(
+                adapter, "DIRECT",
+                "reject-missing: true must still enter a declared sub-rule block"
+            );
         }
 
         /// Membership alone never transitions: a selector whose pick is

@@ -5394,13 +5394,27 @@ fn rebuild_from_raw_impl(
                 continue;
             };
             if !block.is_empty() && !sub_rules.contains_key(block) {
-                warn!(
-                    "rematch '{}': target-sub-rule '{block}' is not a declared \
-                     sub-rules block — flows selecting it fall back to the main rules",
-                    node.get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<unnamed>")
-                );
+                let reject_missing = node
+                    .get("reject-missing")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if reject_missing {
+                    warn!(
+                        "rematch '{}': target-sub-rule '{block}' is not a declared \
+                         sub-rules block — flows selecting it will be rejected (reject-missing: true)",
+                        node.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unnamed>")
+                    );
+                } else {
+                    warn!(
+                        "rematch '{}': target-sub-rule '{block}' is not a declared \
+                         sub-rules block — flows selecting it fall back to the main rules",
+                        node.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unnamed>")
+                    );
+                }
             }
         }
     }

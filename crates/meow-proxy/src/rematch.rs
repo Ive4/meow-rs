@@ -22,6 +22,9 @@ pub struct RematchAdapter {
     /// `target-sub-rule` — the `sub-rules:` block the next scan reads;
     /// `Some("")` returns to the top-level rule list.
     sub_rule: Option<SmolStr>,
+    /// `reject-missing` — reject instead of falling back to the main rule
+    /// list when `target-sub-rule` names an absent block.
+    reject_missing: bool,
     health: ProxyHealth,
 }
 
@@ -35,8 +38,16 @@ impl RematchAdapter {
             name: SmolStr::from(name),
             rematch_name: rematch_name.map(SmolStr::from),
             sub_rule: sub_rule.map(SmolStr::from),
+            reject_missing: false,
             health: ProxyHealth::new(),
         }
+    }
+
+    /// Configure whether a missing `target-sub-rule` block fails closed
+    /// instead of falling back to the main rule list.
+    pub fn with_reject_missing(mut self, reject_missing: bool) -> Self {
+        self.reject_missing = reject_missing;
+        self
     }
 
     fn control_error(&self) -> MeowError {
@@ -93,6 +104,7 @@ impl ProxyAdapter for RematchAdapter {
         Some(RematchAction {
             rematch_name: self.rematch_name.as_deref(),
             sub_rule: self.sub_rule.as_deref(),
+            reject_missing: self.reject_missing,
         })
     }
 }
@@ -129,6 +141,12 @@ mod tests {
         let action = none.rematch_action().unwrap();
         assert_eq!(action.rematch_name, None);
         assert_eq!(action.sub_rule, None);
+        assert!(!action.reject_missing);
+
+        let strict = RematchAdapter::new("strict", None, Some("missing")).with_reject_missing(true);
+        let action = strict.rematch_action().unwrap();
+        assert_eq!(action.sub_rule, Some("missing"));
+        assert!(action.reject_missing);
     }
 
     #[tokio::test]

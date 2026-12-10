@@ -276,8 +276,9 @@ const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns"];
 
 /// `type: rematch` (issue #974) — a control outbound: no `server`/`port`,
 /// no `udp` (the transition preempts the capability check, so `udp: false`
-/// reads as an ignored unknown key), just the two re-entry targets.
-const REMATCH_NODE_KEYS: &[&str] = &["target-rematch-name", "target-sub-rule"];
+/// reads as an ignored unknown key), just the two re-entry targets and
+/// optional `reject-missing` fail-closed switch.
+const REMATCH_NODE_KEYS: &[&str] = &["target-rematch-name", "target-sub-rule", "reject-missing"];
 
 /// `type: dns` (issue #974) — an in-process resolver leaf with no
 /// endpoint keys of its own: `server`/`port`/`udp` and the transport

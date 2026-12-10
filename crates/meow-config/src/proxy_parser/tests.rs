@@ -4144,6 +4144,10 @@ fn rematch_node_structural_gate() {
             "name: r\ntype: rematch\ntarget-rematch-name: x\ndialer-proxy: front",
             "dialer-proxy on a control leaf",
         ),
+        (
+            "name: r\ntype: rematch\ntarget-sub-rule: blk\nreject-missing: 'yes'",
+            "non-boolean reject-missing",
+        ),
     ] {
         let node = proxy_config(yaml);
         assert!(
@@ -4154,6 +4158,9 @@ fn rematch_node_structural_gate() {
     for yaml in [
         "name: r\ntype: rematch\ntarget-rematch-name: stage1",
         "name: r\ntype: rematch\ntarget-sub-rule: blk",
+        "name: r\ntype: rematch\ntarget-sub-rule: blk\nreject-missing: true",
+        "name: r\ntype: rematch\ntarget-sub-rule: blk\nreject-missing: false",
+        "name: r\ntype: rematch\ntarget-sub-rule: blk\nreject-missing:",
         "name: r\ntype: rematch\ntarget-rematch-name: \"\"\ntarget-sub-rule: \"\"",
         // `null` means leave the field unchanged — same as omitted.
         "name: r\ntype: rematch\ntarget-rematch-name:\ntarget-sub-rule: blk",
@@ -4176,6 +4183,15 @@ fn rematch_dispatch_builds_control_leaf() {
     let action = proxy.rematch_action().expect("action reported");
     assert_eq!(action.rematch_name, Some(" stage1 "));
     assert_eq!(action.sub_rule, Some("second-pass"));
+    assert!(!action.reject_missing);
+
+    let strict_node = proxy_config(
+        "name: strict\ntype: rematch\ntarget-sub-rule: second-pass\nreject-missing: true\n",
+    );
+    let strict_proxy = parse_proxy(&strict_node).expect("strict rematch node parses");
+    let strict_action = strict_proxy.rematch_action().expect("action reported");
+    assert_eq!(strict_action.sub_rule, Some("second-pass"));
+    assert!(strict_action.reject_missing);
 }
 
 /// Transport-only keys on a rematch node are warn-ignored, never

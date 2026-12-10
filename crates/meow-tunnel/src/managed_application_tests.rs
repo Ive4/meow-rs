@@ -92,9 +92,18 @@ async fn managed_application_ingress_routes_tcp_privately() {
         assert_eq!(peer.read_u8().await.unwrap(), 7);
         let current = tunnel.inner().stats.active_connections();
         assert_eq!(current.len(), 1);
+        assert_eq!(current[0].rule, "AND");
+        assert!(current[0].rule_payload.is_empty());
+        assert_eq!(
+            current[0]
+                .chains
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["DIRECT"]
+        );
         assert!(current[0].metadata.process_path.is_empty());
         assert!(current[0].metadata.process.is_empty());
-        assert!(current[0].rule_payload.is_empty());
         peer.write_u8(8).await.unwrap();
         assert_eq!(client.read_u8().await.unwrap(), 8);
         drop(ingress);
@@ -795,4 +804,344 @@ async fn managed_application_ingress_expires_and_rejects_a_lost_transport() {
         replacement.activate().unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
+}
+
+#[tokio::test]
+async fn managed_application_rematch_routes_to_sub_rule_without_leaking_process_identity() {
+    let resolver = Resolver::new(
+        vec![],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    );
+    let tunnel = Tunnel::new(Arc::new(resolver));
+    let raw = meow_config::parse_raw_yaml(
+        r#"
+find-process-mode: off
+proxies:
+  - name: cor-sub-a-entry
+    type: rematch
+    target-sub-rule: cor-sub-a-rules
+sub-rules:
+  cor-sub-a-rules:
+    - 'PROCESS-PATH-REGEX,owner,REJECT'
+    - 'MATCH,DIRECT'
+local-application-rules:
+  - 'AND,((IN-TYPE,MANAGED-APPLICATION),(PROCESS-PATH-REGEX,(?-i:\A/fixture/应用\x{2c} Suite/owner\z))),cor-sub-a-entry'
+rules:
+  - MATCH,REJECT
+"#,
+    )
+    .unwrap();
+    let rebuilt = meow_config::rebuild_from_raw_with_resolver(
+        &raw,
+        Some(&tunnel.resolver_slot()),
+        None,
+        &Default::default(),
+        None,
+        &meow_proxy::SelectionBacking::unpersisted(),
+    )
+    .unwrap();
+    assert_eq!(rebuilt.local_application_rules.len(), 1);
+    tunnel.update_routing_with_local_applications(
+        rebuilt.proxies,
+        rebuilt.rules,
+        rebuilt.sub_rules,
+        rebuilt.dialer_registry,
+        rebuilt.local_application_rules,
+    );
+    tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+
+    let outbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = outbound.local_addr().unwrap();
+    let generation = Uuid::new_v4();
+    let (mut ingress, adapter) = ManagedApplicationIngress::prepare(
+        &tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        true,
+    );
+    ingress.activate().unwrap();
+
+    let (mut client, core) = tokio::io::duplex(128);
+    let inbound = flow(generation, destination);
+    let conversation = async {
+        client.write_u8(11).await.unwrap();
+        let (mut peer, _) = outbound.accept().await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 11);
+        let current = tunnel.inner().stats.active_connections();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].rule, "Match");
+        assert!(current[0].rule_payload.is_empty());
+        assert_eq!(
+            current[0]
+                .chains
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["DIRECT"]
+        );
+        assert!(current[0].metadata.process_path.is_empty());
+        assert!(current[0].metadata.process.is_empty());
+        peer.write_u8(22).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 22);
+        drop(ingress);
+    };
+    let (_, result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(conversation, adapter.relay_tcp(inbound, core))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn managed_application_rematch_evaluates_sub_rule_domains_with_process_isolation() {
+    let outbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = outbound.local_addr().unwrap();
+    let mut hosts = DomainTrie::new();
+    hosts.insert("allow.sub.test", HostEntry::Addresses(vec![destination.ip()]));
+    hosts.insert("block.sub.test", HostEntry::Addresses(vec![destination.ip()]));
+    let mut resolver = Resolver::new(vec![], vec![], DnsMode::FakeIp, hosts, true, true);
+    let pool = Arc::new(
+        meow_dns::fakeip::Pool::new(
+            "198.18.0.1/16".parse().unwrap(),
+            Arc::new(meow_dns::fakeip::MemoryStore::new(32)),
+        )
+        .unwrap(),
+    );
+    let allow_fake = pool.lookup("allow.sub.test");
+    let block_fake = pool.lookup("block.sub.test");
+    resolver.set_fakeip_v4(pool);
+
+    let tunnel = Tunnel::new(Arc::new(resolver));
+    let raw = meow_config::parse_raw_yaml(
+        r#"
+find-process-mode: off
+proxies:
+  - name: cor-sub-a-entry
+    type: rematch
+    target-sub-rule: cor-sub-a-rules
+    reject-missing: true
+sub-rules:
+  cor-sub-a-rules:
+    - 'PROCESS-PATH-REGEX,owner,REJECT'
+    - 'DOMAIN-SUFFIX,allow.sub.test,DIRECT'
+    - 'DOMAIN-SUFFIX,block.sub.test,REJECT'
+    - 'MATCH,REJECT'
+local-application-rules:
+  - 'AND,((IN-TYPE,MANAGED-APPLICATION),(PROCESS-PATH-REGEX,(?-i:\A/fixture/应用\x{2c} Suite/owner\z))),cor-sub-a-entry'
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let rebuilt = meow_config::rebuild_from_raw_with_resolver(
+        &raw,
+        Some(&tunnel.resolver_slot()),
+        None,
+        &Default::default(),
+        None,
+        &meow_proxy::SelectionBacking::unpersisted(),
+    )
+    .unwrap();
+    tunnel.update_routing_with_local_applications(
+        rebuilt.proxies,
+        rebuilt.rules,
+        rebuilt.sub_rules,
+        rebuilt.dialer_registry,
+        rebuilt.local_application_rules,
+    );
+    tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+
+    let generation = Uuid::new_v4();
+    let (mut ingress, adapter) = ManagedApplicationIngress::prepare(
+        &tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        true,
+    );
+    ingress.activate().unwrap();
+
+    // 1. Destination matched by `DOMAIN-SUFFIX,block.sub.test,REJECT` inside the
+    //    sub-rule block must be rejected (closing the stream immediately without
+    //    dialing outbound, and never falling back to main `MATCH,DIRECT`).
+    let (mut blocked_client, blocked_core) = tokio::io::duplex(128);
+    let (eof, blocked_result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                let n = blocked_client.read(&mut [0]).await.unwrap();
+                drop(blocked_client);
+                n
+            },
+            adapter.relay_tcp(
+                flow(generation, SocketAddr::new(block_fake, destination.port())),
+                blocked_core,
+            )
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(eof, 0, "REJECT must close the client stream immediately");
+    blocked_result.unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), outbound.accept())
+            .await
+            .is_err(),
+        "blocked sub-rule destination must not dial outbound"
+    );
+
+    // 2. Destination matched by `DOMAIN-SUFFIX,allow.sub.test,DIRECT` must dial
+    //    DIRECT while ignoring the sub-rule's `PROCESS-PATH-REGEX,owner,REJECT`
+    //    because `find-process-mode: off` keeps managed process identity isolated.
+    let (mut client, core) = tokio::io::duplex(128);
+    let allowed_flow = flow(generation, SocketAddr::new(allow_fake, destination.port()));
+    let conversation = async {
+        client.write_u8(33).await.unwrap();
+        let (mut peer, _) = outbound.accept().await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 33);
+        let current = tunnel.inner().stats.active_connections();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].metadata.host, "allow.sub.test");
+        assert_eq!(current[0].rule, "DomainSuffix");
+        assert_eq!(current[0].rule_payload, "allow.sub.test");
+        assert_eq!(
+            current[0]
+                .chains
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["DIRECT"]
+        );
+        assert!(current[0].metadata.process_path.is_empty());
+        assert!(current[0].metadata.process.is_empty());
+        peer.write_u8(44).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 44);
+        drop(ingress);
+    };
+    let (_, result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(conversation, adapter.relay_tcp(allowed_flow, core))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn managed_application_rematch_reject_missing_controls_missing_sub_rule_behavior() {
+    let build_tunnel = |reject_missing: bool| {
+        let resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+        let tunnel = Tunnel::new(Arc::new(resolver));
+        let yaml = format!(
+            r#"
+find-process-mode: off
+proxies:
+  - name: cor-sub-missing-entry
+    type: rematch
+    target-sub-rule: cor-sub-missing-rules
+    reject-missing: {reject_missing}
+local-application-rules:
+  - 'AND,((IN-TYPE,MANAGED-APPLICATION),(PROCESS-PATH-REGEX,(?-i:\A/fixture/应用\x{{2c}} Suite/owner\z))),cor-sub-missing-entry'
+rules:
+  - MATCH,DIRECT
+"#
+        );
+        let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw_with_resolver(
+            &raw,
+            Some(&tunnel.resolver_slot()),
+            None,
+            &Default::default(),
+            None,
+            &meow_proxy::SelectionBacking::unpersisted(),
+        )
+        .unwrap();
+        tunnel.update_routing_with_local_applications(
+            rebuilt.proxies,
+            rebuilt.rules,
+            rebuilt.sub_rules,
+            rebuilt.dialer_registry,
+            rebuilt.local_application_rules,
+        );
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel
+    };
+
+    // With `reject-missing: true`, a missing `target-sub-rule` fails closed
+    // instead of falling back to main `MATCH,DIRECT`.
+    let strict_tunnel = build_tunnel(true);
+    let outbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = outbound.local_addr().unwrap();
+    let generation = Uuid::new_v4();
+    let (mut strict_ingress, strict_adapter) = ManagedApplicationIngress::prepare(
+        &strict_tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        true,
+    );
+    strict_ingress.activate().unwrap();
+    let (mut strict_client, strict_core) = tokio::io::duplex(128);
+    let (eof, strict_result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async {
+                let n = strict_client.read(&mut [0]).await.unwrap();
+                drop(strict_client);
+                n
+            },
+            strict_adapter.relay_tcp(flow(generation, destination), strict_core)
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        eof, 0,
+        "reject-missing: true must reject and close the stream immediately"
+    );
+    strict_result.unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), outbound.accept())
+            .await
+            .is_err(),
+        "reject-missing: true must not dial DIRECT on the main rules"
+    );
+    drop(strict_ingress);
+
+    // With `reject-missing: false`, a missing `target-sub-rule` falls back
+    // to main `MATCH,DIRECT`.
+    let fallback_tunnel = build_tunnel(false);
+    let generation = Uuid::new_v4();
+    let (mut fallback_ingress, fallback_adapter) = ManagedApplicationIngress::prepare(
+        &fallback_tunnel,
+        generation,
+        Instant::now() + Duration::from_secs(30),
+        true,
+    );
+    fallback_ingress.activate().unwrap();
+    let (mut client, core) = tokio::io::duplex(128);
+    let conversation = async {
+        client.write_u8(55).await.unwrap();
+        let (mut peer, _) = outbound.accept().await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 55);
+        peer.write_u8(66).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 66);
+        drop(fallback_ingress);
+    };
+    let (_, result) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            conversation,
+            fallback_adapter.relay_tcp(flow(generation, destination), core)
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
 }

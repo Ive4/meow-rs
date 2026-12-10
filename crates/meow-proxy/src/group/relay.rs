@@ -1107,6 +1107,7 @@ mod tests {
             self.rematch.as_deref().map(|rematch_name| RematchAction {
                 rematch_name: Some(rematch_name),
                 sub_rule: None,
+                reject_missing: false,
             })
         }
     }

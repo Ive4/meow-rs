@@ -1768,6 +1768,7 @@ pub fn check_rematch_node(
     }
     let rematch_name = rematch_opt_str(config, "target-rematch-name", name)?;
     let sub_rule = rematch_opt_str(config, "target-sub-rule", name)?;
+    let _ = rematch_opt_bool(config, "reject-missing", name)?;
     if rematch_name.is_none() && sub_rule.is_none() {
         return Err(format!(
             "rematch[{name}]: set `target-rematch-name` and/or `target-sub-rule` — \
@@ -1859,11 +1860,26 @@ fn parse_rematch(
     }
     let rematch_name = rematch_opt_str(config, "target-rematch-name", name)?;
     let sub_rule = rematch_opt_str(config, "target-sub-rule", name)?;
-    Ok(meow_proxy::RematchAdapter::new(
-        name,
-        rematch_name,
-        sub_rule,
-    ))
+    let reject_missing = rematch_opt_bool(config, "reject-missing", name)?;
+    Ok(
+        meow_proxy::RematchAdapter::new(name, rematch_name, sub_rule)
+            .with_reject_missing(reject_missing),
+    )
+}
+
+/// Optional boolean field on a rematch node: absent/`null` → `false`;
+/// anything other than a boolean is a type error.
+fn rematch_opt_bool(
+    config: &HashMap<String, serde_json::Value>,
+    key: &str,
+    name: &str,
+) -> std::result::Result<bool, String> {
+    match config.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("rematch[{name}]: `{key}` must be a boolean")),
+    }
 }
 
 /// One `target-*` field of a rematch node: absent/`null` → `None` (leave
