@@ -664,6 +664,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .route("/proxies/{name}/delay", get(get_proxy_delay))
         .route("/proxies/{name}/chain-health", get(get_chain_health))
+        .route("/proxies/{name}/route", get(get_proxy_route))
         .route("/group", get(get_groups))
         .route("/group/{name}", get(get_group))
         .route("/group/{name}/delay", get(get_group_delay))
@@ -1118,15 +1119,60 @@ async fn unfix_proxy(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn get_groups(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
+#[derive(Serialize)]
+struct ProxyRouteResponse {
+    route: Vec<String>,
+}
+
+async fn get_proxy_route(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    const MAX_ROUTE_DEPTH: usize = 32;
+    let route_snapshot = state.tunnel.route_snapshot();
+    let mut visited = std::collections::HashSet::new();
+    let mut path = Vec::new();
+    let mut current = name;
+    for _ in 0..MAX_ROUTE_DEPTH {
+        if matches!(current.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS") {
+            path.push(current);
+            return Json(ProxyRouteResponse { route: path }).into_response();
+        }
+        if !visited.insert(current.clone()) {
+            return Json(ProxyRouteResponse { route: Vec::new() }).into_response();
+        }
+        let Some((proxy, _)) = find_proxy(&state, &route_snapshot.proxies, &current) else {
+            return if path.is_empty() {
+                msg_err(StatusCode::NOT_FOUND, "Resource not found")
+            } else {
+                path.push(current);
+                Json(ProxyRouteResponse { route: path }).into_response()
+            };
+        };
+        path.push(current);
+        let Some(next) = proxy.current().filter(|next| !next.is_empty()) else {
+            return Json(ProxyRouteResponse { route: path }).into_response();
+        };
+        current = next;
+    }
+    Json(ProxyRouteResponse { route: Vec::new() }).into_response()
+}
+
+async fn get_groups(State(state): State<Arc<AppState>>) -> Response {
     let route = state.tunnel.route_snapshot();
-    let proxies = route
-        .proxies
-        .iter()
-        .filter(|(_, proxy)| proxy.members().is_some())
-        .map(|(name, proxy)| (name.to_string(), ProxyInfo::from_proxy(proxy, "")))
-        .collect();
-    Json(ProxiesResponse { proxies })
+    let body = tokio::task::spawn_blocking(move || {
+        let proxies = route
+            .proxies
+            .iter()
+            .filter(|(_, proxy)| proxy.members().is_some())
+            .map(|(name, proxy)| (name.to_string(), ProxyInfo::from_proxy(proxy, "")))
+            .collect();
+        serde_json::to_string(&ProxiesResponse { proxies })
+            .unwrap_or_else(|_| "{\"proxies\":{}}".into())
+    })
+    .await
+    .unwrap_or_else(|_| "{\"proxies\":{}}".into());
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 async fn get_group(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {

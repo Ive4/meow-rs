@@ -77,16 +77,27 @@ pub(super) fn provider_to_info(name: &str, provider: &ProxyProvider) -> Provider
     }
 }
 
-pub(super) async fn get_providers(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let mut map = serde_json::Map::new();
-    for entry in state.proxy_providers.iter() {
-        let info = provider_to_info(entry.key(), entry.value());
-        map.insert(
-            entry.key().clone(),
-            serde_json::to_value(info).unwrap_or_default(),
-        );
-    }
-    Json(serde_json::json!({ "providers": map }))
+#[derive(Serialize)]
+struct ProxyProvidersResponse {
+    providers: HashMap<String, ProviderInfo>,
+}
+
+pub(super) async fn get_providers(State(state): State<Arc<AppState>>) -> Response {
+    let proxy_providers = Arc::clone(&state.proxy_providers);
+    let body = tokio::task::spawn_blocking(move || {
+        let mut providers = HashMap::with_capacity(proxy_providers.len());
+        for entry in proxy_providers.iter() {
+            providers.insert(
+                entry.key().clone(),
+                provider_to_info(entry.key(), entry.value()),
+            );
+        }
+        serde_json::to_string(&ProxyProvidersResponse { providers })
+            .unwrap_or_else(|_| "{\"providers\":{}}".into())
+    })
+    .await
+    .unwrap_or_else(|_| "{\"providers\":{}}".into());
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 pub(super) async fn get_provider(
