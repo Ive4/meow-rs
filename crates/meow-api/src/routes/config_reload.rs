@@ -1206,6 +1206,26 @@ pub(super) async fn preview_profile_modules(
     }
 }
 
+struct ReloadTimingGuard {
+    started: std::time::Instant,
+    parse_ms: Option<u64>,
+    lock_wait_ms: Option<u64>,
+}
+
+impl Drop for ReloadTimingGuard {
+    fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if total >= std::time::Duration::from_millis(500) {
+            tracing::warn!(
+                total_ms = total.as_millis() as u64,
+                parse_ms = self.parse_ms,
+                lock_wait_ms = self.lock_wait_ms,
+                "slow PUT /configs reload"
+            );
+        }
+    }
+}
+
 pub(super) async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -1213,6 +1233,11 @@ pub(super) async fn put_configs(
     #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
     Json(body): Json<PutConfigsBody>,
 ) -> Response {
+    let mut timing = ReloadTimingGuard {
+        started: std::time::Instant::now(),
+        parse_ms: None,
+        lock_wait_ms: None,
+    };
     let force_requested = params.get("force").is_some_and(|v| v == "true");
 
     if meow_config::managed_desktop() && (body.path.is_some() || body.payload.is_none()) {
@@ -1334,10 +1359,13 @@ pub(super) async fn put_configs(
     // fetches, which dominate it. (The warm-path writers — subscription
     // add/refresh — keep resolving before the lane: they never change
     // `tun:`, so the running listener's binding already covers them.)
+    timing.parse_ms = Some(timing.started.elapsed().as_millis() as u64);
+    let lock_started = std::time::Instant::now();
     let mutation = match startup_mutation {
         Some(mutation) => mutation,
         None => super::lock_config_mutation("put_configs").await,
     };
+    timing.lock_wait_ms = Some(lock_started.elapsed().as_millis() as u64);
     // A module edit, including removal of the last module, must commit
     // both the composed rules and resolver or leave the last version live.
     let has_modules = |raw: &RawConfig| {
