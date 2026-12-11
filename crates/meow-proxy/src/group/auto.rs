@@ -446,7 +446,6 @@ impl AutoGroup {
             &self.chain_health,
             &target,
             pick,
-            None,
             || {
                 let mut members = self.member_proxy_list();
                 members.sort_by(|a, b| {

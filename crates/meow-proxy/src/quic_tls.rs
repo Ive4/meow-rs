@@ -1,10 +1,20 @@
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
-use boring::x509::X509StoreContextRef;
+use boring::x509::{X509StoreContextRef, X509};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 
 pub(crate) fn client_context(
     insecure: bool,
     pin: Option<[u8; 32]>,
+) -> Result<SslContextBuilder, String> {
+    client_context_with_options(insecure, pin, None, &[])
+}
+
+pub(crate) fn client_context_with_options(
+    insecure: bool,
+    pin: Option<[u8; 32]>,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[&X509],
 ) -> Result<SslContextBuilder, String> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| format!("boring SslContextBuilder: {e}"))?;
@@ -17,7 +27,7 @@ pub(crate) fn client_context(
         }
         CertVerifier::Insecure => ssl.set_verify(SslVerifyMode::NONE),
         CertVerifier::WebPki => {
-            seed_roots(&mut ssl)?;
+            seed_roots(&mut ssl, verify_ip, extra_roots)?;
             ssl.set_verify_callback(
                 SslVerifyMode::PEER,
                 meow_transport::tls::distrust::verify_callback,
@@ -87,13 +97,28 @@ fn leaf_matches_pin(ctx: &mut X509StoreContextRef, expected: &[u8; 32]) -> bool 
 /// pre-parsed and shared (`meow_transport::tls::mozilla_roots`): parsing
 /// ~120 certificates each time cost CPU per connect and kept a private copy
 /// alive with every connection.
-fn seed_roots(ssl: &mut SslContextBuilder) -> Result<(), String> {
+fn seed_roots(
+    ssl: &mut SslContextBuilder,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[&X509],
+) -> Result<(), String> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| format!("X509StoreBuilder: {e}"))?;
     for x509 in meow_transport::tls::mozilla_roots() {
         store
             .add_cert(x509.clone())
             .map_err(|e| format!("root store add_cert: {e}"))?;
+    }
+    for x509 in extra_roots {
+        store
+            .add_cert((*x509).clone())
+            .map_err(|e| format!("extra root add_cert: {e}"))?;
+    }
+    if let Some(ip) = verify_ip {
+        store
+            .verify_param_mut()
+            .set_ip(ip)
+            .map_err(|e| format!("verify IP {ip}: {e}"))?;
     }
     ssl.set_cert_store_builder(store);
     Ok(())
