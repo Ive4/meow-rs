@@ -1087,6 +1087,14 @@ impl Statistics {
         self.connections.iter().map(|e| e.value().clone()).collect()
     }
 
+    pub fn active_connections_limited(&self, limit: usize) -> Vec<ConnectionInfo> {
+        self.connections
+            .iter()
+            .take(limit)
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
     /// Borrow-serializing view over the active-connections table.
     ///
     /// Serialises each entry in place while iterating the DashMap — no

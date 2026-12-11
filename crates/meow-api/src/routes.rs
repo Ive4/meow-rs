@@ -1010,13 +1010,19 @@ struct ProxiesResponse {
     proxies: std::collections::HashMap<String, ProxyInfo>,
 }
 
-async fn get_proxies(State(state): State<Arc<AppState>>) -> Json<ProxiesResponse> {
+async fn get_proxies(State(state): State<Arc<AppState>>) -> Response {
     let route = state.tunnel.route_snapshot();
-    let mut result = std::collections::HashMap::new();
-    for (name, proxy) in route.proxies.iter() {
-        result.insert(name.to_string(), ProxyInfo::from_proxy(proxy, ""));
-    }
-    Json(ProxiesResponse { proxies: result })
+    let body = tokio::task::spawn_blocking(move || {
+        let mut result = std::collections::HashMap::with_capacity(route.proxies.len());
+        for (name, proxy) in route.proxies.iter() {
+            result.insert(name.to_string(), ProxyInfo::from_proxy(proxy, ""));
+        }
+        serde_json::to_string(&ProxiesResponse { proxies: result })
+            .unwrap_or_else(|_| "{\"proxies\":{}}".into())
+    })
+    .await
+    .unwrap_or_else(|_| "{\"proxies\":{}}".into());
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// The proxy a `GET /proxies/{name}[/delay]` path names, with the
@@ -1169,32 +1175,38 @@ async fn get_rules(State(state): State<Arc<AppState>>) -> Response {
     // Serialise straight off the route snapshot — the old rules_info()
     // accessor built 3 Strings per rule per call (audit #182).
     let route = state.tunnel.route_snapshot();
-    let result: Vec<RuleInfo> = route
-        .rules
-        .iter()
-        .enumerate()
-        .map(|(index, r)| {
-            let stat = route.rule_stats.view(index);
-            RuleInfo {
-                index,
-                rule_type: r.rule_type().mihomo_name(),
-                payload: r.payload(),
-                proxy: r.adapter(),
-                size: r.size(),
-                extra: RuleExtra {
-                    disabled: stat.disabled,
-                    hit_count: stat.hits,
-                    hit_at: unix_rfc3339(u64::from(stat.hit_at))
-                        .map_or(std::borrow::Cow::Borrowed(EPOCH_RFC3339), |s| {
-                            std::borrow::Cow::Owned(s)
-                        }),
-                    miss_count: 0,
-                    miss_at: EPOCH_RFC3339,
-                },
-            }
-        })
-        .collect();
-    Json(RulesResponse { rules: result }).into_response()
+    let body = tokio::task::spawn_blocking(move || {
+        let result: Vec<RuleInfo> = route
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, r)| {
+                let stat = route.rule_stats.view(index);
+                RuleInfo {
+                    index,
+                    rule_type: r.rule_type().mihomo_name(),
+                    payload: r.payload(),
+                    proxy: r.adapter(),
+                    size: r.size(),
+                    extra: RuleExtra {
+                        disabled: stat.disabled,
+                        hit_count: stat.hits,
+                        hit_at: unix_rfc3339(u64::from(stat.hit_at)).map_or(
+                            std::borrow::Cow::Borrowed(EPOCH_RFC3339),
+                            std::borrow::Cow::Owned,
+                        ),
+                        miss_count: 0,
+                        miss_at: EPOCH_RFC3339,
+                    },
+                }
+            })
+            .collect();
+        serde_json::to_string(&RulesResponse { rules: result })
+            .unwrap_or_else(|_| "{\"rules\":[]}".into())
+    })
+    .await
+    .unwrap_or_else(|_| "{\"rules\":[]}".into());
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1332,10 +1344,21 @@ struct ConnectionsSummaryResponse {
     connections: [(); 0],
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsLimitedResponse {
+    upload_total: i64,
+    download_total: i64,
+    memory: u64,
+    connection_count: usize,
+    connections: Vec<meow_tunnel::statistics::ConnectionInfo>,
+}
+
 #[derive(Deserialize)]
 struct ConnectionsParams {
     interval: Option<String>,
     summary: Option<bool>,
+    limit: Option<usize>,
 }
 
 /// Floor for the `/connections` WebSocket push interval. Each tick
@@ -1425,6 +1448,41 @@ async fn connections_json(state: &AppState) -> String {
     })
 }
 
+async fn connections_limited_json(state: &AppState, limit: usize) -> String {
+    let memory = read_rss_bytes().await;
+    let tunnel = state.tunnel.clone();
+    let bounded = limit.min(1024);
+    tokio::task::spawn_blocking(move || {
+        let stats = tunnel.statistics();
+        let (up, down) = stats.snapshot();
+        let connection_count = stats.active_connection_count();
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
+        )]
+        let upload = up as i64;
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
+        )]
+        let download = down as i64;
+        serde_json::to_string(&ConnectionsLimitedResponse {
+            upload_total: upload,
+            download_total: download,
+            memory,
+            connection_count,
+            connections: stats.active_connections_limited(bounded),
+        })
+        .unwrap_or_else(|_| {
+            "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connectionCount\":0,\"connections\":[]}".into()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connectionCount\":0,\"connections\":[]}".into()
+    })
+}
+
 async fn get_connections(
     State(state): State<Arc<AppState>>,
     Query(params): Query<ConnectionsParams>,
@@ -1468,6 +1526,8 @@ async fn get_connections(
 
     let body = if params.summary.unwrap_or(false) {
         connections_summary_json(&state).await
+    } else if let Some(limit) = params.limit {
+        connections_limited_json(&state, limit).await
     } else {
         connections_json(&state).await
     };
