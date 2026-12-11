@@ -364,6 +364,48 @@ async fn release_standalone_dns_for_tun(dns_server: &RwLock<Option<DnsServerHand
 /// subscription-owned sections (issue #514).
 pub static CONFIG_MUTATION: Mutex<()> = Mutex::const_new(());
 
+const SLOW_MUTATION_WAIT_THRESHOLD: Duration = Duration::from_millis(200);
+const SLOW_API_REQUEST_THRESHOLD: Duration = Duration::from_millis(500);
+
+pub(crate) async fn lock_config_mutation(op: &'static str) -> tokio::sync::MutexGuard<'static, ()> {
+    let started = std::time::Instant::now();
+    let guard = CONFIG_MUTATION.lock().await;
+    let waited = started.elapsed();
+    if waited >= SLOW_MUTATION_WAIT_THRESHOLD {
+        tracing::warn!(
+            op,
+            waited_ms = waited.as_millis() as u64,
+            "controller operation waited on CONFIG_MUTATION lock"
+        );
+    }
+    guard
+}
+
+async fn log_slow_api_requests(req: Request, next: axum::middleware::Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let is_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let started = std::time::Instant::now();
+    let response = next.run(req).await;
+    if !is_upgrade && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_API_REQUEST_THRESHOLD {
+            tracing::warn!(
+                method = %method,
+                path = %path,
+                status = response.status().as_u16(),
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow controller API request"
+            );
+        }
+    }
+    response
+}
+
 impl AppState {
     fn auth_required(&self) -> bool {
         self.secret.as_deref().is_some_and(|s| !s.is_empty())
@@ -769,7 +811,9 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             .route("/ui/{*rest}", get(ui::serve_ui))
     };
 
-    let router = router.layer(middleware::map_request(assume_json_body));
+    let router = router
+        .layer(middleware::from_fn(log_slow_api_requests))
+        .layer(middleware::map_request(assume_json_body));
     // CORS answers preflights outside Bearer auth on every transport —
     // upstream mounts the middleware on the router itself. Deliberate
     // divergence (issue #974): the no-secret mode keeps its no-grants
@@ -1278,9 +1322,20 @@ struct ConnectionsResponse<'a> {
     connections: meow_tunnel::statistics::ActiveConnectionsView<'a>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionsSummaryResponse {
+    upload_total: i64,
+    download_total: i64,
+    memory: u64,
+    connection_count: usize,
+    connections: [(); 0],
+}
+
 #[derive(Deserialize)]
 struct ConnectionsParams {
     interval: Option<String>,
+    summary: Option<bool>,
 }
 
 /// Floor for the `/connections` WebSocket push interval. Each tick
@@ -1311,9 +1366,10 @@ fn parse_connections_interval(raw: Option<&str>) -> Option<u64> {
     }
 }
 
-async fn connections_json(state: &AppState) -> String {
+async fn connections_summary_json(state: &AppState) -> String {
     let stats = state.tunnel.statistics();
     let (up, down) = stats.snapshot();
+    let connection_count = stats.active_connection_count();
     let memory = read_rss_bytes().await;
     #[allow(
         clippy::unnecessary_cast,
@@ -1325,12 +1381,45 @@ async fn connections_json(state: &AppState) -> String {
         reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
     )]
     let download = down as i64;
-    serde_json::to_string(&ConnectionsResponse {
+    serde_json::to_string(&ConnectionsSummaryResponse {
         upload_total: upload,
         download_total: download,
         memory,
-        connections: stats.active_connections_view(),
+        connection_count,
+        connections: [],
     })
+    .unwrap_or_else(|_| {
+        "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connectionCount\":0,\"connections\":[]}".into()
+    })
+}
+
+async fn connections_json(state: &AppState) -> String {
+    let memory = read_rss_bytes().await;
+    let tunnel = state.tunnel.clone();
+    tokio::task::spawn_blocking(move || {
+        let stats = tunnel.statistics();
+        let (up, down) = stats.snapshot();
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
+        )]
+        let upload = up as i64;
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
+        )]
+        let download = down as i64;
+        serde_json::to_string(&ConnectionsResponse {
+            upload_total: upload,
+            download_total: download,
+            memory,
+            connections: stats.active_connections_view(),
+        })
+        .unwrap_or_else(|_| {
+            "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connections\":[]}".into()
+        })
+    })
+    .await
     .unwrap_or_else(|_| {
         "{\"uploadTotal\":0,\"downloadTotal\":0,\"memory\":0,\"connections\":[]}".into()
     })
@@ -1377,7 +1466,11 @@ async fn get_connections(
         });
     }
 
-    let body = connections_json(&state).await;
+    let body = if params.summary.unwrap_or(false) {
+        connections_summary_json(&state).await
+    } else {
+        connections_json(&state).await
+    };
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
@@ -1415,7 +1508,7 @@ async fn set_connection_history(
     if !state.auth_required() {
         return msg_err(StatusCode::UNAUTHORIZED, "Unauthorized");
     }
-    let _commit = CONFIG_MUTATION.lock().await;
+    let _commit = lock_config_mutation("set_connection_history").await;
     state.tunnel.set_session_connection_notes(toggle.enabled);
     let status = state.tunnel.statistics().history_status();
     ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response()
@@ -1902,7 +1995,7 @@ async fn update_configs(
     // Enter the shared mutation lane before applying anything: a bare
     // `raw_config.write()` here would race a concurrent PUT /configs,
     // whose candidate swap would clobber the patched fields (issue #514).
-    let mutation = CONFIG_MUTATION.lock().await;
+    let mutation = lock_config_mutation("update_configs").await;
     let ports_changed = {
         let raw = state.raw_config.read();
         if let Some(field) = changed_startup_patch_field(&raw, &body.startup_fields) {

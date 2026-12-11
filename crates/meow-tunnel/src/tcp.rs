@@ -729,10 +729,11 @@ where
                 }
                 Err(e) => {
                     warn!(
-                        "{} {} dial error using {}: {}",
+                        "{} {} dial error using {} after {} ms: {}",
                         metadata.conn_type,
                         metadata.remote_address(),
                         DialVia::new(proxy.as_ref(), pick, &metadata),
+                        started.elapsed().as_millis(),
                         e
                     );
                     conn_note!(

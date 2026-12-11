@@ -1235,7 +1235,7 @@ pub(super) async fn put_configs(
                 );
             }
             // Keep the startup read and the commit in the same mutation lane.
-            startup_mutation = Some(CONFIG_MUTATION.lock().await);
+            startup_mutation = Some(super::lock_config_mutation("put_configs_startup").await);
             Some(path.to_owned())
         }
         path => path,
@@ -1336,7 +1336,7 @@ pub(super) async fn put_configs(
     // `tun:`, so the running listener's binding already covers them.)
     let mutation = match startup_mutation {
         Some(mutation) => mutation,
-        None => CONFIG_MUTATION.lock().await,
+        None => super::lock_config_mutation("put_configs").await,
     };
     // A module edit, including removal of the last module, must commit
     // both the composed rules and resolver or leave the last version live.
@@ -2518,7 +2518,7 @@ pub(super) async fn update_geodata(
     State(state): State<Arc<AppState>>,
     embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
 ) -> Response {
-    let mutation = CONFIG_MUTATION.lock().await;
+    let mutation = super::lock_config_mutation("update_geodata").await;
     let raw = state.raw_config.read().clone();
     let geo = match meow_config::geodata::parse_geodata(&raw) {
         Ok(geo) => geo,
