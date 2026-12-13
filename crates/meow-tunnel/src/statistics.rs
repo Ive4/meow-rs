@@ -17,6 +17,7 @@
 // Breaking change permitted by ADR-0009.
 
 use crate::app_lookup;
+use crate::udp::NatBinding;
 use dashmap::DashMap;
 use meow_common::atomic::{AtomicI, Int};
 use meow_common::conn_notes::{ConnNotes, ConnectionDiagnostic};
@@ -28,7 +29,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -78,6 +79,7 @@ pub struct ConnCounters {
     // Stored in the existing Arc so cancellation adds no setup allocation.
     closed: AtomicBool,
     close_notify: tokio::sync::Notify,
+    poll_wakers: parking_lot::Mutex<Option<Box<[Option<std::task::Waker>; 2]>>>,
     /// The connection's notes when the tunnel records them (see
     /// `Tunnel::set_connection_notes`). Kept here, not on `ConnectionInfo`,
     /// so the info struct keeps its size and the list JSON its shape; only
@@ -260,6 +262,7 @@ impl ConnCounters {
             download: AtomicI::new(0),
             closed: AtomicBool::new(false),
             close_notify: tokio::sync::Notify::new(),
+            poll_wakers: parking_lot::Mutex::new(None),
             notes,
             proxy,
             ledger,
@@ -362,8 +365,34 @@ impl ConnCounters {
     }
 
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        let wakers = {
+            let mut guard = self.poll_wakers.lock();
+            self.closed.store(true, Ordering::Release);
+            guard.take()
+        };
         self.close_notify.notify_waiters();
+        if let Some(slots) = wakers {
+            for waker in (*slots).into_iter().flatten() {
+                waker.wake();
+            }
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_close_waker(&self, slot: usize, waker: &std::task::Waker) -> bool {
+        let mut guard = self.poll_wakers.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        let slots = guard.get_or_insert_with(|| Box::new([None, None]));
+        match &mut slots[slot] {
+            Some(existing) if existing.will_wake(waker) => {}
+            slot_ref => *slot_ref = Some(waker.clone()),
+        }
+        false
     }
 
     pub(crate) async fn closed(&self) {
@@ -375,10 +404,6 @@ impl ConnCounters {
         if !self.closed.load(Ordering::Acquire) {
             notified.await;
         }
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
     }
 
     pub fn upload_bytes(&self) -> Int {
@@ -508,6 +533,9 @@ pub struct Statistics {
     /// Live UDP flows the traffic ledger files, by counters address, so a
     /// settle reaches them as it reaches the connections.
     udp_flows: DashMap<usize, Arc<ConnCounters>>,
+    /// Only controller-visible Tunnel::handle_udp sessions need a handle.
+    /// Listener-owned flows watch controller cancellation in their relay tasks.
+    udp_nat: Mutex<HashMap<Uuid, NatBinding>>,
     /// Proxy names the traffic ledger filed with no
     /// [`Self::proxy_traffic`] entry to share them from: every one while
     /// headless, and `dialer-proxy` members yet to carry a hop.
@@ -634,6 +662,7 @@ impl Statistics {
             rule_match: Arc::new(RuleMatchCounters::new()),
             proxy_traffic: DashMap::new(),
             udp_flows: DashMap::new(),
+            udp_nat: Mutex::new(HashMap::new()),
             ledger_names: DashMap::new(),
             process_policy: Mutex::new(Arc::new(ProcessLookupPolicy::default())),
         }
@@ -731,13 +760,15 @@ impl Statistics {
     /// `dialer-proxy` hop `via` carries: the proxy's totals, and the
     /// flow's row in the traffic ledger while it records. End it with
     /// [`Self::end_udp_flow`].
-    pub(crate) fn begin_udp_flow(
+    pub(crate) fn begin_udp_flow<'a>(
         &self,
-        leaf: &str,
+        leaf: &'a str,
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
         metadata: &Metadata,
         notes: Option<ConnNotes>,
-    ) -> Arc<ConnCounters> {
+        (rule, rule_payload): (&str, &str),
+        groups: impl IntoIterator<Item = &'a str>,
+    ) -> (Option<Uuid>, Arc<ConnCounters>) {
         let proxy = self.proxy_counters(leaf);
         let counters = ConnCounters::filed(
             notes,
@@ -747,16 +778,70 @@ impl Statistics {
             || Some(self.route(self.proxy_name(leaf), via())),
             &self.process_policy(),
         );
-        if counters.ledger.is_some() {
-            self.udp_flows
-                .insert(Arc::as_ptr(&counters).addr(), Arc::clone(&counters));
+        let id = if self.is_headless() {
+            if counters.ledger.is_some() {
+                self.udp_flows
+                    .insert(Arc::as_ptr(&counters).addr(), Arc::clone(&counters));
+            }
+            None
+        } else {
+            let id = Uuid::new_v4();
+            let mut snapshot = metadata.pure();
+            snapshot.network = meow_common::Network::Udp;
+            self.connections.insert(
+                id,
+                ConnectionInfo {
+                    id,
+                    metadata: Arc::new(snapshot),
+                    counters: Arc::clone(&counters),
+                    start: chrono_now(),
+                    chains: std::iter::once(leaf)
+                        .chain(groups)
+                        .map(|name| self.proxy_name(name))
+                        .collect(),
+                    rule: rule.into(),
+                    rule_payload: rule_payload.into(),
+                },
+            );
+            Some(id)
+        };
+        (id, counters)
+    }
+
+    /// Register only a live NAT winner. Pin the row until the binding is
+    /// visible, so a racing close either sees the handle or wins outright.
+    pub(crate) fn bind_udp_session(&self, id: Uuid, binding: NatBinding) -> bool {
+        let Some(_row) = self.connections.get(&id) else {
+            return false;
+        };
+        self.udp_nat.lock().insert(id, binding);
+        true
+    }
+
+    fn close_udp_session(&self, id: Uuid) {
+        // Dropping a NAT entry may reenter end_udp_flow. Hold neither the
+        // connection shard nor this lock while evicting or closing a socket.
+        let binding = self.udp_nat.lock().remove(&id);
+        if let Some(binding) = binding {
+            binding.close();
         }
-        counters
     }
 
     /// See [`Self::begin_udp_flow`].
-    pub(crate) fn end_udp_flow(&self, counters: &Arc<ConnCounters>) {
-        self.udp_flows.remove(&Arc::as_ptr(counters).addr());
+    pub(crate) fn end_udp_flow(&self, id: Option<Uuid>, counters: &Arc<ConnCounters>) {
+        if let Some(id) = id {
+            let removed = self.connections.remove(&id);
+            self.udp_nat.lock().remove(&id);
+            counters.settle_ledger();
+            if let Some((_, info)) = removed {
+                if counters.upload_bytes() > 0 || counters.download_bytes() > 0 {
+                    self.remember_closed(info);
+                }
+            }
+            return;
+        } else if counters.ledger.is_some() {
+            self.udp_flows.remove(&Arc::as_ptr(counters).addr());
+        }
         counters.settle_ledger();
     }
 
@@ -927,6 +1012,9 @@ impl Statistics {
             return false;
         };
         info.counters.close();
+        if info.metadata.network == meow_common::Network::Udp {
+            self.close_udp_session(id);
+        }
         info.counters.settle_ledger();
         self.remember_closed(info);
         true
@@ -1112,10 +1200,10 @@ impl Statistics {
     /// Request closure of all tracked connections and remove their entries.
     /// Returns the number of closure requests, not completed socket teardowns.
     pub fn close_all_connections_counted(&self) -> usize {
-        self.close_tracked_connections(false, |_| true)
+        self.close_matching_connections(true, |_| true)
     }
 
-    /// Close tracked TCP connections matching a leaf filter. `should_close`
+    /// Close TCP flows during a routing reload, with a leaf filter: `should_close`
     /// receives the connection's committed leaf name (`chains[0]`; `None` for
     /// entries that never resolved one) and returns whether it is closed.
     /// Surviving entries keep tracking untouched — used so `type: dns` leaf
@@ -1125,25 +1213,30 @@ impl Statistics {
         &self,
         should_close: impl Fn(Option<&str>) -> bool,
     ) -> usize {
-        self.close_tracked_connections(true, should_close)
+        self.close_matching_connections(false, should_close)
     }
 
-    fn close_tracked_connections(
+    fn close_matching_connections(
         &self,
-        tcp_only: bool,
+        include_udp: bool,
         should_close: impl Fn(Option<&str>) -> bool,
     ) -> usize {
         let mut closed = 0;
         // Signal and remove under the same shard lock. A separate iteration
         // followed by clear could erase newly inserted, unsignalled entries.
         let mut noted = Vec::new();
+        let mut udp = Vec::new();
         self.connections.retain(|_, info| {
-            if (tcp_only && info.metadata.network != meow_common::Network::Tcp)
-                || !should_close(info.chains.first().map(std::convert::AsRef::as_ref))
-            {
+            if !include_udp && info.metadata.network == meow_common::Network::Udp {
+                return true;
+            }
+            if !should_close(info.chains.first().map(std::convert::AsRef::as_ref)) {
                 return true;
             }
             info.counters.close();
+            if info.metadata.network == meow_common::Network::Udp {
+                udp.push(info.id);
+            }
             info.counters.settle_ledger();
             closed += 1;
             if info.counters.notes.is_some() {
@@ -1151,6 +1244,9 @@ impl Statistics {
             }
             false
         });
+        for id in udp {
+            self.close_udp_session(id);
+        }
         for info in noted {
             self.remember_closed(info);
         }
@@ -1197,9 +1293,7 @@ impl ProxyTrafficSource for Statistics {
 impl traffic_ledger::Source for Statistics {
     fn settle(&self) {
         for entry in &self.connections {
-            if entry.metadata.network == meow_common::Network::Tcp {
-                entry.counters.settle_ledger();
-            }
+            entry.counters.settle_ledger();
         }
         if let Some(connections) = self.headless_connections.get() {
             for entry in connections {
@@ -1361,6 +1455,7 @@ mod ledger_tests {
             download: AtomicI::new(0),
             closed: AtomicBool::new(true),
             close_notify: tokio::sync::Notify::new(),
+            poll_wakers: parking_lot::Mutex::new(None),
             notes: None,
             proxy: None,
             ledger: Some(tag),
@@ -1638,12 +1733,12 @@ mod ledger_tests {
             dst_ip: Some("198.51.100.207".parse().unwrap()),
             ..Metadata::default()
         };
-        let flow = stats.begin_udp_flow("DIRECT", || None, &udp, None);
+        let (id, flow) = stats.begin_udp_flow("DIRECT", || None, &udp, None, ("", ""), []);
         stats.record_upload(&flow, 4);
         // A UDP flow is one request however often it settles.
         assert_eq!(report("198.51.100.207", GroupBy::Host).requests, 1);
         stats.record_upload(&flow, 3);
-        stats.end_udp_flow(&flow);
+        stats.end_udp_flow(id, &flow);
         drop(flow);
         // One that never sent (a dial that lost the race for its NAT entry)
         // is none.
@@ -1651,8 +1746,8 @@ mod ledger_tests {
             dst_ip: Some("198.51.100.208".parse().unwrap()),
             ..Metadata::default()
         };
-        let lost = stats.begin_udp_flow("DIRECT", || None, &idle, None);
-        stats.end_udp_flow(&lost);
+        let (id, lost) = stats.begin_udp_flow("DIRECT", || None, &idle, None, ("", ""), []);
+        stats.end_udp_flow(id, &lost);
         drop(lost);
         assert!(report("198.51.100.208", GroupBy::Host).rows.is_empty());
 
@@ -1691,14 +1786,16 @@ mod ledger_tests {
             dst_ip: Some("198.51.100.209".parse().unwrap()),
             ..Metadata::default()
         };
-        let flow = stats.begin_udp_flow(
+        let (id, flow) = stats.begin_udp_flow(
             "Ledger Chained",
             || Some(Arc::clone(&front)),
             &chained_udp,
             None,
+            ("", ""),
+            [],
         );
         stats.record_upload(&flow, 2);
-        stats.end_udp_flow(&flow);
+        stats.end_udp_flow(id, &flow);
         drop(flow);
         let policies = |host: &str| {
             let report = report(host, GroupBy::Policy);

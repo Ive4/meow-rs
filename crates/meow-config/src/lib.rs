@@ -212,48 +212,22 @@ pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
 }
 
-/// Effective strictness for operator-authored `rules:`, `sub-rules:`, and
-/// local rule-provider payloads. Issue #1062 deliberately splits this from
-/// the broad `strict` knob: omission is strict for local routing policy,
-/// while only an explicit `strict: false` selects the historical lenient
-/// rule admission. The broad proxy/DNS/provider-feed policy still defaults
-/// to lenient and must keep using `raw.strict.unwrap_or(false)`.
 pub fn effective_rule_strict(raw_strict: Option<bool>) -> bool {
     raw_strict.unwrap_or(true)
 }
 
-/// Override for the effective rule-admission policy of one build, supplied
-/// by the forced API retry so lenient degradation of unrelated sections
-/// cannot launder invalid routing policy into a persisted document
-/// (issue #1062). `strict` is the effective strictness the candidate's own
-/// `strict` key selects; `strict_key_present` preserves whether the
-/// candidate document spelled the key at all — subscription-contributed
-/// rules keep their feed leniency only under the omitted spelling, and the
-/// retry's `strict = Some(false)` clone must not rewrite that provenance
-/// (issue #1062 review).
+pub fn effective_dead_domain_strict(raw_strict: Option<bool>) -> bool {
+    raw_strict.unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RuleAdmissionOverride {
     pub strict: bool,
     pub strict_key_present: bool,
 }
 
-/// Indexes of `rules:` items tracked as subscription contributions. Only an
-/// omitted `strict` key needs this split: explicit `true` historically
-/// strict-checked the merged table and explicit `false` is lenient already.
-/// `strict_key_present` is that spelling decision, threaded explicitly so a
-/// build lane cloning the document with a mutated key (the forced retry)
-/// cannot destroy the provenance.
-///
-/// Attribution is deliberately conservative (issue #1062 review): plain
-/// string matching cannot tell a subscription-contributed copy apart from
-/// an identical operator-authored one, and ownership of a shared string can
-/// shift when rules are edited or deleted. Leniency therefore applies only
-/// when the tracked claims cover EVERY physical copy of a string — no
-/// operator copy can then exist, so nothing operator-authored ever receives
-/// feed leniency. The cost is the reverse coincidence: when the operator
-/// duplicates a feed rule verbatim, the feed's own copies lose leniency
-/// too and the string strict-checks — a fail-closed direction, and the
-/// operator can disambiguate with `strict: false`.
+/// Grant subscription leniency only when tracked claims cover every copy of
+/// a rule string, so ambiguous operator duplicates stay fail-closed.
 fn subscription_lenient_rule_indices(
     raw: &raw::RawConfig,
     strict_key_present: bool,
@@ -327,19 +301,12 @@ fn download_proxy_declared_resolvable(
     }
 }
 
-/// Validate only the operator-authored rule admission policy for a forced
-/// API candidate. The normal rebuild can stop before rule parsing when an
-/// unrelated section is defective; the force fallback uses this independent
-/// check so it cannot persist malformed `rules:`/`sub-rules:` or a malformed
-/// local rule-provider payload under an omitted/`true` `strict` key. Geo
-/// databases are deliberately empty stand-ins here: this is shape admission,
-/// not route semantics, and GEOSITE/GEOIP data availability remains the
-/// loader's existing runtime concern.
 pub fn validate_rule_admission_candidate(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
     let rule_strict = effective_rule_strict(raw.strict);
+    let dead_domain_strict = effective_dead_domain_strict(raw.strict);
     let ctx = meow_rules::ParserContext {
         geoip: Some(Arc::new(meow_rules::country_index::CountryIndex::default())),
         asn: Some(Arc::new(meow_rules::asn_index::AsnIndex::default())),
@@ -347,19 +314,8 @@ pub fn validate_rule_admission_candidate(
     };
 
     if let Some(providers) = raw.rule_providers.as_ref() {
-        // The real build rejects escaping payload/cache paths up front for
-        // every provider definition, referenced or not, in every strictness
-        // mode (issue #429). Force admission must propagate that same
-        // document verdict: merely leaving the provider out of the stand-in
-        // registry below is indistinguishable from an unused declaration and
-        // would let the verbatim fallback persist a config the next boot
-        // rejects (issue #1062 BREAKER review).
         rule_provider::validate_paths(providers, cache_dir)?;
 
-        // Parse local user-authored payloads with the same checked builders
-        // as the real load. Broad provider-definition strictness stays
-        // lenient here: force is allowed to bypass unrelated provider
-        // defects, but never the payload policy the document will persist.
         let local: HashMap<_, _> = providers
             .iter()
             .filter(|(_, cfg)| matches!(cfg.provider_type.as_str(), "inline" | "file"))
@@ -384,23 +340,12 @@ pub fn validate_rule_admission_candidate(
         }
     }
 
-    // Rule-provider availability is part of rule shape only insofar as a
-    // minimally well-formed declaration registers a name. File/HTTP
-    // acquisition failures and remote payload defects still register empty
-    // sets; those operational concerns must not make this dry-run reject a
-    // syntactically valid rule.
     let mut rulesets: HashMap<String, Arc<dyn meow_rules::RuleSet>> = HashMap::new();
     if let Some(providers) = raw.rule_providers.as_ref() {
         for (name, cfg) in providers {
             let Ok(behavior) = cfg.behavior.parse::<meow_rules::RuleSetBehavior>() else {
                 continue;
             };
-            // Mirror the real loader's format handling per type (issue
-            // #1062 review): an inline payload is config-authored text the
-            // loader parses regardless of `format:` — the key only reports,
-            // and an unparseable or absent one defaults to yaml — while
-            // file/http treat an unparseable `format:` as a definition
-            // defect that drops the provider leniently at boot.
             let format_ok = match cfg.provider_type.as_str() {
                 "inline" => true,
                 _ => cfg
@@ -408,12 +353,6 @@ pub fn validate_rule_admission_candidate(
                     .as_deref()
                     .is_none_or(|format| format.parse::<meow_rules::RuleSetFormat>().is_ok()),
             };
-            // The boot validates every provider path before any load pass
-            // and fails the whole build on a containment escape (issue
-            // #429) — in every mode, strict or lenient — so a definition
-            // whose path does not resolve can never register. The stand-in
-            // must replicate that gate or a referencing `RULE-SET` waves
-            // through a document the next boot rejects (issue #1062 review).
             let path_ok = rule_provider::resolve_path(cfg, cache_dir, name, false).is_ok();
             let resolves = format_ok
                 && path_ok
@@ -435,9 +374,13 @@ pub fn validate_rule_admission_candidate(
     }
 
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &rulesets, &ctx, rule_strict)?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(
+            map,
+            &rulesets,
+            &ctx,
+            rule_strict,
+            dead_domain_strict,
+        )?,
         _ => HashMap::new(),
     };
     if let Some(raw_rules) = raw.rules.as_deref() {
@@ -448,6 +391,7 @@ pub fn validate_rule_admission_candidate(
             &ctx,
             &sub_rules,
             rule_strict,
+            dead_domain_strict,
             Some(&lenient_items),
         )?;
         for (index, line) in raw_rules.iter().enumerate() {
@@ -1289,6 +1233,9 @@ pub struct TunConfig {
         skip_serializing_if = "meow_common::tun_routes::TunRouteLists::is_empty"
     )]
     pub route_lists: meow_common::tun_routes::TunRouteLists,
+    /// Destination CIDRs normalized for policy routing (mirrors `route_lists.exclude`).
+    #[serde(default)]
+    pub route_exclude_address: Vec<ipnet::IpNet>,
     /// Physical interface outbound sockets bind to for global or explicit routes.
     /// `None` auto-detects from the default route at listener startup.
     pub outbound_interface: Option<String>,
@@ -1360,6 +1307,7 @@ impl Default for TunConfig {
             auto_route: true,
             route_mode: TunRouteMode::default(),
             route_lists: Default::default(),
+            route_exclude_address: Vec::new(),
             outbound_interface: None,
             dns_hijack: true,
             udp_timeout: std::time::Duration::from_secs(60),
@@ -1451,9 +1399,97 @@ pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error
     Ok(())
 }
 
+/// Validate a TUN section against the candidate DNS configuration before
+/// committing a reload or stopping the current listener.
+pub fn parse_tun_config_with_dns(
+    tun: Option<&raw::RawTun>,
+    max_connections: Option<usize>,
+    dns: Option<&raw::RawDns>,
+) -> anyhow::Result<TunConfig> {
+    let range = dns.and_then(|d| d.fake_ip_range.as_deref());
+    let tun = parse_tun_config(tun, max_connections, range)?;
+    check_fake_ip_exclusions("tun", &tun.route_exclude_address, dns)?;
+    Ok(tun)
+}
+
+// The allocator and DNS redirect use the whole pool. A hole in the route
+// could send a synthetic address onto the physical network. Match the
+// active pools in dns_parser, including the implicit IPv4 default and a
+// possible IPv6-only primary pool.
+fn check_fake_ip_exclusions(
+    owner: &str,
+    excluded: &[ipnet::IpNet],
+    dns: Option<&raw::RawDns>,
+) -> anyhow::Result<()> {
+    let Some(dns) =
+        dns.filter(|d| d.enable == Some(true) && d.enhanced_mode.as_deref() == Some("fake-ip"))
+    else {
+        return Ok(());
+    };
+    if excluded.is_empty() {
+        return Ok(());
+    }
+    let primary = dns
+        .fake_ip_range
+        .as_deref()
+        .unwrap_or(dns_parser::DEFAULT_FAKE_IP_RANGE_V4);
+    let pool: ipnet::IpNet = primary
+        .parse()
+        .map_err(|e| anyhow::anyhow!("dns.fake-ip-range '{primary}' is not a valid CIDR: {e}"))?;
+
+    // dns_parser installs range6 last, replacing a primary IPv6 pool.
+    // An IPv4 primary (including the default) remains active alongside it.
+    if matches!(pool, ipnet::IpNet::V4(_)) || dns.fake_ip_range6.is_none() {
+        check_excluded_pool(owner, excluded, "dns.fake-ip-range", pool)?;
+    }
+    if let Some(range) = &dns.fake_ip_range6 {
+        let v6: ipnet::Ipv6Net = range.parse().map_err(|e| {
+            anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
+        })?;
+        check_excluded_pool(owner, excluded, "dns.fake-ip-range6", v6.into())?;
+    }
+    Ok(())
+}
+
+fn check_excluded_pool(
+    owner: &str,
+    excluded: &[ipnet::IpNet],
+    source: &str,
+    pool: ipnet::IpNet,
+) -> anyhow::Result<()> {
+    if let Some(net) = excluded
+        .iter()
+        .find(|net| net.contains(&pool.network()) || pool.contains(&net.network()))
+    {
+        anyhow::bail!("{owner}.route-exclude-address {net} overlaps {source} {pool}");
+    }
+    Ok(())
+}
+
+impl TunConfig {
+    /// A reload may retain the prior resolver. Check the pools that will
+    /// serve queries even when the raw DNS configuration no longer describes them.
+    pub fn check_resolver_exclusions(&self, resolver: &meow_dns::Resolver) -> anyhow::Result<()> {
+        for pool in resolver
+            .fake_ip_v4_net()
+            .into_iter()
+            .chain(resolver.fake_ip_v6_net())
+        {
+            check_excluded_pool(
+                "tun",
+                &self.route_exclude_address,
+                "the active fake-IP pool",
+                pool,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Parse and validate the raw `tun:` block. Returns `TunConfig::default()`
 /// (disabled) when the block is absent. `fake_ip_range` is the config's
-/// `dns.fake-ip-range`, which sets the default `inet4-address`.
+/// `dns.fake-ip-range`, which sets the default `inet4-address`. Use
+/// [`parse_tun_config_with_dns`] for full pool overlap validation.
 pub fn parse_tun_config(
     raw: Option<&raw::RawTun>,
     global_max_connections: Option<usize>,
@@ -1560,6 +1596,12 @@ pub fn parse_tun_config(
         !r.enable || auto_route,
         !r.enable || inet6_address.is_some(),
     )?;
+    check_tun_device_subnet_overlap(
+        "tun.route-exclude-address",
+        &route_lists.exclude,
+        inet4_address,
+        inet6_address,
+    )?;
     let bind_outbound = global || (auto_route && !route_lists.is_empty());
     let outbound_interface = raw_outbound_interface(r);
     if outbound_interface.is_some() && !bind_outbound {
@@ -1575,6 +1617,7 @@ pub fn parse_tun_config(
         inet6_address,
         auto_route,
         route_mode,
+        route_exclude_address: route_lists.exclude.clone(),
         route_lists,
         outbound_interface,
         dns_hijack,
@@ -1627,6 +1670,23 @@ fn parse_tun_route_cidrs(
         cidrs.push(cidr.trunc());
     }
     Ok(ipnet::IpNet::aggregate(&cidrs))
+}
+
+fn check_tun_device_subnet_overlap(
+    key: &str,
+    nets: &[ipnet::IpNet],
+    v4: ipnet::Ipv4Net,
+    v6: Option<ipnet::Ipv6Net>,
+) -> anyhow::Result<()> {
+    for dev in std::iter::once(ipnet::IpNet::from(v4)).chain(v6.map(ipnet::IpNet::from)) {
+        anyhow::ensure!(
+            !nets
+                .iter()
+                .any(|net| net.contains(&dev.network()) || dev.contains(&net.network())),
+            "{key} overlaps the TUN device subnet {dev}"
+        );
+    }
+    Ok(())
 }
 
 fn parse_tun_stack(raw: Option<&serde_json::Value>) -> TunStack {
@@ -1789,6 +1849,12 @@ pub fn parse_named_tun_config(
         auto_route,
         inet6_address.is_some(),
     )?;
+    check_tun_device_subnet_overlap(
+        &format!("listeners[{name}].route-exclude-address"),
+        &route_lists.exclude,
+        inet4_address,
+        inet6_address,
+    )?;
     let bind_outbound = global || (auto_route && !route_lists.is_empty());
     let outbound_interface = raw_l.outbound_interface.clone().filter(|s| !s.is_empty());
     if outbound_interface.is_some() && !bind_outbound {
@@ -1804,6 +1870,7 @@ pub fn parse_named_tun_config(
         inet6_address,
         auto_route,
         route_mode,
+        route_exclude_address: route_lists.exclude.clone(),
         route_lists,
         outbound_interface,
         dns_hijack,
@@ -5109,22 +5176,7 @@ fn rebuild_from_raw_impl(
     // key the typed schema dropped. Runs on every rebuild pass — startup's
     // `-t`/load passes and `PUT`/`PATCH /configs` rebuilds all re-emit.
     validation::validate_and_warn(raw);
-    // Top-level `strict: true` (issue #533): warn-skipped defects in
-    // *operator-authored* content become hard errors — proxies,
-    // proxy-groups and rules are covered inside
-    // `build_proxy_layer`/`parse_rules_full`; provider definitions, and
-    // `file:`/`inline:` provider payloads, are gated at their load sites
-    // (a `file:` proxy-provider's payload is validated in
-    // `materialize_proxy_providers`, the rule-provider loads are sync).
-    // Remote payload bytes — http provider/subscription GETs and their
-    // on-disk caches — are third-party content: under strict they degrade
-    // to registered-empty + background retry instead of failing the
-    // build, so a remote feed cannot veto the daemon (Option C origin
-    // split).
     let strict = raw.strict.unwrap_or(false);
-    // Issue #1062: omission is strict only for operator-authored routing
-    // policy. Keep the broad lenient default above for proxies, DNS,
-    // provider definitions, and third-party feeds.
     let rule_strict =
         rule_admission_override.map_or_else(|| effective_rule_strict(raw.strict), |o| o.strict);
 
@@ -5314,13 +5366,19 @@ fn rebuild_from_raw_impl(
     require_rule_provider_payloads(raw, &rule_providers)?;
     let ruleset_map = rule_provider::live_ruleset_map(&rule_providers);
 
-    // Parse sub-rules before top-level rules so that SUB-RULE entries in
-    // `rules:` can resolve against already-built blocks.
+    let strict_key_present =
+        rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
+    let dead_domain_strict = rule_strict && strict_key_present;
+
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, rule_strict)
-                .map_err(|e| rule_admission_err(&e))?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(
+            map,
+            &ruleset_map,
+            ctx,
+            rule_strict,
+            dead_domain_strict,
+        )
+        .map_err(|e| rule_admission_err(&e))?,
         _ => HashMap::new(),
     };
     let strict_key_present =
@@ -5332,6 +5390,7 @@ fn rebuild_from_raw_impl(
         ctx,
         &sub_rules,
         rule_strict,
+        dead_domain_strict,
         &subscription_lenient_items,
         |name| proxies.contains_key(name),
     )
@@ -10011,12 +10070,6 @@ fn build_named_listeners(
     default_bind: &str,
     global_tproxy_sni: bool,
 ) -> Result<Vec<NamedListener>, anyhow::Error> {
-    // An explicit `sniffer:` block — even `enable: false` — is the newer,
-    // deliberate knob: the deprecated `tproxy-sni` synthesis must not
-    // outlive it (its private runtime survives `with_sniffer`'s off
-    // state, so a global disable would still sniff). Deadens the global
-    // default for the shorthands below; per-listener `tproxy-sni` is
-    // deadened inside `parse_listener_spec`.
     let sniffer_declared = raw.sniffer.is_some();
     let global_tproxy_sni = global_tproxy_sni && !sniffer_declared;
     let mut result: Vec<NamedListener> = Vec::new();
@@ -10273,6 +10326,11 @@ fn build_named_listeners(
                 raw_l.rule.as_deref(),
             );
             let tun = parse_named_tun_config(raw_l, global_max_conns, raw.fake_ip_range())?;
+            check_fake_ip_exclusions(
+                &format!("listeners[{}]", raw_l.name),
+                &tun.route_exclude_address,
+                raw.dns.as_ref(),
+            )?;
             add(
                 &raw_l.name,
                 ListenerSpec::Tun(tun),
@@ -10699,7 +10757,7 @@ async fn build_config_inner(
     let (bind_addr, global_tproxy_sni) = listener_bind_inputs(&raw);
     let named_listeners = build_named_listeners(&raw, &bind_addr, global_tproxy_sni)?;
     // TUN inbound (issue #326) — parses `tun:`/`sniffer:` off raw only.
-    let tun = parse_tun_config(raw.tun.as_ref(), raw.max_connections, raw.fake_ip_range())?;
+    let tun = parse_tun_config_with_dns(raw.tun.as_ref(), raw.max_connections, raw.dns.as_ref())?;
     let sniffer = parse_sniffer_config(&raw, raw.strict.unwrap_or(false))?;
     let auth = Arc::new(
         auth::parse_auth_config(

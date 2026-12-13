@@ -112,11 +112,13 @@ two scopes, which rule the loop out differently:
 
 On Linux, macOS and Windows, `route-address` can replace the selected scope's
 default routes with a list of CIDRs. `route-exclude-address` subtracts CIDRs
-from the resulting routes. Both keys apply to the top-level `tun:` section
+from the resulting routes (and on Linux global scope also installs destination
+policy-routing exclusions). Both keys apply to the top-level `tun:` section
 and named TUN listeners with `auto-route` enabled. Meow binds its outbound
 sockets to the physical interface when installing these routes. On macOS,
 explicit routes must avoid all-zero network addresses to keep the physical
-default route reachable.
+default route reachable. Exclusions must leave the device subnets and active
+fake-IP pools intact.
 
 Flow handling is the same in both scopes:
 
@@ -162,6 +164,7 @@ as well when the device is given an `inet6-address`:
 tun:
   enable: true
   # auto-route: true                       # the default; `global` is the same
+  # route-exclude-address: [192.0.2.0/24]  # Linux global scope
   # outbound-interface: eth0               # optional; auto-detected from the default route
   # inet6-address: fdfe:dcba:9876::1/126   # optional; also capture IPv6
 ```
@@ -192,13 +195,16 @@ How each loop-avoidance piece works:
 
    | pref | IPv4 | IPv6 |
    |------|------|------|
+   | 9199 | `to <excluded CIDR> goto 9205` when configured | same with `inet6-address` |
    | 9200 | `not dport 53 lookup main suppress_prefixlength 0` | same |
    | 9201 | `iif lo from <device subnet> lookup 1835364215` | same |
    | 9202 | `iif lo from 0.0.0.0 lookup 1835364215` | `iif lo from ::/1 goto 9205` |
    | 9203 | | `iif lo from 8000::/1 goto 9205` |
    | 9204 | | `iif lo lookup 1835364215` |
-   | 9205 | | `nop` |
+   | 9205 | `nop` when IPv4 exclusions exist | `nop` |
 
+   - Rule 9199 skips the device rules for excluded destinations, even
+     on DNS port 53. After 9205, later host rules determine their route.
    - 9200: a main-table route more specific than the default — the LAN, a
      Docker bridge, a static route, the fake-ip range — keeps winning,
      except for DNS: a query to a LAN resolver still reaches `dns-hijack`.
@@ -219,7 +225,8 @@ How each loop-avoidance piece works:
      route is installed. Changing either pool on reload rebuilds these routes.
 
    The rules need a kernel with policy routing (`CONFIG_IP_MULTIPLE_TABLES`)
-   and the `dport` selector (Linux 4.17); without them meow warns and falls
+   and the `dport` selector (Linux 4.17). Without them, meow refuses to
+   start a TUN with exclusions. With no exclusions, it warns and falls
    back to the split routes below.
 
    **macOS and Windows install split default routes**: `0.0.0.0/1` and
@@ -343,7 +350,7 @@ Verification on a Linux host (or VM). Pick targets *off* the local subnet
 ```bash
 sudo ./meow -f config.yaml            # global scope active; the log shows
                                       #   outbound sockets bound to 'eth0'
-ip rule | grep '^92'                  # the policy rules (9200-9202)
+ip rule | grep -E '^(9199|920[0-5]):'  # includes any exclusions
 ip route show table 1835364215        # default dev meow-tun
 ip route get 1.1.1.1                  # dev meow-tun table 1835364215
 curl 1.1.1.1                          # IP literal — captured (check meow logs)
@@ -356,11 +363,11 @@ sudo tcpdump -ni meow-tun src host <eth0 address>          # stays empty
 # inbound: from another network, ssh / curl to the host still connects
 # with tun.inet6-address set:
 ip -6 addr show dev meow-tun          # the configured address
-ip -6 rule | grep '^92'               # 9200-9205
+ip -6 rule | grep -E '^(9199|920[0-5]):'
 curl 'http://[2606:4700:4700::1111]/' # IPv6 literal — captured (the reply needs
                                       #   IPv6 connectivity on the physical interface)
 # teardown: stop meow, then confirm the rules are gone:
-{ ip rule; ip -6 rule; } | grep -c '^92'   # → 0
+{ ip rule; ip -6 rule; } | grep -Ec '^(9199|920[0-5]):'   # → 0
 ```
 
 ### What was verified on Linux
@@ -569,7 +576,7 @@ Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: 
 | `inet6-address` | none | IPv6 CIDR assigned to the device, e.g. `fdfe:dcba:9876::1/126` — a string, or mihomo's list form (only the first entry is used). Only honoured in global scope, where it also captures IPv6 (experimental, see above); ignored with a warning otherwise. An invalid CIDR is a hard error. |
 | `auto-route` | `true` | What to route into the device at startup (removed on shutdown): `true` = everything the host sends, IPv6 too with `inet6-address` (global scope; Linux, macOS and Windows, fake-ip scope elsewhere); `global` = the same; `fake-ip` = the fake-ip range only; `false` = nothing. See *Route scopes*. |
 | `route-address` | scope defaults | CIDRs to capture when `auto-route` is enabled. |
-| `route-exclude-address` | `[]` | CIDRs to subtract from the routes captured by `auto-route`. |
+| `route-exclude-address` | `[]` | IPv4/IPv6 destination CIDRs to subtract from captured routes (and bypass via Linux policy routing in global mode). Nonempty lists require `auto-route` and cannot overlap device subnets or active fake-IP pools. |
 | `outbound-interface` | auto-detect | Physical interface bound to outbound sockets for global or explicit routes. Use the interface name on Linux/macOS (`eth0`, `en0`) or the alias on Windows (`Ethernet`). |
 | `dns-hijack` | on | In-process answering of UDP and TCP :53 flows entering the device, and in fake-ip mode the OS resolver redirect. Absent = on; a list with any `:53` entry = on; `[]` = off. Non-`:53` entries warn and are ignored. |
 | `stack` | `lwip` | On Linux, `system` hands TCP to the kernel by rewriting packet addresses to a listener on the device address and back. This NAT requires `inet4-address` to have a /31 or wider subnet. DIRECT flows can splice in the kernel. The Rust packet pump parses and builds UDP packets. IP fragments and IPv6 extension headers go to lwIP for UDP reassembly, and fragmented TCP is dropped. The device opens without offload when TSO is unavailable. `mixed` maps to `system` with a warning. On Windows and macOS the stack uses lwIP. A request for `gvisor` or `mips` selects lwIP with a warning. |

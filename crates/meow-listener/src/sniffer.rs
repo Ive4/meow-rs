@@ -1,5 +1,6 @@
 use meow_common::sniffer::{
-    sniff_http, sniff_tls, SniffDecision, SnifferAddressFilter, SnifferConfig,
+    http::inspect_http, tls::inspect_tls, SniffDecision, SniffResult, SnifferAddressFilter,
+    SnifferConfig,
 };
 use meow_common::Metadata;
 use meow_trie::DomainTrie;
@@ -22,6 +23,19 @@ struct TcpProtocols {
     http: bool,
 }
 
+impl TcpProtocols {
+    fn sniff(&self, buf: &[u8]) -> (SniffProtocol, SniffResult) {
+        if self.tls && buf.first() == Some(&0x16) {
+            return (SniffProtocol::Tls, inspect_tls(buf));
+        }
+        if self.http {
+            (SniffProtocol::Http, inspect_http(buf))
+        } else {
+            (SniffProtocol::Tls, SniffResult::NoMatch)
+        }
+    }
+}
+
 type AddressRuleLookup = dyn Fn(&str, IpAddr) -> bool + Send + Sync;
 
 pub struct SnifferRuntime {
@@ -30,15 +44,6 @@ pub struct SnifferRuntime {
     force: DomainTrie<()>,
     port_map: HashMap<u16, TcpProtocols>,
     address_rule_lookup: Option<Box<AddressRuleLookup>>,
-}
-
-/// Whether `buf` is the start of a TLS handshake record not yet complete:
-/// record type 0x16, version major 0x03 (filters junk starting with 0x16),
-/// and a short header or record.
-pub(crate) fn tls_record_incomplete(buf: &[u8]) -> bool {
-    buf.first() == Some(&0x16)
-        && buf.get(1).is_none_or(|&b| b == 0x03)
-        && (buf.len() < 5 || buf.len() < 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]])))
 }
 
 /// Name the flow from the DNS before any sniff, as upstream restores the
@@ -102,50 +107,83 @@ impl SnifferRuntime {
     /// failure, skip-domain discard) collapse to a silent no-op that leaves
     /// `metadata` unchanged.
     pub async fn sniff(&self, stream: &TcpStream, metadata: &mut Metadata) {
+        self.sniff_with_prefix(&[], stream, metadata).await;
+    }
+
+    pub async fn sniff_with_prefix(
+        &self,
+        prefix: &[u8],
+        stream: &TcpStream,
+        metadata: &mut Metadata,
+    ) {
         let Some(protocols) = self.wanted_tcp(metadata) else {
             return;
         };
 
-        // Bounded peek (8 KiB) with configurable timeout. A TLS record can
-        // arrive fragmented across segments — peek() returns whatever is
-        // buffered at call time, so keep re-peeking until the declared
-        // record length is buffered (peek always returns the accumulated
-        // prefix, so re-peeking is cheap and idempotent) or the deadline
-        // hits. HTTP and non-TLS bytes parse on the first chunk.
         let mut buf = [0u8; 8192];
+        let copy_len = prefix.len().min(buf.len());
+        if copy_len > 0 {
+            buf[..copy_len].copy_from_slice(&prefix[..copy_len]);
+            match protocols.sniff(&buf[..copy_len]) {
+                (proto, SniffResult::Host(host)) => {
+                    self.maybe_apply_sniff_for(proto, &host, metadata);
+                    return;
+                }
+                (_, SniffResult::NeedMore) if copy_len < buf.len() => {}
+                _ => return,
+            }
+        }
+
         let gather = async {
             let mut poll = std::time::Duration::from_millis(5);
             loop {
-                match stream.peek(&mut buf).await {
-                    Ok(0) | Err(_) => return None,
-                    Ok(n) => {
-                        // Keep waiting only while the buffered prefix can
-                        // still grow into a complete TLS record: handshake
-                        // record type (0x16), TLS version major (0x03 —
-                        // filters junk that happens to start with 0x16),
-                        // and a short or incomplete header/record.
-                        // Anything else parses on the first chunk.
-                        let need_more =
-                            protocols.tls && n < buf.len() && tls_record_incomplete(&buf[..n]);
-                        if !need_more {
-                            return Some(n);
-                        }
-                        // peek is level-triggered — buffered data returns
-                        // immediately, so poll with backoff rather than
-                        // spin until the rest lands (bounded by the
-                        // deadline).
+                let n = stream.peek(&mut buf[copy_len..]).await.ok()?;
+                let total = copy_len + n;
+                match protocols.sniff(&buf[..total]) {
+                    (_, SniffResult::NeedMore) if n > 0 && total < buf.len() => {
                         tokio::time::sleep(poll).await;
                         poll = (poll * 2).min(std::time::Duration::from_millis(50));
                     }
+                    (proto, result) => return result.into_host().map(|host| (proto, host)),
                 }
             }
         };
-        let Ok(Some(n)) = tokio::time::timeout(self.cfg.timeout, gather).await else {
-            // Peek errored or timed out — leave metadata unchanged.
+        if let Ok(Some((proto, host))) = tokio::time::timeout(self.cfg.timeout, gather).await {
+            self.maybe_apply_sniff_for(proto, &host, metadata);
+        }
+    }
+
+    /// Keep every consumed byte in the relay prefix, including on timeout or EOF.
+    #[cfg(any(feature = "listener-tun", feature = "listener-wireguard"))]
+    pub(crate) async fn sniff_stream<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        stream: &mut R,
+        prefix: &mut Vec<u8>,
+        metadata: &mut Metadata,
+    ) {
+        use tokio::io::AsyncReadExt;
+        const CAP: usize = crate::stream_sniff::STREAM_SNIFF_GATHER_MAX;
+        let Some(protocols) = self.wanted_tcp(metadata) else {
             return;
         };
-
-        self.sniff_tcp(protocols, &buf[..n], metadata);
+        let deadline = tokio::time::Instant::now() + self.timeout();
+        let mut chunk = [0; 2048];
+        loop {
+            match protocols.sniff(prefix) {
+                (proto, SniffResult::Host(host)) => {
+                    self.maybe_apply_sniff_for(proto, &host, metadata);
+                    return;
+                }
+                (_, SniffResult::NeedMore) if !prefix.is_empty() && prefix.len() < CAP => {
+                    let room = chunk.len().min(CAP - prefix.len());
+                    match tokio::time::timeout_at(deadline, stream.read(&mut chunk[..room])).await {
+                        Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
+                        _ => return,
+                    }
+                }
+                _ => return,
+            }
+        }
     }
 
     /// The protocols to try for `metadata`'s flow, or `None` when the
@@ -226,22 +264,11 @@ impl SnifferRuntime {
     /// [`Self::sniff`] over bytes the inbound already read (the TUN lwIP
     /// path's sniff-window prefix).
     pub fn sniff_bytes(&self, buf: &[u8], metadata: &mut Metadata) {
-        if let Some(protocols) = self.wanted_tcp(metadata) {
-            self.sniff_tcp(protocols, buf, metadata);
-        }
-    }
-
-    fn sniff_tcp(&self, protocols: TcpProtocols, buf: &[u8], metadata: &mut Metadata) {
-        if protocols.tls {
-            if let Some(host) = sniff_tls(buf) {
-                self.maybe_apply_sniff_for(SniffProtocol::Tls, &host, metadata);
-                return;
-            }
-        }
-        if protocols.http {
-            if let Some(host) = sniff_http(buf) {
-                self.maybe_apply_sniff_for(SniffProtocol::Http, &host, metadata);
-            }
+        let Some(protocols) = self.wanted_tcp(metadata) else {
+            return;
+        };
+        if let (proto, SniffResult::Host(host)) = protocols.sniff(buf) {
+            self.maybe_apply_sniff_for(proto, &host, metadata);
         }
     }
 
@@ -307,7 +334,7 @@ impl SnifferRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use meow_common::{ConnType, Network};
     use std::net::SocketAddr;
@@ -329,7 +356,7 @@ mod tests {
     }
 
     // Build a minimal TLS ClientHello with the given SNI hostname.
-    fn build_client_hello(hostname: &str) -> Vec<u8> {
+    pub(crate) fn build_client_hello(hostname: &str) -> Vec<u8> {
         let name_bytes = hostname.as_bytes();
         let sni_entry_len = 3 + name_bytes.len();
         let sni_list_len = sni_entry_len;
@@ -551,6 +578,55 @@ mod tests {
         let mut meta = make_metadata("", 443);
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "sni.example.com");
+    }
+
+    #[tokio::test]
+    async fn overlapping_port_peek_gathers_split_tls() {
+        let rt = make_runtime(SnifferConfig {
+            enable: true,
+            tls_ports: vec![443],
+            http_ports: vec![443],
+            timeout: std::time::Duration::from_secs(1),
+            ..Default::default()
+        });
+        let (mut client, server) = make_stream_pair().await;
+        let hello = build_client_hello("peek.test");
+        client.write_all(&hello[..3]).await.unwrap();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            client.write_all(&hello[3..]).await.unwrap();
+        });
+
+        let mut meta = make_metadata("", 443);
+        rt.sniff(&server, &mut meta).await;
+        writer.await.unwrap();
+        assert_eq!(meta.sniff_host, "peek.test");
+    }
+
+    #[tokio::test]
+    async fn socket_peek_waits_for_http_host_and_preserves_bytes() {
+        use tokio::io::AsyncReadExt;
+        let rt = make_runtime(SnifferConfig {
+            enable: true,
+            tls_ports: vec![443],
+            http_ports: vec![443],
+            timeout: std::time::Duration::from_secs(1),
+            ..Default::default()
+        });
+        let (mut client, mut server) = make_stream_pair().await;
+        let request = b"GET / HTTP/1.1\r\nHost: peek.test\r\n\r\n";
+        client.write_all(&request[..18]).await.unwrap();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            client.write_all(&request[18..]).await.unwrap();
+        });
+        let mut meta = make_metadata("", 443);
+        rt.sniff(&server, &mut meta).await;
+        writer.await.unwrap();
+        assert_eq!(meta.sniff_host, "peek.test");
+        let mut bytes = Vec::new();
+        server.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, request);
     }
 
     #[tokio::test]

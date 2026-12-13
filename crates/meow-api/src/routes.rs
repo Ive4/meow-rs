@@ -2184,9 +2184,11 @@ async fn update_configs(
             let raw = state.raw_config.read();
             let mut tun = raw.tun.clone().unwrap_or_default();
             patch.merge_into(&mut tun);
-            if let Err(e) =
-                meow_config::parse_tun_config(Some(&tun), raw.max_connections, raw.fake_ip_range())
-            {
+            if let Err(e) = meow_config::parse_tun_config_with_dns(
+                Some(&tun),
+                raw.max_connections,
+                raw.dns.as_ref(),
+            ) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({ "message": format!("tun config error: {e}") })),
@@ -2334,6 +2336,10 @@ async fn update_configs(
                 Some(prior),
             )
             .await;
+            let receipt = match receipt {
+                Ok(receipt) => receipt,
+                Err((status, msg)) => return msg_err(status, &msg),
+            };
             if let Err(e) = receipt.tun {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3035,10 +3041,10 @@ async fn commit_raw_candidate(
                 || !dns_inputs_equal(&committed, &candidate))
     };
     if restarts_tun {
-        meow_config::parse_tun_config(
+        meow_config::parse_tun_config_with_dns(
             candidate.tun.as_ref(),
             candidate.max_connections,
-            candidate.fake_ip_range(),
+            candidate.dns.as_ref(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("tun config error: {e}")))?;
         meow_config::sniffer_config_from_raw(&candidate).map_err(|e| {
@@ -3070,7 +3076,7 @@ async fn commit_raw_candidate(
     // itself is committed.
     let change = change.into();
     let (lane, receipt) = run_owned_mutation(state, lane, |state| async move {
-        let receipt = swap_config_and_reconcile_tun(
+        swap_config_and_reconcile_tun(
             &state,
             candidate,
             publish,
@@ -3079,18 +3085,14 @@ async fn commit_raw_candidate(
             TrackedTcp::Cancel,
             None,
         )
-        .await;
-        if receipt.dns_bind.is_ok() {
-            if let Some(change) = change {
-                change.record();
-            }
+        .await?;
+        if let Some(change) = change {
+            change.record();
         }
-        receipt
+        Ok::<_, (StatusCode, String)>(())
     })
     .await;
-    if let Err(msg) = receipt.dns_bind {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
-    }
+    receipt?;
     Ok(lane)
 }
 
@@ -3180,11 +3182,15 @@ fn tun_reconcile_differs(old: &RawConfig, candidate: &RawConfig) -> bool {
         return false;
     }
     match (
-        meow_config::parse_tun_config(old.tun.as_ref(), old.max_connections, old.fake_ip_range()),
-        meow_config::parse_tun_config(
+        meow_config::parse_tun_config_with_dns(
+            old.tun.as_ref(),
+            old.max_connections,
+            old.dns.as_ref(),
+        ),
+        meow_config::parse_tun_config_with_dns(
             candidate.tun.as_ref(),
             candidate.max_connections,
-            candidate.fake_ip_range(),
+            candidate.dns.as_ref(),
         ),
     ) {
         (Ok(o), Ok(n)) => {

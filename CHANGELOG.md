@@ -8,12 +8,65 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-13
+
+### Added
+
+- Live UDP flows now appear in `/connections` with their matching rule, proxy chain and bidirectional traffic counts. The controller can close a single UDP flow or all connections.
+
+- **OpenWrt low-memory preset and runtime environment passthrough:** `/etc/config/meow` (`config meow 'main'`) now supports `option low_memory '1'` (`MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=0`, `MIMALLOC_GENERIC_COLLECT=100`, also exposed in LuCI under **Settings → Service → Advanced → Low-memory mode**) and strictly allowlisted `list env 'KEY=VALUE'` overrides (`TOKIO_WORKER_THREADS` and numeric `MIMALLOC_*` tuning options) wired into `procd_set_param env`, with low-memory router tuning documented in `docs/openwrt.md` (#1156).
+- TUN `route-exclude-address` accepts destination CIDRs for Linux global policy routing. Exclusions that overlap TUN subnets or fake-IP pools fail validation.
+
+### Changed
+
+- DNS policy matches now take precedence over fallback filtering by default. Set `nameserver-policy-exclusive: false` to retain the previous behavior.
+
+- **Two-hop SOCKS5/HTTP TCP and UDP data-plane acceleration:** TCP relays use a two-phase zero-allocation stack `poll_fn` path promoting sustained streams to `64 KiB` split copies or Linux/Android `splice(2)` owned-TCP relays, plain `Socks5Adapter` and `HttpAdapter` connections hand raw `TcpStream`s directly to the relay without box indirection, mixed/SOCKS5/HTTP handshakes share a single deadline over a stack `HandshakeBuf` feeding `sniff_with_prefix`, and SOCKS5 UDP uses vectored `sendmsg` framing, in-place `64 KiB` reply headers, enlarged `SO_RCVBUF`, and poll-based `PollPacketConn` dispatch (#1160).
+
+- **Workspace dependency deduplication:** Pruned unused `trust-dns-resolver`, `once_cell`, `md5`, and duplicate `rcgen` dependencies from `meow-anytls`, upgraded workspace `socket2` to `0.6` and `meow-lwip` `thiserror` to `2`, unified workspace dependency inheritance, and gated `meow-proxy` `hex` to the features that use it, removing 28 packages from `Cargo.lock` (#1162).
+
 ### Fixed
+
+- HTTP health-check status errors report the received status and the accepted range or codes.
+
+- **AnyTLS:** Reap expired idle sessions when more recently returned sessions already satisfy the pool minimum (#1154).
+
+- Dual-stack `tproxy` TCP listeners (`transparent: true` on IPv6/wildcard addresses) now set both `IP_TRANSPARENT` and `IPV6_TRANSPARENT` so IPv4-mapped flows match `-m socket --transparent`, explicit `sniffer:` blocks (including `enable: false` or an empty `sniffer:` block) disable deprecated `tproxy-sni`/`enable_sni` sniffing on `TProxyListener`, and UDP TPROXY opens per-flow `(client, orig_dst)` connected bidirectional transparent sockets so host-originated and subsequent 4-tuple datagrams relay reliably (#1153).
+
+- On Linux, a wildcard DNS listener now replies to UDP queries from the local
+  address that received each query. This prevents timeouts on hosts with
+  multiple addresses and when a port redirect needs to undo the translation.
+
+## [0.31.1] - 2026-12-11
+
+### Fixed
+
+- `/connections` reports the sniffed hostname in `metadata.sniffHost` for tracked TCP flows.
+
+- The TCP sniffer now recognizes both TLS SNI and HTTP Host when their
+  configured port lists overlap. Within the sniff window it also recognizes
+  ClientHellos spanning TLS records and HTTP Host headers arriving in later reads.
 
 - AnyTLS no longer logs peer disconnects (`ConnectionReset`,
   `ConnectionAborted`, `BrokenPipe`, or session close on writer/heartbeat
   paths) as `ERROR`; they are logged at `debug` while still closing the
   session as before.
+
+- Non-empty unreachable domain payloads in `rules:` and `sub-rules:` (such as
+  raw non-ASCII domain strings) now warn and load when `strict` is omitted,
+  instead of failing config validation by default. Malformed rules, unknown
+  rule types or `RULE-SET` references, and empty domain payloads remain hard
+  errors unless `strict: false` is set, and `strict: true` still rejects dead
+  domain payloads. (#1143)
+
+- Proxy providers now advance `updatedAt` (and update the HTTP provider cache
+  file `mtime`) after a successful refresh whose payload is unchanged, while
+  still skipping node re-parsing and adapter rebuilds. (#1142)
+
+- `url-test` groups used as a `dialer-proxy` front hop now apply `tolerance` to
+  a target's current carrier, switching when another alive, unblocked member
+  beats it by more than `tolerance` instead of pinning the carrier
+  unconditionally while alive and unblocked. (#1135)
 
 ## [0.31.0] - 2026-12-10
 

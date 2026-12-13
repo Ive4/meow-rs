@@ -942,6 +942,7 @@ async fn relay_flow(
     // reply is delivered as coming from `dst`.
     let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
+    let mut closed = conn.controller_closed();
     let result = 'flow: {
         // The held Initials go upstream first — through the same nested
         // select! the steady-state loop below uses: a stream-framed conn
@@ -975,6 +976,7 @@ async fn relay_flow(
         }
         loop {
             tokio::select! {
+                () = &mut closed => break Ok(()),
                 () = &mut idle => break Ok(()), // idle-timeout eviction
                 // Outbound sessions flushed (issue #695): end the flow; the
                 // client's next datagram opens a fresh one with a fresh dial.
@@ -1724,6 +1726,7 @@ mod tests {
                 ..Default::default()
             },
         ));
+        let stats = Arc::clone(tunnel.statistics());
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
@@ -1745,6 +1748,10 @@ mod tests {
             tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
             Some((b"hosts".to_vec(), claimed, client))
         );
+        let rows = stats.active_connections();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metadata.host.as_str(), HOST);
+        assert_eq!(rows[0].metadata.dst_ip, Some(dst.ip()));
         assert_no_dns_query(&dns);
         drop(tx);
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();

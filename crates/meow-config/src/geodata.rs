@@ -636,9 +636,16 @@ pub async fn prepare_update(
                 Some(blocks) => crate::sub_rules_parser::parse_sub_rules(blocks, &sets, &ctx, rule_strict)?,
                 None => HashMap::new(),
             };
+            let dead_domain_strict = raw.strict.unwrap_or(false);
             let lenient_items = crate::subscription_lenient_rule_indices(&raw, raw.strict.is_some());
             let rules = crate::rule_parser::parse_profile_rules(
-                &raw, &sets, &ctx, &sub_rules, rule_strict, &lenient_items,
+                &raw,
+                &sets,
+                &ctx,
+                &sub_rules,
+                rule_strict,
+                dead_domain_strict,
+                &lenient_items,
                 |name| proxies.contains_key(name),
             )?;
             Ok((rules, sub_rules, providers, ctx.geosite))

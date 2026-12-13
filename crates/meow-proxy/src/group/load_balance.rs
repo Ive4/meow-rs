@@ -866,7 +866,7 @@ impl ProxyAdapter for LoadBalanceGroup {
             deadline,
         };
         let (result, front_failed, _) =
-            super::dial_scoped(&proxy, deadline, proxy.dial_tcp(metadata)).await;
+            super::dial_scoped(&self.name, &proxy, deadline, proxy.dial_tcp(metadata)).await;
         drop_guard.deadline = None;
 
         let err = match result {
@@ -911,7 +911,7 @@ impl ProxyAdapter for LoadBalanceGroup {
                     deadline,
                 };
                 let (alt_res, alt_front_failed, _) =
-                    super::dial_scoped(&alt, deadline, alt.dial_tcp(metadata)).await;
+                    super::dial_scoped(&self.name, &alt, deadline, alt.dial_tcp(metadata)).await;
                 alt_guard.deadline = None;
 
                 let (from_key, _, _) = lb_health::member_identity(&proxy);
@@ -973,7 +973,7 @@ impl ProxyAdapter for LoadBalanceGroup {
         };
         let deadline = meow_common::dial::dial_deadline();
         let (result, front_failed, _) =
-            super::dial_scoped(&proxy, deadline, proxy.dial_udp(metadata)).await;
+            super::dial_scoped(&self.name, &proxy, deadline, proxy.dial_udp(metadata)).await;
         if let Err(err) = &result {
             if !front_failed {
                 self.handle_policy_dial_failure(reg, &proxy, err);

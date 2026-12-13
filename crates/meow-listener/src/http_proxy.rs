@@ -4,7 +4,7 @@ use meow_common::conn_notes::{self, ConnNotes, ConnectionOutcome};
 use meow_common::{AuthConfig, ConnType, InboundRouteOverride, Metadata, Network};
 use meow_tunnel::tcp::{dial_routed_tcp, prepare_tcp_route_on, remember_tcp_route_failure};
 use meow_tunnel::{
-    route_inbound_tcp, MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy,
+    route_inbound_tcp_owned, MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy,
     RELAY_BUF_SIZE,
 };
 use std::borrow::Cow;
@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 )]
 pub async fn handle_http(
     tunnel: &Tunnel,
-    mut stream: TcpStream,
+    stream: TcpStream,
     src_addr: SocketAddr,
     sniffer: Option<&SnifferRuntime>,
     auth: Option<&AuthConfig>,
@@ -35,7 +35,7 @@ pub async fn handle_http(
 ) {
     if let Err(e) = handle_http_inner(
         tunnel,
-        &mut stream,
+        stream,
         src_addr,
         sniffer,
         auth,
@@ -56,7 +56,7 @@ pub async fn handle_http(
 )]
 async fn handle_http_inner(
     tunnel: &Tunnel,
-    stream: &mut TcpStream,
+    mut stream: TcpStream,
     src_addr: SocketAddr,
     sniffer: Option<&SnifferRuntime>,
     auth: Option<&AuthConfig>,
@@ -126,7 +126,7 @@ async fn handle_http_inner(
         match tokio::time::timeout(crate::DEFAULT_HANDSHAKE_TIMEOUT, read_headers).await {
             Err(_) => return Err("HTTP proxy handshake timed out".into()),
             Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                write_bad_request(stream).await?;
+                write_bad_request(&mut stream).await?;
                 return Err(error.into());
             }
             Ok(Err(error)) => return Err(error.into()),
@@ -138,7 +138,7 @@ async fn handle_http_inner(
     let request = match parse_request_head(&request_buf) {
         Ok(request) => request,
         Err(error) => {
-            write_bad_request(stream).await?;
+            write_bad_request(&mut stream).await?;
             return Err(error.into());
         }
     };
@@ -186,7 +186,7 @@ async fn handle_http_inner(
         // HTTPS CONNECT
         let (host, port) = parse_host_port(target, 443);
         if !meow_common::is_valid_host(host) {
-            write_bad_request(stream).await?;
+            write_bad_request(&mut stream).await?;
             return Err(format!("CONNECT target {target:?} is not host:port").into());
         }
 
@@ -221,17 +221,13 @@ async fn handle_http_inner(
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
 
-        // Sniff TLS SNI from the client's TLS ClientHello (if applicable).
         if let Some(rt) = sniffer {
-            rt.sniff(stream, &mut metadata).await;
+            rt.sniff_with_prefix(&leftover, &stream, &mut metadata)
+                .await;
         }
 
-        // Hand off to the shared inbound routing+relay path. `leftover`
-        // holds any application bytes the client pipelined ahead of the
-        // 200 OK (RFC 7230 forbids this but real clients do it); the shared
-        // path re-emits them to the remote before the bidirectional copy.
         let inner = tunnel.inner();
-        route_inbound_tcp(inner, stream, metadata, &leftover).await;
+        route_inbound_tcp_owned(inner, stream, metadata, &leftover).await;
         return Ok(());
     }
 
@@ -272,11 +268,11 @@ async fn handle_http_inner(
             .nth(1)
             .is_some()
         {
-            write_bad_request(stream).await?;
+            write_bad_request(&mut stream).await?;
             return Err("duplicate Host header".into());
         }
         if !meow_common::is_valid_host(host) {
-            write_bad_request(stream).await?;
+            write_bad_request(&mut stream).await?;
             return Err(format!("request target {url:?} has no valid host").into());
         }
 
@@ -344,12 +340,12 @@ async fn handle_http_inner(
         let admission = inner.tcp_admission();
         let routing = inner.routing_view();
         if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
-            write_bad_gateway(stream).await?;
+            write_bad_gateway(&mut stream).await?;
             return Err("unmapped fake-ip destination".into());
         }
         let Some(target) = inner.resolve_proxy_lazy_on(&routing, &mut metadata).await else {
             remember_tcp_route_failure(inner, &metadata);
-            write_bad_gateway(stream).await?;
+            write_bad_gateway(&mut stream).await?;
             return Err("no matching rule".into());
         };
         drop(routing);
@@ -422,7 +418,7 @@ async fn handle_http_inner(
                         // for storage used only by plain HTTP exchanges.
                         let pass_upstream_shutdown = AtomicBool::new(false);
                         let mut client = Box::new(SingleRequestClient::new(
-                            stream,
+                            &mut stream,
                             &leftover,
                             request.body_kind,
                             request.upgrade_requested,
@@ -474,14 +470,14 @@ async fn handle_http_inner(
                                 let sent_response_bytes = client.sent_response_bytes;
                                 drop(client);
                                 if !sent_response_bytes {
-                                    let _ = write_bad_gateway(stream).await;
+                                    let _ = write_bad_gateway(&mut stream).await;
                                 }
                             }
                         }
                     }
                     Err(e) => {
                         warn!("{}:{} HTTP dial error: {}", host, port, e);
-                        write_bad_gateway(stream).await?;
+                        write_bad_gateway(&mut stream).await?;
                     }
                 }
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())

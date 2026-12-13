@@ -28,6 +28,36 @@ async fn process_globals_lane() -> tokio::sync::MutexGuard<'static, ()> {
     PROCESS_GLOBALS_LANE.lock().await
 }
 
+fn install_capture_fallback() {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
+}
+
 fn test_log_tx() -> broadcast::Sender<meow_api::log_stream::LogMessage> {
     broadcast::channel(16).0
 }
@@ -723,6 +753,7 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -8836,6 +8867,67 @@ async fn rule_provider_format_uses_mihomo_names() {
     }
 }
 
+#[cfg(feature = "listener-tun")]
+#[tokio::test]
+async fn connections_reports_sniffed_http_host() {
+    use meow_common::sniffer::SnifferConfig;
+    use meow_listener::sniffer::SnifferRuntime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: api.test\r\n\r\n";
+
+    let state = test_state_ephemeral(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = upstream.local_addr().unwrap();
+    let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(inbound.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = inbound.accept().await.unwrap();
+    client.write_all(REQUEST).await.unwrap();
+
+    let mut meta = meow_common::Metadata {
+        dst_ip: Some(dst.ip()),
+        dst_port: dst.port(),
+        ..Default::default()
+    };
+    SnifferRuntime::new(SnifferConfig {
+        enable: true,
+        http_ports: vec![dst.port()],
+        override_destination: false,
+        ..Default::default()
+    })
+    .sniff(&server, &mut meta)
+    .await;
+    assert_eq!(meta.sniff_host, "api.test");
+    let inner = Arc::clone(state.tunnel.inner());
+    let task = tokio::spawn(async move {
+        meow_tunnel::tcp::handle_tcp_socket(&inner, server, meta).await;
+    });
+    let mut remote = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (mut remote, _) = upstream.accept().await.unwrap();
+        let mut forwarded = [0; REQUEST.len()];
+        remote.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(&forwarded, REQUEST);
+        remote
+    })
+    .await
+    .expect("request relayed");
+
+    let (status, json) = get_json(&state, "/connections").await;
+    assert_eq!(status, StatusCode::OK);
+    let connections = json["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0]["metadata"]["sniffHost"], "api.test");
+    client.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+    task.await.unwrap();
+}
+
 // Exercise actual sockets: an empty statistics map alone cannot prove closure.
 async fn live_connection(
     state: &Arc<AppState>,
@@ -10141,28 +10233,32 @@ async fn put_configs_group_cycle_rejected() {
     );
 }
 
-/// A port bindable over BOTH UDP and TCP — what `DnsServer::bind` needs.
+/// Reserve UDP on a port also bindable over TCP, as `DnsServer::bind` needs.
 /// Windows can exclude a port per protocol (Hyper-V/WINNAT), so either
 /// protocol's allocator can walk into the other's exclusion band;
 /// alternate which one picks the :0 port so both allocators sample
 /// independent counter positions.
-fn dual_proto_port() -> u16 {
+fn bind_udp_on_dual_proto_port() -> std::net::UdpSocket {
     for attempt in 0..16u32 {
         if attempt % 2 == 0 {
             let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let candidate = sock.local_addr().unwrap().port();
-            if std::net::UdpSocket::bind(("127.0.0.1", candidate)).is_ok() {
-                return candidate;
+            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", candidate)) {
+                return udp;
             }
         } else {
             let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let candidate = sock.local_addr().unwrap().port();
             if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-                return candidate;
+                return sock;
             }
         }
     }
     panic!("no port bindable over both UDP and TCP after 16 alternating attempts");
+}
+
+fn dual_proto_port() -> u16 {
+    bind_udp_on_dual_proto_port().local_addr().unwrap().port()
 }
 
 /// Issue #514 review: a `dns.listen` change whose new socket FAILS to bind
@@ -10206,8 +10302,9 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
     );
 
     let prior_resolver = state.tunnel.resolver();
-    // Occupy a second port so the next PUT's bind fails with EADDRINUSE.
-    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Keep UDP occupied for the failed PUT, but check TCP too so the retry
+    // can bind both protocols once we drop the blocker.
+    let blocker = bind_udp_on_dual_proto_port();
     let port_b = blocker.local_addr().unwrap().port();
     let yaml_b = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
@@ -12609,6 +12706,107 @@ async fn patch_configs_rejects_malformed_keepalive_values() {
     meow_common::set_outbound_tcp_keepalive(meow_common::OutboundTcpKeepalive::default());
 }
 
+/// A forced DNS rebuild failure can leave the document describing
+/// redir-host while the running listener still routes both fake-IP pools.
+/// Neither PATCH nor a PUT reusing the same DNS inputs may tear it down.
+#[tokio::test]
+async fn patch_configs_tun_exclusions_check_retained_resolver() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.tun = Some(serde_saphyr::from_str("enable: true\nauto-route: fake-ip").unwrap());
+    raw.dns = Some(
+        serde_saphyr::from_str(
+            "enable: true\nenhanced-mode: fake-ip\nfake-ip-range6: fdfe:2::1/64\nnameserver: [127.0.0.1]",
+        )
+        .unwrap(),
+    );
+    let dns =
+        meow_config::parse_dns_from_raw(&raw, None, &Default::default(), None, None, None, None)
+            .await
+            .unwrap();
+    let state = test_state(raw);
+    state
+        .tunnel
+        .set_resolver(Arc::clone(&dns.resolver), dns.enabled);
+    let (handle, stopped) = fake_tun_handle();
+    state.tunnel.set_tun_handle(handle).await;
+    tokio::task::yield_now().await;
+
+    let yaml = "mode: rule
+rules: ['MATCH,DIRECT']
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  nameserver: [sdns://abc]
+tun:
+  enable: true
+  auto-route: fake-ip
+";
+    assert_eq!(
+        put_config_yaml(&state, yaml, true).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        state
+            .raw_config
+            .read()
+            .dns
+            .as_ref()
+            .unwrap()
+            .enhanced_mode
+            .as_deref(),
+        Some("redir-host")
+    );
+    assert!(Arc::ptr_eq(&state.tunnel.resolver(), &dns.resolver));
+    let before = state.raw_config.read().tun.clone();
+    for cidr in ["198.18.1.0/24", "fdfe:2::1/128"] {
+        let patch = serde_json::json!({"tun": {"route-exclude-address": [cidr]}});
+        let response = patch_configs(&state, patch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "PATCH {cidr}");
+        assert!(body_string(response)
+            .await
+            .contains("route-exclude-address"));
+        let put = format!("{yaml}  route-exclude-address: ['{cidr}']\n");
+        let response = put_config_yaml_response(&state, &put, false).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "PUT {cidr}");
+        assert!(body_string(response)
+            .await
+            .contains("route-exclude-address"));
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert!(state.tunnel.has_tun());
+        assert_eq!(state.raw_config.read().tun, before);
+        assert!(Arc::ptr_eq(&state.tunnel.resolver(), &dns.resolver));
+    }
+}
+
+#[tokio::test]
+async fn patch_configs_tun_checks_exclusions_before_commit() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.dns = Some(
+        serde_saphyr::from_str(
+            "enable: true\nenhanced-mode: fake-ip\nfake-ip-range6: fdfe:2::1/64",
+        )
+        .unwrap(),
+    );
+    raw.tun = Some(serde_saphyr::from_str("enable: false\nauto-route: fake-ip").unwrap());
+    let state = test_state(raw);
+
+    let key = "route-exclude-address";
+    for (cidr, status) in [
+        ("192.0.2.0/24", StatusCode::NO_CONTENT),
+        ("198.18.1.0/24", StatusCode::BAD_REQUEST),
+        ("fdfe:2::1/128", StatusCode::BAD_REQUEST),
+    ] {
+        let resp = patch_configs(&state, serde_json::json!({"tun": {(key): [cidr]}})).await;
+        assert_eq!(resp.status(), status, "{cidr}");
+        assert_eq!(
+            get_configs_json(&state).await["tun"][key],
+            serde_json::json!(["192.0.2.0/24"])
+        );
+    }
+}
+
 /// Keys are merged over the committed section: a key the patch omits, or
 /// sends as `null`, keeps its value.
 #[tokio::test]
@@ -13625,6 +13823,55 @@ async fn proxy_provider_subscription_info_survives_restart_and_follows_fetches()
     });
     let state = state_with_providers(&decl, dir.path()).await;
     assert_eq!(listed_subscription_info(&state, "usage").await, None);
+}
+
+#[tokio::test]
+async fn proxy_provider_unchanged_refresh_updates_timestamp_across_restart() {
+    let _globals_lane = process_globals_lane().await;
+    let origin = UserinfoOrigin::spawn(OriginReply {
+        status: 200,
+        userinfo: None,
+        body: USERINFO_PAYLOAD,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("provider_sub.yaml");
+    std::fs::write(&cache, USERINFO_PAYLOAD).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let decl = [("sub", format!("type: http\nurl: {}\n", origin.url))];
+
+    let state = state_with_providers(&decl, dir.path()).await;
+    assert_eq!(origin.hits(), 0);
+    let (_, initial_list) = get_json(&state, "/providers/proxies").await;
+    let (_, initial_one) = get_json(&state, "/providers/proxies/sub").await;
+    assert_eq!(
+        initial_list["providers"]["sub"]["updatedAt"],
+        "2023-11-14T22:13:20Z"
+    );
+    assert_eq!(initial_one["updatedAt"], "2023-11-14T22:13:20Z");
+
+    let refreshed = api_call(&state, "PUT", "/providers/proxies/sub").await;
+    assert_eq!(refreshed.status(), StatusCode::NO_CONTENT);
+    let (_, updated_list) = get_json(&state, "/providers/proxies").await;
+    let (_, updated_one) = get_json(&state, "/providers/proxies/sub").await;
+    let updated_at = updated_one["updatedAt"].as_str().unwrap().to_string();
+    assert_ne!(updated_at, "2023-11-14T22:13:20Z");
+    assert_eq!(updated_list["providers"]["sub"]["updatedAt"], updated_at);
+    drop(state);
+
+    origin.set(OriginReply {
+        status: 503,
+        userinfo: None,
+        body: "",
+    });
+    let state = state_with_providers(&decl, dir.path()).await;
+    let (_, restarted_one) = get_json(&state, "/providers/proxies/sub").await;
+    assert_eq!(restarted_one["updatedAt"], updated_at);
 }
 
 // ── Option C: PUT /configs validates local `file:` provider payloads ──
@@ -14685,6 +14932,7 @@ fn put_configs_warns_on_unknown_keys() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let status = tracing::subscriber::with_default(subscriber, || {
         let state = test_state_default();
         let payload = base64::engine::general_purpose::STANDARD

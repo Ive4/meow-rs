@@ -217,8 +217,10 @@ pub(super) async fn run_flow(
 
     let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
+    let mut closed = conn.controller_closed();
     let result = loop {
         tokio::select! {
+            () = &mut closed => break Ok(()),
             () = &mut idle => break Ok(()),
             () = flush.flushed() => break Ok(()),
             queued = rx.recv() => match queued {

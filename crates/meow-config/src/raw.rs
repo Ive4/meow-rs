@@ -220,6 +220,15 @@ where
     deserializer.deserialize_option(LanAclList)
 }
 
+fn deserialize_sniffer<'de, D>(deserializer: D) -> Result<Option<RawSniffer>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(
+        Option::<RawSniffer>::deserialize(deserializer)?.unwrap_or_default(),
+    ))
+}
+
 /// `expected-status` accepts either a bare integer (`204`) or a string
 /// (`"204"`, `"200-299"`, `"200,204"`). The docs and upstream mihomo both
 /// allow the unquoted integer form; normalize it to the string form the
@@ -1040,6 +1049,11 @@ pub struct RawConfig {
     /// order decides same-slot collision winners** and round-trips through
     /// the save path — see [`RawHosts`].
     pub hosts: Option<RawHosts>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_sniffer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sniffer: Option<RawSniffer>,
     /// Named listener array. Each entry defines an explicitly-named proxy
     /// listener instance. Merged with the shorthand port fields at parse time.
@@ -1337,7 +1351,7 @@ pub struct RawTun {
     pub stack: Option<serde_json::Value>,
     /// CIDRs installed by auto-route. When absent, the route scope supplies the defaults.
     pub route_address: Option<serde_json::Value>,
-    /// CIDRs to remove from the routes installed by auto-route.
+    /// Destination CIDRs excluded from automatic route installation.
     pub route_exclude_address: Option<serde_json::Value>,
     // Upstream-only fields accepted for forward-compat; warn and ignore.
     pub strict_route: Option<serde_json::Value>,
@@ -1459,7 +1473,7 @@ pub struct RawListener {
     pub inet6_address: Option<serde_json::Value>,
     /// CIDRs installed by auto-route. When absent, the route scope supplies the defaults.
     pub route_address: Option<serde_json::Value>,
-    /// CIDRs to remove from the routes installed by auto-route.
+    /// Destination CIDRs excluded from automatic route installation.
     pub route_exclude_address: Option<serde_json::Value>,
     // Recognized-but-unsupported named-TUN keys — modeled so their
     // presence produces a specific warn (ADR-0002) instead of landing in
@@ -1727,7 +1741,7 @@ pub struct RawDns {
     /// private upstream means trusting that upstream's answers. The flag
     /// is policy-wide (per-key exclusivity is not offered) and also
     /// constrains `direct-nameserver` lookups when
-    /// `direct-nameserver-follow-policy` is on. Defaults to false.
+    /// `direct-nameserver-follow-policy` is on. Defaults to true.
     pub nameserver_policy_exclusive: Option<bool>,
     /// Controls when the `fallback:` nameservers replace the primary result.
     pub fallback_filter: Option<RawFallbackFilter>,

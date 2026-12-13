@@ -29,11 +29,11 @@ ssr = ["dep:shadowsocks", "dep:md-5", "dep:sha1", "dep:hmac", "dep:aes", "dep:ad
 # to true.
 ss-obfs = ["ss", "meow-transport/simple-obfs"]
 ss-v2ray-plugin = ["ss"]
-shadow-tls = ["ss", "meow-transport/shadow-tls"]
-restls = ["ss", "meow-transport/restls"]
+shadow-tls = ["ss", "dep:hex", "meow-transport/shadow-tls"]
+restls = ["ss", "dep:hex", "meow-transport/restls"]
 jls = ["ss", "meow-transport/jls"]
-gost-plugin = ["ss", "mux"]
-trojan = []
+gost-plugin = ["ss", "mux", "dep:hex"]
+trojan = ["dep:hex"]
 vless = []
 vmess = ["dep:md-5", "dep:hmac", "dep:aes", "dep:boring", "dep:crc32fast"]
 vless-vision = ["vless"]
@@ -60,14 +60,14 @@ snell = ["dep:argon2", "dep:boring", "dep:blake2", "meow-transport/simple-obfs"]
 # Opt-in anytls outbound (uses the vendored `meow-anytls` crate, lib name
 # `anytls_rs`). The client's TLS is supplied by meow-transport's BoringSSL
 # TlsLayer through anytls-rs's `TlsConnect` hook, so no second TLS stack.
-anytls = ["dep:meow-anytls"]
+anytls = ["dep:meow-anytls", "dep:hex"]
 # Hysteria2 outbound implemented in-tree on top of quiche (BoringSSL-native
 # QUIC + HTTP/3), so it links no rustls and no second crypto library.
 # `meow-transport/datagram` provides `SocketIo` — the injected
 # `dialer-proxy` UDP endpoint the QUIC driver can run on.
-hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
-hysteria = ["dep:quiche", "dep:boring", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
-tuic = ["dep:quiche", "dep:boring", "dep:boring-sys", "dep:foreign-types", "dep:blake3", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
+hysteria2 = ["dep:quiche", "dep:boring", "dep:blake2", "dep:hex", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
+hysteria = ["dep:quiche", "dep:boring", "dep:hex", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
+tuic = ["dep:quiche", "dep:boring", "dep:boring-sys", "dep:foreign-types", "dep:blake3", "dep:hex", "dep:tokio-util", "meow-transport/tls", "meow-transport/datagram"]
 ssh = ["dep:russh"]
 mieru = ["dep:chacha20poly1305", "dep:pbkdf2", "dep:tokio-util"]
 # TrustTunnel H2 client outbound; opt-in pending upstream profile review (#727).
@@ -133,7 +133,7 @@ meow-transport = { workspace = true, features = ["tls", "ws"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
 yamux = { workspace = true, optional = true }
-h2 = { version = "0.4", optional = true }
+h2 = { workspace = true, optional = true }
 meow-anytls = { workspace = true, optional = true }
 # Vendored boringtun 0.7.1 noise module with ring replaced by RustCrypto
 # (`meow-wireguard`), and the smoltcp userspace stack it encrypts for —
@@ -157,14 +157,14 @@ russh = { version = "0.66.1", default-features = false, optional = true, feature
 boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
 foreign-types = { workspace = true, optional = true }
-zeroize = { version = "1.9", optional = true }
+zeroize = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
 sha2 = { workspace = true }
 pbkdf2 = { version = "0.12", optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
-hex = { workspace = true }
+hex = { workspace = true, optional = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
@@ -173,8 +173,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
-socket2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 smol_str = { workspace = true }
 smallvec = { workspace = true }
 http = { workspace = true }
@@ -194,7 +193,7 @@ ctr = { workspace = true, optional = true }
 # Pinned exactly: `psl` republishes the embedded public-suffix list on a
 # near-daily cadence, so a caret range would auto-resolve to releases only
 # hours old. Bump deliberately.
-psl = { version = "=2.1.232", optional = true }
+psl = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -205,8 +204,8 @@ meow-anytls = { workspace = true, features = ["server"] }
 meow-trie = { workspace = true }
 # REALITY and the loopback kcptun acceptor support the integration tests.
 meow-transport = { workspace = true, features = ["xhttp", "reality", "kcptun-test-peer"] }
-rcgen = "0.13"
-http = "1"
+rcgen = { workspace = true }
+http = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }

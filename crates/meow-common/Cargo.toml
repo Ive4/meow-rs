@@ -21,7 +21,7 @@ thiserror = { workspace = true }
 time = { workspace = true }
 bytes = { workspace = true }
 tracing = { workspace = true }
-httparse = { version = "1", default-features = false }
+httparse = { workspace = true }
 ipnet = { workspace = true, features = ["serde"] }
 subtle = { workspace = true }
 socket2 = { workspace = true }
@@ -33,7 +33,7 @@ rusqlite = { version = "0.41", default-features = false, features = [
     "fallible_uint",
 ], optional = true }
 # Pinned exactly, as in meow-proxy: one embedded public-suffix list.
-psl = { version = "=2.1.232", optional = true }
+psl = { workspace = true, optional = true }
 
 [features]
 # Persistent logbook (`meow_common::logbook`, ADR-0014). Off, the logbook
@@ -53,17 +53,19 @@ rusqlite = { version = "0.41", default-features = false, features = [
 # fs_util's dead-pid scratch sweep uses `kill(pid, 0)`; the per-OS entries
 # below keep libc on their platforms for other modules.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-libc = "0.2"
+socket2 = { workspace = true }
+libc = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
+socket2 = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.14"
-libc = "0.2"
+libc = { workspace = true }
 # outbound_iface: `IP_BOUND_IF` / `IPV6_BOUND_IF` (#375).
 socket2 = { workspace = true }
 
@@ -87,7 +89,7 @@ windows-sys = { workspace = true, features = [
 # host instead of waiting for an Android emulator.
 [target.'cfg(unix)'.dev-dependencies]
 socket2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "net"] }

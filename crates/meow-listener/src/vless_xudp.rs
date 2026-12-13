@@ -790,6 +790,7 @@ async fn run_xudp_flow(
     );
     tokio::pin!(writer);
     tokio::select! {
+        () = conn.controller_closed() => {}
         _ = &mut reply => {}
         _ = &mut writer => {}
     }

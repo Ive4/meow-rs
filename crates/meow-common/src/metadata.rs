@@ -480,7 +480,7 @@ impl Metadata {
             dscp: self.dscp,
             src_geo_ip: EmptyGeoIp,
             dst_geo_ip: EmptyGeoIp,
-            sniff_host: SmolStr::default(),
+            sniff_host: self.sniff_host.clone(),
             sniff_decision: SniffDecision::Default,
             in_name: SmolStr::default(),
             in_port: 0,

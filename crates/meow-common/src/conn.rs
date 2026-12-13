@@ -67,6 +67,14 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
         None
     }
 
+    fn has_owned_tcp_stream(&self) -> bool {
+        false
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        None
+    }
+
     /// The owned-`Bytes` write path of this connection, if it has one —
     /// the write-side counterpart of [`Self::tcp_stream`]. Writers that
     /// must copy a `&[u8]` into their own framing anyway keep the default
@@ -81,12 +89,28 @@ impl ProxyConn for tokio::net::TcpStream {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         Some(self)
     }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        true
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        Some(self)
+    }
 }
 
 // Impl for Box<dyn ProxyConn>
 impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         (**self).tcp_stream()
+    }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        (**self).has_owned_tcp_stream()
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        (*self).into_tcp_stream()
     }
 
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
@@ -109,6 +133,14 @@ pub trait ProxyPacketConn: Send + Sync {
     /// Whether the owning tunnel has closed this UDP flow.
     fn is_closed(&self) -> bool {
         false
+    }
+
+    /// A controller can retire the entire flow while its owner is waiting
+    /// on a queue or client socket, outside `read_packet` and `write_packet`.
+    /// Wait once per flow alongside the relay. Untracked connections return
+    /// a zero-sized pending future, which needs no heap allocation.
+    fn controller_closed(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
     }
 
     /// Wait until datagrams accepted before `close` can no longer be
