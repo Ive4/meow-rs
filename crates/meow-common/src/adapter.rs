@@ -302,6 +302,10 @@ pub trait ProxyAdapter: Send + Sync {
     fn dialer_hop(&self, _metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
         None
     }
+    /// Subscription/source identifier attributed to this adapter in the traffic ledger.
+    fn ledger_source(&self) -> Option<&str> {
+        None
+    }
     /// `true` for an outbound configured with a `dialer-proxy` chain,
     /// regardless of the chain's current live state: a relay-based wrapper
     /// answers `true` even when its front group's pick is REJECT/PASS and

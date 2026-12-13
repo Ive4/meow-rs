@@ -222,7 +222,9 @@ impl FallbackGroup {
             if fallback.is_none() {
                 fallback = Some(Arc::clone(p));
             }
-            if p.alive() && (!self.resilience.circuit_breaker || self.quality.is_available(p.name())) {
+            if p.alive()
+                && (!self.resilience.circuit_breaker || self.quality.is_available(p.name()))
+            {
                 return Some(Arc::clone(p));
             }
         }
@@ -232,7 +234,9 @@ impl FallbackGroup {
                 if fallback.is_none() {
                     fallback = Some(Arc::clone(p));
                 }
-                if p.alive() && (!self.resilience.circuit_breaker || self.quality.is_available(p.name())) {
+                if p.alive()
+                    && (!self.resilience.circuit_breaker || self.quality.is_available(p.name()))
+                {
                     return Some(Arc::clone(p));
                 }
             }

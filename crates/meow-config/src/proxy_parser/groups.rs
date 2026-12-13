@@ -274,9 +274,11 @@ fn parse_proxy_group_inner(
     // Group-level filter/exclude-filter/exclude-type (issue #358) plus any
     // wildcard entries from `proxies:` so provider refreshes dynamically match
     // them too.
-    let group_filter =
-        crate::proxy_provider::GroupFilter::from_raw_group_with_wildcards(config, wildcard_patterns)
-            .map_err(|e| format!("group '{}': {e}", config.name))?;
+    let group_filter = crate::proxy_provider::GroupFilter::from_raw_group_with_wildcards(
+        config,
+        wildcard_patterns,
+    )
+    .map_err(|e| format!("group '{}': {e}", config.name))?;
     let provider_slot = |p: &Arc<crate::proxy_provider::ProxyProvider>| match &group_filter {
         Some(f) => p.derived_slot(f),
         None => Arc::clone(&p.slot),

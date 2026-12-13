@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
-use meow_common::traffic_ledger::{self, GroupBy, Report};
+use meow_common::traffic_ledger::{self, GroupBy, Report, TrafficScope};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -15,10 +15,14 @@ pub(crate) struct LedgerParams {
     from: Option<String>,
     to: Option<String>,
     by: Option<String>,
+    source: Option<String>,
+    group: Option<String>,
     host: Option<String>,
     app: Option<String>,
     policy: Option<String>,
     interface: Option<String>,
+    traffic_scope: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -61,18 +65,38 @@ pub(crate) async fn get_ledger(Query(params): Query<LedgerParams>) -> Response {
             traffic_ledger::date_of_day(to)
         ));
     }
-    let by = match params.by.as_deref().map(str::parse::<GroupBy>).transpose() {
-        Ok(by) => by.unwrap_or_default(),
+    let group_by = match params
+        .by
+        .as_deref()
+        .map(traffic_ledger::parse_group_by_list)
+        .transpose()
+    {
+        Ok(Some(dims)) => dims,
+        Ok(None) => vec![GroupBy::default()],
+        Err(message) => return bad_request(&message),
+    };
+    let traffic_scope = match params
+        .traffic_scope
+        .as_deref()
+        .map(str::parse::<TrafficScope>)
+        .transpose()
+    {
+        Ok(scope) => scope.unwrap_or_default(),
         Err(message) => return bad_request(&message),
     };
     let query = traffic_ledger::Query {
         from,
         to,
-        by,
+        by: group_by[0],
+        group_by,
+        source: params.source,
+        group: params.group,
         host: params.host,
         app: params.app,
         policy: params.policy,
         interface: params.interface,
+        traffic_scope,
+        limit: params.limit.map(|value| value.clamp(1, 2000)),
     };
     // A query writes out what the tunnel counted first, then reads the
     // database.
@@ -89,6 +113,7 @@ pub(crate) async fn get_ledger(Query(params): Query<LedgerParams>) -> Response {
                 from: traffic_ledger::date_of_day(query.from),
                 to: traffic_ledger::date_of_day(query.to),
                 by: query.by,
+                group_by: query.group_by.clone(),
                 ..Report::default()
             },
         })

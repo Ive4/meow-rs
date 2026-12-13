@@ -1311,13 +1311,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn policy_lb_lazy_group_probes_initial_members_immediately_and_reacts_to_provider_watch() {
+    async fn policy_lb_lazy_group_probes_initial_members_immediately_and_reacts_to_provider_watch()
+    {
         let tunnel = stub_tunnel();
         let m1 = ProbeMock::named("m1");
         let m2 = ProbeMock::named("m2");
-        let slot: meow_common::ProviderSlot =
-            std::sync::Arc::new(parking_lot::RwLock::new(vec![std::sync::Arc::clone(&m1)
-                as std::sync::Arc<dyn Proxy>]));
+        let slot: meow_common::ProviderSlot = std::sync::Arc::new(parking_lot::RwLock::new(vec![
+            std::sync::Arc::clone(&m1) as std::sync::Arc<dyn Proxy>,
+        ]));
         let (tx, rx) = tokio::sync::watch::channel(0u64);
 
         let group = std::sync::Arc::new(
@@ -1354,7 +1355,11 @@ mod tests {
             group.health_snapshot().healthy_count == 1
         })
         .await;
-        assert_eq!(m1.dials(), 1, "initial Probing member must be probed despite lazy=true");
+        assert_eq!(
+            m1.dials(),
+            1,
+            "initial Probing member must be probed despite lazy=true"
+        );
 
         // Provider refresh adds m2 and keeps m1; watch wake probes m2 without waiting 30s.
         *slot.write() = vec![
@@ -1367,7 +1372,11 @@ mod tests {
             group.health_snapshot().healthy_count == 2
         })
         .await;
-        assert_eq!(m2.dials(), 1, "new provider member must be probed immediately on refresh");
+        assert_eq!(
+            m2.dials(),
+            1,
+            "new provider member must be probed immediately on refresh"
+        );
 
         task.abort();
     }

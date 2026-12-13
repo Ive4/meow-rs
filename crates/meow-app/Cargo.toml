@@ -235,7 +235,7 @@ uuid = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 tracing-appender = "0.2.5"
 windows-service = "0.8.1"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Threading", "Win32_System_Time"] }
 
 [dev-dependencies]
 age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }

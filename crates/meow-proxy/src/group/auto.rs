@@ -465,7 +465,9 @@ impl AutoGroup {
             .member_proxy_list()
             .into_iter()
             .filter(|p| {
-                p.name() != primary.name() && p.alive() && self.quality.is_available_at(p.name(), now)
+                p.name() != primary.name()
+                    && p.alive()
+                    && self.quality.is_available_at(p.name(), now)
             })
             .map(|p| {
                 let cost = self
@@ -611,7 +613,11 @@ impl ProxyAdapter for AutoGroup {
         let conn = if let Some(target) = front_hop {
             super::watch_front_hop(conn, &self.name, &self.chain_health, target, &winner)
         } else if !is_exempt_member(&winner) && !metadata.is_internal() {
-            ObservedConn::wrap(conn, Arc::clone(&self.quality), SmolStr::from(winner.name()))
+            ObservedConn::wrap(
+                conn,
+                Arc::clone(&self.quality),
+                SmolStr::from(winner.name()),
+            )
         } else {
             conn
         };
@@ -866,7 +872,10 @@ mod tests {
         b.health().record_delay(80);
         let group = AutoGroup::new(
             "auto",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             AutoGroupOptions::default(),
         );
         let t0 = Instant::now();
@@ -876,7 +885,10 @@ mod tests {
         let refused = MeowError::Proxy("connection refused".into());
         assert!(group.quality.record_dial_failure_at("hk-1", &refused, t0));
         assert_eq!(
-            group.evaluate_at(false, t0 + Duration::from_millis(10)).unwrap().name(),
+            group
+                .evaluate_at(false, t0 + Duration::from_millis(10))
+                .unwrap()
+                .name(),
             "hk-2"
         );
     }
@@ -890,7 +902,10 @@ mod tests {
 
         let group = AutoGroup::new(
             "auto",
-            vec![Arc::clone(&a) as Arc<dyn Proxy>, Arc::clone(&b) as Arc<dyn Proxy>],
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
             AutoGroupOptions {
                 tolerance_ms: 50,
                 relative_margin: 0.20,

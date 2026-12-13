@@ -21,6 +21,7 @@ pub(crate) fn registry(
                 health: ProxyHealth::new(),
                 configured_dialer: proxy.has_configured_dialer(),
                 fingerprint: proxy.client_fingerprint().map(Box::from),
+                ledger_source: proxy.ledger_source().map(Box::from),
             });
             (name.clone(), bound)
         })
@@ -42,6 +43,7 @@ struct DnsProxy {
     /// generation cell, so the name resolves to this same adapter for
     /// the wrapper's whole generation (issue #974 review).
     fingerprint: Option<Box<str>>,
+    ledger_source: Option<Box<str>>,
 }
 
 impl DnsProxy {
@@ -85,6 +87,9 @@ impl ProxyAdapter for DnsProxy {
     /// because the resolved proxy is a temporary `Arc` (see the field).
     fn client_fingerprint(&self) -> Option<&str> {
         self.fingerprint.as_deref()
+    }
+    fn ledger_source(&self) -> Option<&str> {
+        self.ledger_source.as_deref()
     }
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         self.resolve()?.dial_tcp(metadata).await

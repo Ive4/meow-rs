@@ -322,7 +322,9 @@ pub(super) async fn retest_group_health(
     } else {
         match serde_json::from_slice(&body) {
             Ok(parsed) => parsed,
-            Err(err) => return msg_err(StatusCode::BAD_REQUEST, &format!("invalid request: {err}")),
+            Err(err) => {
+                return msg_err(StatusCode::BAD_REQUEST, &format!("invalid request: {err}"))
+            }
         }
     };
 

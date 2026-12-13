@@ -476,9 +476,7 @@ impl ProxyPacketConn for DirectPacketConn {
 
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let (size, source) = match self {
-            Self::Single { socket, .. } => {
-                socket.recv_from(buf).await.map_err(MeowError::Io)?
-            }
+            Self::Single { socket, .. } => socket.recv_from(buf).await.map_err(MeowError::Io)?,
             Self::MultiCandidate(multi) => {
                 std::future::poll_fn(|cx| multi.poll_read_packet(cx, buf)).await?
             }
@@ -501,9 +499,7 @@ impl ProxyPacketConn for DirectPacketConn {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         match self {
-            Self::Single { socket, .. } => {
-                socket.local_addr().map_err(MeowError::Io)
-            }
+            Self::Single { socket, .. } => socket.local_addr().map_err(MeowError::Io),
             Self::MultiCandidate(multi) => {
                 let sockets = multi.sockets.lock().unwrap();
                 let current = multi.bound.lock().unwrap().current;

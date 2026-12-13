@@ -16,6 +16,7 @@ pub const KERNEL_CAPABILITIES: &[&str] = &[
     "lb-dial-failover",
     "scoped-provider",
     "group-member-health",
+    "traffic-ledger-v2",
 ];
 
 /// Largest `u64` seconds value a config field may carry into

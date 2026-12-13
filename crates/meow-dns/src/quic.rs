@@ -1890,7 +1890,9 @@ mod tests {
         let mut inflight = Vec::with_capacity(DRIVER_QUEUE_CAP);
         for _ in 0..DRIVER_QUEUE_CAP {
             let up = Arc::clone(&upstream);
-            inflight.push(tokio::spawn(async move { up.exchange(&[0, 1, 0, 0]).await }));
+            inflight.push(tokio::spawn(
+                async move { up.exchange(&[0, 1, 0, 0]).await },
+            ));
         }
         dial_rx.recv().await.unwrap();
         // Wait until all queued tasks have claimed their permits and blocked on reply.

@@ -1124,17 +1124,17 @@ struct ProxyRouteResponse {
     route: Vec<String>,
 }
 
-async fn get_proxy_route(
-    State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Response {
+async fn get_proxy_route(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
     const MAX_ROUTE_DEPTH: usize = 32;
     let route_snapshot = state.tunnel.route_snapshot();
     let mut visited = std::collections::HashSet::new();
     let mut path = Vec::new();
     let mut current = name;
     for _ in 0..MAX_ROUTE_DEPTH {
-        if matches!(current.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS") {
+        if matches!(
+            current.as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS"
+        ) {
             path.push(current);
             return Json(ProxyRouteResponse { route: path }).into_response();
         }
@@ -4059,4 +4059,3 @@ use delay::*;
 use observability::*;
 use providers::*;
 use subscriptions::*;
-

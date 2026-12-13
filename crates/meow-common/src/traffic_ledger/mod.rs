@@ -84,6 +84,13 @@ pub enum GroupBy {
     /// `.app` bundle on macOS, the process name elsewhere; empty when the
     /// platform cannot tell or with apps off.
     App,
+    /// The subscription / profile identity that owns the leaf proxy
+    /// (`source-id` or `default-source`), or empty for built-in policies
+    /// (`DIRECT`, `REJECT`, etc.).
+    Source,
+    /// The policy group path that routed the flow (e.g. `Proxy → Auto` or `DIRECT`),
+    /// empty when a rule targeted a leaf proxy directly.
+    Group,
     /// The proxy that carried the traffic, as `/statistics` counts it: a
     /// group's member, never the group; `DIRECT` and `REJECT` too. A flow
     /// counts under the leaf proxy it left through and, when that proxy
@@ -92,6 +99,8 @@ pub enum GroupBy {
     /// rows then add up to more than the [`Report`], which counts each flow
     /// once; the other groupings count each flow in one row.
     Policy,
+    /// Local calendar day formatted as `YYYY-MM-DD`, ordered chronologically.
+    Day,
     /// The label the platform set with [`set_interface`] when the traffic
     /// reached the ledger: `Wi-Fi`, `Cellular`; empty when none was set.
     Interface,
@@ -102,7 +111,10 @@ impl GroupBy {
         match self {
             Self::Host => "host",
             Self::App => "app",
+            Self::Source => "source",
+            Self::Group => "group",
             Self::Policy => "policy",
+            Self::Day => "day",
             Self::Interface => "interface",
         }
     }
@@ -115,10 +127,70 @@ impl std::str::FromStr for GroupBy {
         match s {
             "host" => Ok(Self::Host),
             "app" => Ok(Self::App),
+            "source" => Ok(Self::Source),
+            "group" => Ok(Self::Group),
             "policy" => Ok(Self::Policy),
+            "day" => Ok(Self::Day),
             "interface" => Ok(Self::Interface),
             _ => Err(format!(
-                "unknown grouping {s:?}: expected host, app, policy or interface"
+                "unknown grouping {s:?}: expected host, app, source, group, policy, day or interface"
+            )),
+        }
+    }
+}
+
+/// Parse a comma-separated list of unique [`GroupBy`] dimensions (1..=5).
+pub fn parse_group_by_list(input: &str) -> Result<Vec<GroupBy>, String> {
+    let mut dims = Vec::new();
+    for raw in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let dim = raw.parse::<GroupBy>()?;
+        if dims.contains(&dim) {
+            return Err(format!("duplicate grouping {raw:?}"));
+        }
+        dims.push(dim);
+    }
+    if dims.is_empty() {
+        return Err("grouping must contain at least one dimension".to_owned());
+    }
+    if dims.len() > 5 {
+        return Err(format!(
+            "too many grouping dimensions ({}): maximum is 5",
+            dims.len()
+        ));
+    }
+    Ok(dims)
+}
+
+/// Filter flows by whether they exited through a proxy node or a built-in policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrafficScope {
+    #[default]
+    All,
+    Proxy,
+    Direct,
+}
+
+impl TrafficScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Proxy => "proxy",
+            Self::Direct => "direct",
+        }
+    }
+}
+
+impl std::str::FromStr for TrafficScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "all" => Ok(Self::All),
+            "proxy" => Ok(Self::Proxy),
+            "direct" => Ok(Self::Direct),
+            _ => Err(format!(
+                "unknown traffic_scope {s:?}: expected all, proxy or direct"
             )),
         }
     }
@@ -133,17 +205,57 @@ pub struct Query {
     pub from: i32,
     pub to: i32,
     pub by: GroupBy,
+    /// Multi-dimension grouping columns; when empty, falls back to `[self.by]`.
+    pub group_by: Vec<GroupBy>,
+    pub source: Option<String>,
+    pub group: Option<String>,
     pub host: Option<String>,
     pub app: Option<String>,
     /// The flows a [`GroupBy::Policy`] row of this proxy counts: the ones
     /// it left through and the ones whose `dialer-proxy` hop it carried.
     pub policy: Option<String>,
     pub interface: Option<String>,
+    pub traffic_scope: TrafficScope,
+    pub limit: Option<usize>,
+}
+
+impl Query {
+    /// Effective unique grouping dimensions preserving order.
+    pub fn effective_group_by(&self) -> Vec<GroupBy> {
+        if self.group_by.is_empty() {
+            return vec![self.by];
+        }
+        let mut dims = Vec::with_capacity(self.group_by.len());
+        for &dim in &self.group_by {
+            if !dims.contains(&dim) {
+                dims.push(dim);
+            }
+        }
+        if dims.is_empty() {
+            dims.push(self.by);
+        }
+        dims
+    }
 }
 
 /// One group of a [`Report`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {
+    /// Subscription / source identity when grouped by [`GroupBy::Policy`] or multi-dimensionally.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interface: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub day: String,
     pub name: String,
     pub upload: u64,
     pub download: u64,
@@ -159,9 +271,19 @@ pub struct Row {
     pub via_requests: u64,
 }
 
-/// A [`Query`] answered: its rows by total bytes, largest first, and the
-/// sums of the flows they cover, each counted once. Those are the sums of
-/// the rows, but for [`GroupBy::Policy`] rows that carried hops.
+/// Summary of rows folded past [`Query::limit`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Others {
+    pub count: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub requests: u64,
+}
+
+/// A [`Query`] answered: its rows by total bytes, largest first (or
+/// chronological for [`GroupBy::Day`]), and the sums of the flows they
+/// cover, each counted once. Those are the sums of the rows, but for
+/// [`GroupBy::Policy`] rows that carried hops.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     /// `YYYY-MM-DD`.
@@ -169,20 +291,36 @@ pub struct Report {
     /// `YYYY-MM-DD`, included.
     pub to: String,
     pub by: GroupBy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_by: Vec<GroupBy>,
     pub upload: u64,
     pub download: u64,
     pub requests: u64,
+    #[serde(default)]
+    pub proxy_upload: u64,
+    #[serde(default)]
+    pub proxy_download: u64,
+    #[serde(default)]
+    pub direct_upload: u64,
+    #[serde(default)]
+    pub direct_download: u64,
+    #[serde(default)]
+    pub db_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<Others>,
     pub rows: Vec<Row>,
 }
 
 /// How a ledger records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// Record hosts; off, every row's host is empty.
     pub hosts: bool,
     /// Record the app that opened each flow; off, every row's app is
     /// empty, and no platform lookup runs for it.
     pub apps: bool,
+    /// Fallback subscription identity for leaf proxies without explicit `source-id`.
+    pub default_source: String,
 }
 
 impl Default for Options {
@@ -190,6 +328,7 @@ impl Default for Options {
         Self {
             hosts: true,
             apps: true,
+            default_source: String::new(),
         }
     }
 }
@@ -274,9 +413,16 @@ pub trait Source: Send + Sync {
 /// The proxies a flow is counted under ([`GroupBy::Policy`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Route {
+    /// Subscription / source identity that owns `policy`, or empty for built-in targets.
+    pub source: Arc<str>,
+    /// Policy group chain that routed this flow (e.g. `Proxy → Auto` or `DIRECT`),
+    /// or empty when targeted directly at a leaf proxy.
+    pub group: Arc<str>,
     /// The leaf proxy the flow left through: a group's member, never the
     /// group.
     pub policy: Arc<str>,
+    /// Subscription / source identity of `via`, if any.
+    pub via_source: Option<Arc<str>>,
     /// When `policy` reaches its server through a `dialer-proxy`, the
     /// member that carries that hop: the front's pick, or the front when it
     /// is no group.
@@ -287,7 +433,10 @@ pub struct Route {
 impl From<&str> for Route {
     fn from(policy: &str) -> Self {
         Self {
+            source: Arc::from(""),
+            group: Arc::from(""),
             policy: Arc::from(policy),
+            via_source: None,
             via: None,
         }
     }
@@ -319,6 +468,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static HOSTS: AtomicBool = AtomicBool::new(true);
 /// [`Options::apps`] of the installed ledger.
 static APPS: AtomicBool = AtomicBool::new(true);
+/// [`Options::default_source`] of the installed ledger.
+static DEFAULT_SOURCE: RwLock<Option<Arc<str>>> = RwLock::new(None);
 /// Moved on as the ledger drops what every flow carried so far (see
 /// [`epoch`]).
 static EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -352,6 +503,22 @@ pub fn hosts() -> bool {
 /// looks none up.
 pub fn apps() -> bool {
     APPS.load(Ordering::Relaxed)
+}
+
+/// Fallback subscription identity for leaf proxies without explicit `source-id`.
+pub fn default_source() -> Arc<str> {
+    DEFAULT_SOURCE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| Arc::from(""))
+}
+
+fn set_default_source(source: &str) {
+    let mut guard = DEFAULT_SOURCE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = (!source.is_empty()).then(|| Arc::from(source));
 }
 
 /// Moves on as the ledger drops what every flow carried so far: at a
@@ -559,12 +726,14 @@ pub fn today() -> i32 {
 /// feature.
 pub fn install(dir: &Path, options: Options) -> io::Result<()> {
     if let Some(ledger) = current().filter(|ledger| ledger.dir() == dir) {
-        if (options.hosts, options.apps) != (hosts(), apps()) {
+        let same_source = default_source().as_ref() == options.default_source.as_str();
+        if (options.hosts, options.apps) != (hosts(), apps()) || !same_source {
             // What was counted is written under the options it was
             // counted with.
             ledger.flush();
             HOSTS.store(options.hosts, Ordering::Relaxed);
             APPS.store(options.apps, Ordering::Relaxed);
+            set_default_source(&options.default_source);
         }
         return Ok(());
     }
@@ -586,6 +755,7 @@ pub fn install(dir: &Path, options: Options) -> io::Result<()> {
         .replace(ledger);
     HOSTS.store(options.hosts, Ordering::Relaxed);
     APPS.store(options.apps, Ordering::Relaxed);
+    set_default_source(&options.default_source);
     ENABLED.store(true, Ordering::Relaxed);
     // Its writer writes what arrived since as it stops.
     drop(previous);
@@ -604,6 +774,7 @@ pub fn uninstall() {
         // a flush's wait.
         settle_sources();
         ENABLED.store(false, Ordering::Relaxed);
+        set_default_source("");
         // Hanging up, its writer writes what is pending as it stops.
         drop(ledger);
     }
@@ -970,7 +1141,22 @@ mod tests {
     fn group_by_parses() {
         assert_eq!("policy".parse::<GroupBy>(), Ok(GroupBy::Policy));
         assert_eq!("app".parse::<GroupBy>(), Ok(GroupBy::App));
+        assert_eq!("source".parse::<GroupBy>(), Ok(GroupBy::Source));
+        assert_eq!("group".parse::<GroupBy>(), Ok(GroupBy::Group));
+        assert_eq!("day".parse::<GroupBy>(), Ok(GroupBy::Day));
         assert!("nodes".parse::<GroupBy>().is_err());
         assert_eq!(GroupBy::Interface.as_str(), "interface");
+        assert_eq!(GroupBy::Source.as_str(), "source");
+        assert_eq!(GroupBy::Group.as_str(), "group");
+        assert_eq!(GroupBy::Day.as_str(), "day");
+        assert_eq!(
+            parse_group_by_list("app,group,policy"),
+            Ok(vec![GroupBy::App, GroupBy::Group, GroupBy::Policy])
+        );
+        assert!(parse_group_by_list("app,app").is_err());
+        assert!(parse_group_by_list("").is_err());
+        assert_eq!("proxy".parse::<TrafficScope>(), Ok(TrafficScope::Proxy));
+        assert_eq!("direct".parse::<TrafficScope>(), Ok(TrafficScope::Direct));
+        assert!("vpn".parse::<TrafficScope>().is_err());
     }
 }

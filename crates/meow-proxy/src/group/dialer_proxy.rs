@@ -410,6 +410,10 @@ impl ProxyAdapter for DialerProxyAdapter {
         crate::dialer::front_hop_carrier(&self.dialer.resolve()?, metadata)
     }
 
+    fn ledger_source(&self) -> Option<&str> {
+        self.inner.ledger_source()
+    }
+
     /// A transparent inner contributes nothing but a raw egress, so the
     /// flow terminates at the configured front — the borrowed `Direct` type
     /// tag must not answer the terminal-classification question. Report the

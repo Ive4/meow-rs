@@ -257,7 +257,9 @@ impl UrlTestGroup {
                 if first_any.is_none() {
                     first_any = Some(Arc::clone(p));
                 }
-                if p.alive() && (!self.resilience.circuit_breaker || self.quality.is_available(p.name())) {
+                if p.alive()
+                    && (!self.resilience.circuit_breaker || self.quality.is_available(p.name()))
+                {
                     let d = p.last_delay();
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {

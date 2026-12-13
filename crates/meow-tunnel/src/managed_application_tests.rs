@@ -902,8 +902,14 @@ async fn managed_application_rematch_evaluates_sub_rule_domains_with_process_iso
     let outbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination = outbound.local_addr().unwrap();
     let mut hosts = DomainTrie::new();
-    hosts.insert("allow.sub.test", HostEntry::Addresses(vec![destination.ip()]));
-    hosts.insert("block.sub.test", HostEntry::Addresses(vec![destination.ip()]));
+    hosts.insert(
+        "allow.sub.test",
+        HostEntry::Addresses(vec![destination.ip()]),
+    );
+    hosts.insert(
+        "block.sub.test",
+        HostEntry::Addresses(vec![destination.ip()]),
+    );
     let mut resolver = Resolver::new(vec![], vec![], DnsMode::FakeIp, hosts, true, true);
     let pool = Arc::new(
         meow_dns::fakeip::Pool::new(

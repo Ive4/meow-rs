@@ -109,10 +109,7 @@ pub(super) fn parse_ip_literal(name: &str) -> Option<IpAddr> {
 /// `quiche::connect` (RFC 6066 §3 forbids IP literals in SNI) and WebPKI mode
 /// pins `set_ip(ip)` on the verify store so BoringSSL matches the certificate's
 /// `iPAddress` SAN.
-pub fn build_quiche_config(
-    config: &Config,
-    verify_ip: Option<IpAddr>,
-) -> Result<quiche::Config> {
+pub fn build_quiche_config(config: &Config, verify_ip: Option<IpAddr>) -> Result<quiche::Config> {
     build_quiche_config_inner(config, verify_ip, &[])
 }
 

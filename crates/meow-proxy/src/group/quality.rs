@@ -221,7 +221,8 @@ impl Default for MemberState {
 impl MemberState {
     fn prune(&mut self, now: Instant, window: Duration) {
         while let Some(&(ts, _)) = self.outcomes.front() {
-            if now.saturating_duration_since(ts) > window || self.outcomes.len() > MAX_WINDOW_SAMPLES
+            if now.saturating_duration_since(ts) > window
+                || self.outcomes.len() > MAX_WINDOW_SAMPLES
             {
                 self.outcomes.pop_front();
             } else {
@@ -251,10 +252,7 @@ impl MemberState {
         failures as f64 / self.outcomes.len() as f64
     }
 
-    fn count_failures_matching(
-        &self,
-        pred: impl Fn(FailureKind) -> bool,
-    ) -> u32 {
+    fn count_failures_matching(&self, pred: impl Fn(FailureKind) -> bool) -> u32 {
         self.outcomes
             .iter()
             .filter(|(_, o)| matches!(o, OutcomeKind::Failure(k) if pred(*k)))
@@ -380,8 +378,7 @@ impl MemberState {
                 let diff = (delay_ms - prev).abs();
                 self.rtt_jitter_ms =
                     JITTER_EWMA_ALPHA * diff + (1.0 - JITTER_EWMA_ALPHA) * self.rtt_jitter_ms;
-                self.rtt_ewma_ms =
-                    Some(RTT_EWMA_ALPHA * delay_ms + (1.0 - RTT_EWMA_ALPHA) * prev);
+                self.rtt_ewma_ms = Some(RTT_EWMA_ALPHA * delay_ms + (1.0 - RTT_EWMA_ALPHA) * prev);
             }
             None => {
                 self.rtt_ewma_ms = Some(delay_ms);
@@ -669,7 +666,9 @@ impl MemberQualityStore {
 
 enum ObservePhase {
     Fresh,
-    AwaitingFirstByte { first_write_at: Instant },
+    AwaitingFirstByte {
+        first_write_at: Instant,
+    },
     Established {
         started_at: Instant,
         bytes_total: u64,
@@ -739,8 +738,11 @@ impl AsyncRead for ObservedConn {
                     }
                     ObservePhase::AwaitingFirstByte { first_write_at } => {
                         let now = Instant::now();
-                        self.store
-                            .record_ttfb_at(&self.member, now.saturating_duration_since(first_write_at), now);
+                        self.store.record_ttfb_at(
+                            &self.member,
+                            now.saturating_duration_since(first_write_at),
+                            now,
+                        );
                         self.phase = ObservePhase::Established {
                             started_at: now,
                             bytes_total: n as u64,
@@ -1105,7 +1107,10 @@ mod tests {
                 t0 + Duration::from_millis(i * 100),
             ));
         }
-        assert_eq!(store.circuit_state_at("hk-1", t0), CircuitStateKind::Healthy);
+        assert_eq!(
+            store.circuit_state_at("hk-1", t0),
+            CircuitStateKind::Healthy
+        );
     }
 
     #[test]
@@ -1125,8 +1130,12 @@ mod tests {
         }
         store.record_throughput("flaky", 50.0 * 1024.0);
 
-        let stable_cost = store.effective_cost_ms_at("stable", 80, t0 + Duration::from_secs(5)).unwrap();
-        let flaky_cost = store.effective_cost_ms_at("flaky", 40, t0 + Duration::from_secs(5)).unwrap();
+        let stable_cost = store
+            .effective_cost_ms_at("stable", 80, t0 + Duration::from_secs(5))
+            .unwrap();
+        let flaky_cost = store
+            .effective_cost_ms_at("flaky", 40, t0 + Duration::from_secs(5))
+            .unwrap();
         assert!(
             stable_cost < flaky_cost,
             "stable ({stable_cost:.1}ms) should beat flaky/throttled ({flaky_cost:.1}ms)"

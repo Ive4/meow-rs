@@ -13427,7 +13427,10 @@ async fn traffic_ledger_groups_drills_and_clears() {
     let direct = traffic_ledger::Route::from("DIRECT");
     // A node that reaches its server through a `dialer-proxy`.
     let node = traffic_ledger::Route {
+        source: Arc::from("sub-a"),
+        group: Arc::from("Proxy → Auto"),
         policy: Arc::from("Ledger API Node"),
+        via_source: Some(Arc::from("sub-b")),
         via: Some(Arc::from("Ledger API Front")),
     };
     let browser = "org.example.browser".into();
@@ -13508,6 +13511,50 @@ async fn traffic_ledger_groups_drills_and_clears() {
     .await;
     assert_eq!(span["from"], today.as_str());
     assert_eq!(span["requests"], 3);
+    assert_eq!(span["proxy_download"], 2000);
+    assert_eq!(span["direct_download"], 100);
+    assert!(span["db_size_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let sources = body_json(get("/traffic/ledger?by=source&host=ledger-api.example").await).await;
+    assert_eq!(sources["by"], "source");
+    let source_rows = sources["rows"].as_array().unwrap();
+    assert_eq!(source_rows.len(), 2, "{sources}");
+    assert_eq!(source_rows[0]["name"], "sub-a");
+    assert_eq!(source_rows[0]["download"], 2000);
+    assert_eq!(source_rows[1]["name"], "");
+    assert_eq!(source_rows[1]["download"], 100);
+
+    let proxy_only = body_json(
+        get("/traffic/ledger?by=policy&host=ledger-api.example&traffic_scope=proxy&limit=1").await,
+    )
+    .await;
+    assert_eq!(proxy_only["download"], 2000);
+    assert_eq!(proxy_only["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(proxy_only["others"]["count"], 1);
+    assert_eq!(proxy_only["others"]["download"], 2000);
+
+    let days = body_json(get("/traffic/ledger?by=day&host=ledger-api.example").await).await;
+    assert_eq!(days["by"], "day");
+    assert_eq!(days["rows"][0]["name"], today.as_str());
+
+    let combo =
+        body_json(get("/traffic/ledger?by=app,group,policy&group=Proxy%20%E2%86%92%20Auto").await)
+            .await;
+    assert_eq!(combo["by"], "app");
+    assert_eq!(
+        combo["group_by"],
+        serde_json::json!(["app", "group", "policy"])
+    );
+    let combo_rows = combo["rows"].as_array().unwrap();
+    assert_eq!(combo_rows.len(), 1, "{combo}");
+    assert_eq!(combo_rows[0]["group"], "Proxy → Auto");
+    assert_eq!(combo_rows[0]["policy"], "Ledger API Node");
+    assert_eq!(combo_rows[0]["source"], "sub-a");
+
+    assert_eq!(
+        get("/traffic/ledger?traffic_scope=invalid").await.status(),
+        StatusCode::BAD_REQUEST
+    );
 
     assert_eq!(
         get("/traffic/ledger?from=yesterday").await.status(),
@@ -16013,7 +16060,10 @@ async fn version_reports_cross_subscription_lb_capabilities() {
         "scoped-provider",
         "group-member-health",
     ] {
-        assert!(caps.contains(&expected), "missing capability {expected}: {json}");
+        assert!(
+            caps.contains(&expected),
+            "missing capability {expected}: {json}"
+        );
     }
 }
 
@@ -16095,7 +16145,8 @@ async fn group_health_and_retest_endpoints_report_per_source_members() {
             .collect(),
     );
 
-    let (status, health) = get_json(&state, "/group/%E9%A6%99%E6%B8%AF%E5%9D%87%E8%A1%A1/health").await;
+    let (status, health) =
+        get_json(&state, "/group/%E9%A6%99%E6%B8%AF%E5%9D%87%E8%A1%A1/health").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["groupStatus"], "probing");
     assert_eq!(health["matchedCount"], 2);

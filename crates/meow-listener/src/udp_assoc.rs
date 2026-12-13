@@ -291,7 +291,8 @@ mod tests {
             ..Default::default()
         };
         let diagnostics = tunnel.inner().udp_diagnostics();
-        let Err(err) = establish_udp_flow(tunnel.inner(), &mut meta, None, &diagnostics).await else {
+        let Err(err) = establish_udp_flow(tunnel.inner(), &mut meta, None, &diagnostics).await
+        else {
             panic!("invalid UDP host must be rejected");
         };
         assert!(err.contains("invalid UDP target host"), "{err}");

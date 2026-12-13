@@ -278,17 +278,17 @@ pub mod vmess;
 pub use direct::DirectAdapter;
 pub use dns_adapter::DnsAdapter;
 pub use group::app_route::{AppRouteCandidate, AppRouteGroup, AppRouteSnapshot, RouteReason};
-pub use group::dialer_proxy::DialerProxyAdapter;
 pub use group::auto::{AutoGroup, AutoGroupDiagnostics, AutoGroupOptions};
+pub use group::dialer_proxy::DialerProxyAdapter;
 pub use group::fallback::FallbackGroup;
-pub use group::quality::{
-    CircuitStateKind, DialResilienceOptions, MemberQualitySnapshot, QualityPolicy, SwitchStrategy,
-};
 pub use group::lb_health::{
     FailoverRecord, GroupHealthSnapshot, GroupHealthStatus, LbHealthHandoff, LbHealthPolicy,
     MemberHealthSnapshot, MemberProbeStatus,
 };
 pub use group::load_balance::{LbStrategy, LoadBalanceGroup};
+pub use group::quality::{
+    CircuitStateKind, DialResilienceOptions, MemberQualitySnapshot, QualityPolicy, SwitchStrategy,
+};
 pub use group::relay::RelayGroup;
 pub use group::selector::SelectorGroup;
 pub use group::selector_store::{SelectionBacking, SelectorStore, SelectorWriter};

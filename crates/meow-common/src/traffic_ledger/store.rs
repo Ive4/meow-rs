@@ -2,8 +2,8 @@
 //! the tunnel counted to an SQLite database.
 
 use super::{
-    date_of_day, unix_now, zone, Batch, GroupBy, Query, Report, Row, TimeZone, MAX_IP_HOSTS,
-    OTHER_IPS, RETENTION_DAYS,
+    date_of_day, unix_now, zone, Batch, GroupBy, Others, Query, Report, Row, TimeZone,
+    TrafficScope, MAX_IP_HOSTS, OTHER_IPS, RETENTION_DAYS,
 };
 use rusqlite::{params, Connection, ErrorCode, OpenFlags};
 use std::collections::HashSet;
@@ -23,42 +23,65 @@ const LOCK_FILE: &str = "traffic.lock";
 /// `PRAGMA user_version` of [`SCHEMA`]. A database from a newer meow is
 /// left alone, neither read nor rewritten. Schema 1, without `app`, was
 /// only written by test builds before the ledger shipped; one is set aside.
-/// Schema 2, without `via`, is moved to this one as the ledger opens it,
-/// and read as it is until then.
-const SCHEMA_VERSION: i64 = 3;
+/// Schema 2 (without `via`) and Schema 3 (without `source`/`via_source`)
+/// are moved to this one as the ledger opens them, and read as they are
+/// until then.
+const SCHEMA_VERSION: i64 = 4;
 
 /// A contract with readers in other processes. `day` counts local days
 /// since 1970-01-01; `host` is a registrable domain, an IP address,
 /// [`OTHER_IPS`] or empty; `app` is a package name, an app bundle or a
-/// process name, or empty; `policy` is the leaf proxy and `via` the
-/// member that carried its `dialer-proxy` hop, or empty
-/// ([`super::Route`]); `interface` is empty when the platform set no
+/// process name, or empty; `source` is the subscription/profile ID (empty
+/// for built-in policies); `policy` is the leaf proxy, `via_source` and
+/// `via` the subscription/member that carried its `dialer-proxy` hop, or
+/// empty ([`super::Route`]); `interface` is empty when the platform set no
 /// label.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS traffic (
-    day       INTEGER NOT NULL,
-    host      TEXT NOT NULL,
-    app       TEXT NOT NULL,
-    policy    TEXT NOT NULL,
-    via       TEXT NOT NULL,
-    interface TEXT NOT NULL,
-    upload    INTEGER NOT NULL,
-    download  INTEGER NOT NULL,
-    requests  INTEGER NOT NULL,
-    PRIMARY KEY (day, host, app, policy, via, interface)
+    day          INTEGER NOT NULL,
+    host         TEXT NOT NULL,
+    app          TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    policy_group TEXT NOT NULL,
+    policy       TEXT NOT NULL,
+    via_source   TEXT NOT NULL,
+    via          TEXT NOT NULL,
+    interface    TEXT NOT NULL,
+    upload       INTEGER NOT NULL,
+    download     INTEGER NOT NULL,
+    requests     INTEGER NOT NULL,
+    PRIMARY KEY (day, host, app, source, policy_group, policy, via_source, via, interface)
 ) WITHOUT ROWID;
 ";
 
-/// Schema 2's rows, each with no `via`, after it was renamed out of the way.
+/// Schema 2's rows, each with no `source`, `policy_group`, `via_source` or `via`, after it
+/// was renamed out of the way.
 const FROM_SCHEMA_2: &str = "
-INSERT INTO traffic (day, host, app, policy, via, interface, upload, download, requests)
-SELECT day, host, app, policy, '', interface, upload, download, requests FROM traffic_2;
-DROP TABLE traffic_2;
+INSERT INTO traffic (day, host, app, source, policy_group, policy, via_source, via, interface, upload, download, requests)
+SELECT day, host, app, '', '', policy, '', '', interface, upload, download, requests FROM traffic_old;
+DROP TABLE traffic_old;
+";
+
+/// Schema 3's rows, each with no `source`, `policy_group` or `via_source`, after it was
+/// renamed out of the way.
+const FROM_SCHEMA_3: &str = "
+INSERT INTO traffic (day, host, app, source, policy_group, policy, via_source, via, interface, upload, download, requests)
+SELECT day, host, app, '', '', policy, '', via, interface, upload, download, requests FROM traffic_old;
+DROP TABLE traffic_old;
 ";
 
 /// The table of a database in [`SCHEMA_VERSION`] 2, as a reader sees it
 /// until the ledger opens it.
-const SCHEMA_2_TABLE: &str = "(SELECT *, '' AS via FROM traffic)";
+const SCHEMA_2_TABLE: &str =
+    "(SELECT day, host, app, '' AS source, '' AS policy_group, policy, '' AS via_source, '' AS via, interface, upload, download, requests FROM traffic)";
+
+/// The table of a database in [`SCHEMA_VERSION`] 3, as a reader sees it
+/// until the ledger opens it.
+const SCHEMA_3_TABLE: &str =
+    "(SELECT day, host, app, '' AS source, '' AS policy_group, policy, '' AS via_source, via, interface, upload, download, requests FROM traffic)";
+
+const BUILTIN_POLICIES_SQL: &str =
+    "('DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE', 'DNS')";
 
 /// As the logbook's: commits survive a killed process, a power cut loses at
 /// most the last ones, and the log and cache stay small for an iOS network
@@ -71,9 +94,9 @@ PRAGMA cache_size = -256;
 ";
 
 const UPSERT: &str = "
-INSERT INTO traffic (day, host, app, policy, via, interface, upload, download, requests)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-ON CONFLICT (day, host, app, policy, via, interface) DO UPDATE SET
+INSERT INTO traffic (day, host, app, source, policy_group, policy, via_source, via, interface, upload, download, requests)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+ON CONFLICT (day, host, app, source, policy_group, policy, via_source, via, interface) DO UPDATE SET
     upload = upload + excluded.upload,
     download = download + excluded.download,
     requests = requests + excluded.requests
@@ -192,9 +215,11 @@ impl Ledger {
         let deadline = Instant::now() + WAIT;
         let (reply, answer) = mpsc::sync_channel(1);
         self.send_by(Op::Query(Box::new(query.clone()), reply), deadline)?;
-        answer
+        let mut report = answer
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| Err(busy()))
+            .unwrap_or_else(|_| Err(busy()))?;
+        report.db_size_bytes = db_size_bytes(&self.dir);
+        Ok(report)
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -373,7 +398,10 @@ impl Writer {
                         batch.day,
                         host,
                         if apps { app.as_str() } else { "" },
+                        &*route.source,
+                        &*route.group,
                         &*route.policy,
+                        route.via_source.as_deref().unwrap_or_default(),
                         route.via.as_deref().unwrap_or_default(),
                         interface.as_str(),
                         int(counts.upload),
@@ -499,65 +527,222 @@ fn vacuum(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn db_size_bytes(dir: &Path) -> u64 {
+    [DB_FILE, "traffic.db-wal"]
+        .into_iter()
+        .filter_map(|name| fs::metadata(dir.join(name)).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 /// `query` answered from `conn`, whose rows are in `table`.
 fn report(conn: &Connection, query: &Query, table: &str) -> rusqlite::Result<Report> {
-    // A policy filter keeps the flows a Policy row of that proxy counts:
-    // the ones it left through and the ones whose hop it carried.
-    let filter = "day BETWEEN ?1 AND ?2 \
+    let scope_sql = match query.traffic_scope {
+        TrafficScope::All => "1 = 1".to_owned(),
+        TrafficScope::Proxy => format!("policy NOT IN {BUILTIN_POLICIES_SQL}"),
+        TrafficScope::Direct => format!("policy IN {BUILTIN_POLICIES_SQL}"),
+    };
+    let dims = query.effective_group_by();
+    let base_filter = format!(
+        "day BETWEEN ?1 AND ?2 \
          AND (?3 IS NULL OR host = ?3) \
          AND (?4 IS NULL OR app = ?4) \
-         AND (?5 IS NULL OR policy = ?5 OR (via = ?5 AND via != '')) \
-         AND (?6 IS NULL OR interface = ?6)";
-    let column = match query.by {
-        GroupBy::Host => "host",
-        GroupBy::App => "app",
-        GroupBy::Policy => "policy",
-        GroupBy::Interface => "interface",
-    };
-    // Each flow once under its group, and by Policy once more under the
-    // member that carried its hop, as that member's `via_*`.
-    let mut flows = format!(
-        "SELECT {column} AS name, upload, download, requests, \
-         0 AS hop_up, 0 AS hop_down, 0 AS hop_requests FROM {table} WHERE {filter}"
+         AND ( \
+             (?5 IS NULL AND (?7 IS NULL OR source = ?7)) \
+             OR (?5 IS NOT NULL AND ( \
+                 (policy = ?5 AND (?7 IS NULL OR source = ?7)) \
+                 OR (via = ?5 AND via != '' AND (?7 IS NULL OR via_source = ?7)) \
+             )) \
+         ) \
+         AND (?6 IS NULL OR interface = ?6) \
+         AND (?8 IS NULL OR policy_group = ?8) \
+         AND {scope_sql}"
     );
-    if query.by == GroupBy::Policy {
-        flows = format!(
-            "{flows} UNION ALL \
-             SELECT via, upload, download, requests, upload, download, requests \
-             FROM {table} WHERE via != '' AND {filter}"
-        );
-    }
-    let sql = format!(
-        "SELECT name, SUM(upload), SUM(download), SUM(requests), \
-         SUM(hop_up), SUM(hop_down), SUM(hop_requests) FROM ({flows}) \
-         GROUP BY name \
-         ORDER BY SUM(upload) + SUM(download) DESC, SUM(requests) DESC, name"
-    );
-    let mut statement = conn.prepare(&sql)?;
-    let rows = statement
-        .query_map(
-            params![
-                query.from,
-                query.to,
-                query.host,
-                query.app,
-                query.policy,
-                query.interface
-            ],
-            |row| {
-                Ok(Row {
-                    name: row.get(0)?,
-                    upload: uint(row.get(1)?),
-                    download: uint(row.get(2)?),
-                    requests: uint(row.get(3)?),
-                    via_upload: uint(row.get(4)?),
-                    via_download: uint(row.get(5)?),
-                    via_requests: uint(row.get(6)?),
-                })
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut report = empty_report(query);
+    report.by = dims[0];
+    report.group_by = dims.clone();
+    let split_sql = format!(
+        "SELECT \
+         COALESCE(SUM(CASE WHEN policy NOT IN {BUILTIN_POLICIES_SQL} THEN upload ELSE 0 END), 0), \
+         COALESCE(SUM(CASE WHEN policy NOT IN {BUILTIN_POLICIES_SQL} THEN download ELSE 0 END), 0), \
+         COALESCE(SUM(CASE WHEN policy IN {BUILTIN_POLICIES_SQL} THEN upload ELSE 0 END), 0), \
+         COALESCE(SUM(CASE WHEN policy IN {BUILTIN_POLICIES_SQL} THEN download ELSE 0 END), 0) \
+         FROM {table} WHERE {base_filter}"
+    );
+    let (proxy_upload, proxy_download, direct_upload, direct_download) = conn.query_row(
+        &split_sql,
+        params![
+            query.from,
+            query.to,
+            query.host,
+            query.app,
+            query.policy,
+            query.interface,
+            query.source,
+            query.group,
+        ],
+        |row| {
+            Ok((
+                uint(row.get(0)?),
+                uint(row.get(1)?),
+                uint(row.get(2)?),
+                uint(row.get(3)?),
+            ))
+        },
+    )?;
+    report.proxy_upload = proxy_upload;
+    report.proxy_download = proxy_download;
+    report.direct_upload = direct_upload;
+    report.direct_download = direct_download;
+
+    let rows = if dims.as_slice() == [GroupBy::Policy] {
+        let leaf_filter = format!(
+            "day BETWEEN ?1 AND ?2 \
+             AND (?3 IS NULL OR host = ?3) \
+             AND (?4 IS NULL OR app = ?4) \
+             AND (?5 IS NULL OR policy = ?5) \
+             AND (?6 IS NULL OR interface = ?6) \
+             AND (?7 IS NULL OR source = ?7) \
+             AND (?8 IS NULL OR policy_group = ?8) \
+             AND {scope_sql}"
+        );
+        let via_filter = format!(
+            "via != '' \
+             AND day BETWEEN ?1 AND ?2 \
+             AND (?3 IS NULL OR host = ?3) \
+             AND (?4 IS NULL OR app = ?4) \
+             AND (?5 IS NULL OR policy = ?5 OR via = ?5) \
+             AND (?6 IS NULL OR interface = ?6) \
+             AND (?7 IS NULL OR via_source = ?7) \
+             AND (?8 IS NULL OR policy_group = ?8) \
+             AND {scope_sql}"
+        );
+        let sql = format!(
+            "SELECT source, name, SUM(upload), SUM(download), SUM(requests), \
+             SUM(hop_up), SUM(hop_down), SUM(hop_requests) FROM (\
+                 SELECT source, policy AS name, upload, download, requests, \
+                 0 AS hop_up, 0 AS hop_down, 0 AS hop_requests \
+                 FROM {table} WHERE {leaf_filter} \
+                 UNION ALL \
+                 SELECT via_source AS source, via AS name, upload, download, requests, \
+                 upload AS hop_up, download AS hop_down, requests AS hop_requests \
+                 FROM {table} WHERE {via_filter}\
+             ) \
+             GROUP BY source, name \
+             ORDER BY SUM(upload) + SUM(download) DESC, SUM(requests) DESC, name, source"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mapped = statement
+            .query_map(
+                params![
+                    query.from,
+                    query.to,
+                    query.host,
+                    query.app,
+                    query.policy,
+                    query.interface,
+                    query.source,
+                    query.group,
+                ],
+                |row| {
+                    let name: String = row.get(1)?;
+                    Ok(Row {
+                        source: row.get(0)?,
+                        policy: name.clone(),
+                        name,
+                        upload: uint(row.get(2)?),
+                        download: uint(row.get(3)?),
+                        requests: uint(row.get(4)?),
+                        via_upload: uint(row.get(5)?),
+                        via_download: uint(row.get(6)?),
+                        via_requests: uint(row.get(7)?),
+                        ..Row::default()
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        mapped
+    } else {
+        let dim_cols: Vec<&'static str> = dims
+            .iter()
+            .map(|dim| match dim {
+                GroupBy::Host => "host",
+                GroupBy::App => "app",
+                GroupBy::Source => "source",
+                GroupBy::Group => "policy_group",
+                GroupBy::Policy => "policy",
+                GroupBy::Day => "day",
+                GroupBy::Interface => "interface",
+            })
+            .collect();
+        let group_cols = dim_cols.join(", ");
+        let include_extra_source =
+            dims.contains(&GroupBy::Policy) && !dims.contains(&GroupBy::Source);
+        let select_cols = if include_extra_source {
+            format!("{group_cols}, MAX(source)")
+        } else {
+            group_cols.clone()
+        };
+        let order_clause = if dims.as_slice() == [GroupBy::Day] {
+            "day ASC".to_owned()
+        } else {
+            format!("SUM(upload) + SUM(download) DESC, SUM(requests) DESC, {group_cols}")
+        };
+        let sql = format!(
+            "SELECT {select_cols}, SUM(upload), SUM(download), SUM(requests) \
+             FROM {table} WHERE {base_filter} \
+             GROUP BY {group_cols} \
+             ORDER BY {order_clause}"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let mapped = statement
+            .query_map(
+                params![
+                    query.from,
+                    query.to,
+                    query.host,
+                    query.app,
+                    query.policy,
+                    query.interface,
+                    query.source,
+                    query.group,
+                ],
+                |row| {
+                    let mut out = Row::default();
+                    for (idx, &dim) in dims.iter().enumerate() {
+                        let val = if dim == GroupBy::Day {
+                            date_of_day(row.get::<_, i32>(idx)?)
+                        } else {
+                            row.get::<_, String>(idx)?
+                        };
+                        if idx == 0 {
+                            out.name = val.clone();
+                        }
+                        match dim {
+                            GroupBy::Host => out.host = val,
+                            GroupBy::App => out.app = val,
+                            GroupBy::Source => out.source = val,
+                            GroupBy::Group => out.group = val,
+                            GroupBy::Policy => out.policy = val,
+                            GroupBy::Day => out.day = val,
+                            GroupBy::Interface => out.interface = val,
+                        }
+                    }
+                    let mut metric_col = dims.len();
+                    if include_extra_source {
+                        out.source = row.get(metric_col)?;
+                        metric_col += 1;
+                    }
+                    out.upload = uint(row.get(metric_col)?);
+                    out.download = uint(row.get(metric_col + 1)?);
+                    out.requests = uint(row.get(metric_col + 2)?);
+                    Ok(out)
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        mapped
+    };
+
     for row in &rows {
         // A hop's flow is counted once already, under its leaf proxy.
         let flows = (
@@ -570,14 +755,30 @@ fn report(conn: &Connection, query: &Query, table: &str) -> rusqlite::Result<Rep
         report.requests = report.requests.saturating_add(flows.2);
     }
     report.rows = rows;
+    if dims.as_slice() != [GroupBy::Day] {
+        if let Some(limit) = query.limit.filter(|&limit| limit > 0) {
+            if report.rows.len() > limit {
+                let mut others = Others::default();
+                for row in report.rows.drain(limit..) {
+                    others.count += 1;
+                    others.upload = others.upload.saturating_add(row.upload);
+                    others.download = others.download.saturating_add(row.download);
+                    others.requests = others.requests.saturating_add(row.requests);
+                }
+                report.others = Some(others);
+            }
+        }
+    }
     Ok(report)
 }
 
 fn empty_report(query: &Query) -> Report {
+    let dims = query.effective_group_by();
     Report {
         from: date_of_day(query.from),
         to: date_of_day(query.to),
-        by: query.by,
+        by: dims[0],
+        group_by: dims,
         ..Report::default()
     }
 }
@@ -598,9 +799,12 @@ pub fn read(dir: &Path, query: &Query) -> io::Result<Report> {
         // Created, and the schema not committed yet.
         0 => return Ok(empty_report(query)),
         2 => SCHEMA_2_TABLE,
+        3 => SCHEMA_3_TABLE,
         _ => "traffic",
     };
-    report(&conn, query, table).map_err(io::Error::other)
+    let mut report = report(&conn, query, table).map_err(io::Error::other)?;
+    report.db_size_bytes = db_size_bytes(dir);
+    Ok(report)
 }
 
 /// Empty the ledger in `dir` from another process (see [`super::clear_at`]).
@@ -686,11 +890,15 @@ fn connect(path: &Path) -> Result<Connection, Unusable> {
         tx.execute_batch(SCHEMA)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
-    } else if version == 2 {
+    } else if version == 2 || version == 3 {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch("ALTER TABLE traffic RENAME TO traffic_2")?;
+        tx.execute_batch("ALTER TABLE traffic RENAME TO traffic_old")?;
         tx.execute_batch(SCHEMA)?;
-        tx.execute_batch(FROM_SCHEMA_2)?;
+        tx.execute_batch(if version == 2 {
+            FROM_SCHEMA_2
+        } else {
+            FROM_SCHEMA_3
+        })?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         vacuum(&conn)?;
@@ -911,7 +1119,10 @@ mod tests {
         let dir = dir("via");
         ledger::install(&dir, Options::default()).unwrap();
         let through = |policy: &str, via: &str| Route {
+            source: Arc::from(""),
+            group: Arc::from(""),
             policy: Arc::from(policy),
+            via_source: None,
             via: Some(Arc::from(via)),
         };
         let none = SmolStr::default();
@@ -1033,7 +1244,10 @@ mod tests {
         ledger::install(&dir, Options::default()).unwrap();
         assert!(!dir.join(CORRUPT_FILE).exists());
         let route = Route {
+            source: Arc::from(""),
+            group: Arc::from(""),
             policy: Arc::from("Node A"),
+            via_source: None,
             via: Some(Arc::from("Front")),
         };
         ledger::set_interface("Wi-Fi");
@@ -1186,7 +1400,20 @@ mod tests {
         for day in [today - RETENTION_DAYS, today - RETENTION_DAYS + 1, today] {
             conn.execute(
                 UPSERT,
-                params![day, "example.com", "", "DIRECT", "", "", 1, 1, 1],
+                params![
+                    day,
+                    "example.com",
+                    "",
+                    "",
+                    "",
+                    "DIRECT",
+                    "",
+                    "",
+                    "",
+                    1,
+                    1,
+                    1
+                ],
             )
             .unwrap();
         }
@@ -1322,6 +1549,7 @@ mod tests {
             Options {
                 hosts: false,
                 apps: false,
+                default_source: String::new(),
             },
         )
         .unwrap();
@@ -1385,5 +1613,251 @@ mod tests {
             ledger::uninstall();
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn schema_3_migrates_to_4_and_sources_days_scopes_and_limits_work() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = dir("schema-4");
+        fs::create_dir_all(&dir).unwrap();
+        let today = ledger::today();
+        let yesterday = today - 1;
+        let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE traffic (
+                 day INTEGER NOT NULL, host TEXT NOT NULL, app TEXT NOT NULL,
+                 policy TEXT NOT NULL, via TEXT NOT NULL, interface TEXT NOT NULL,
+                 upload INTEGER NOT NULL, download INTEGER NOT NULL,
+                 requests INTEGER NOT NULL,
+                 PRIMARY KEY (day, host, app, policy, via, interface)
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO traffic VALUES (?1, 'legacy.example', '', 'Legacy Node', '', '', 2, 20, 1)",
+            [yesterday],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Read-only view on Schema 3 works before opening writer.
+        let pre = ledger::read(
+            &dir,
+            &Query {
+                from: yesterday,
+                to: today,
+                by: GroupBy::Policy,
+                ..Query::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pre.rows.len(), 1);
+        assert_eq!(pre.rows[0].name, "Legacy Node");
+        assert_eq!(pre.rows[0].source, "");
+
+        ledger::install(
+            &dir,
+            Options {
+                hosts: true,
+                apps: true,
+                default_source: "sub-a".into(),
+            },
+        )
+        .unwrap();
+        let sub_a_hk = Route {
+            source: Arc::from("sub-a"),
+            group: Arc::from("Proxy → Auto"),
+            policy: Arc::from("HK-01"),
+            via_source: None,
+            via: None,
+        };
+        let sub_b_hk = Route {
+            source: Arc::from("sub-b"),
+            group: Arc::from("AI"),
+            policy: Arc::from("HK-01"),
+            via_source: None,
+            via: None,
+        };
+        let direct = Route {
+            source: Arc::from(""),
+            group: Arc::from("DIRECT"),
+            policy: Arc::from("DIRECT"),
+            via_source: None,
+            via: None,
+        };
+        add(
+            &SmolStr::new("a.example"),
+            &SmolStr::new("AppA"),
+            &sub_a_hk,
+            10,
+            500,
+            2,
+        );
+        add(
+            &SmolStr::new("b.example"),
+            &SmolStr::new("AppA"),
+            &sub_b_hk,
+            5,
+            200,
+            1,
+        );
+        add(
+            &SmolStr::new("c.example"),
+            &SmolStr::new("AppB"),
+            &direct,
+            3,
+            50,
+            1,
+        );
+
+        let policies = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            by: GroupBy::Policy,
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(policies.proxy_upload, 17);
+        assert_eq!(policies.proxy_download, 720);
+        assert_eq!(policies.direct_upload, 3);
+        assert_eq!(policies.direct_download, 50);
+        assert!(policies.db_size_bytes > 0);
+        assert_eq!(
+            policies
+                .rows
+                .iter()
+                .map(|r| (r.source.as_str(), r.name.as_str(), r.download))
+                .collect::<Vec<_>>(),
+            [
+                ("sub-a", "HK-01", 500),
+                ("sub-b", "HK-01", 200),
+                ("", "DIRECT", 50),
+                ("", "Legacy Node", 20),
+            ]
+        );
+
+        let sub_b_nodes = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            by: GroupBy::Policy,
+            source: Some("sub-b".into()),
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(sub_b_nodes.rows.len(), 1);
+        assert_eq!(sub_b_nodes.rows[0].source, "sub-b");
+        assert_eq!(sub_b_nodes.rows[0].download, 200);
+
+        let sources = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            by: GroupBy::Source,
+            traffic_scope: TrafficScope::Proxy,
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            sources
+                .rows
+                .iter()
+                .map(|r| (r.name.as_str(), r.download))
+                .collect::<Vec<_>>(),
+            [("sub-a", 500), ("sub-b", 200), ("", 20)]
+        );
+
+        let days = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            by: GroupBy::Day,
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            days.rows
+                .iter()
+                .map(|r| (r.name.as_str(), r.download))
+                .collect::<Vec<_>>(),
+            [
+                (date_of_day(yesterday).as_str(), 20),
+                (date_of_day(today).as_str(), 750),
+            ]
+        );
+
+        let limited = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            by: GroupBy::Host,
+            limit: Some(2),
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(limited.rows.len(), 2);
+        assert_eq!(limited.download, 770);
+        let others = limited.others.unwrap();
+        assert_eq!(others.count, 2);
+        assert_eq!(others.download, 70);
+
+        let multi = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            group_by: vec![GroupBy::App, GroupBy::Group, GroupBy::Policy],
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            multi.group_by,
+            vec![GroupBy::App, GroupBy::Group, GroupBy::Policy]
+        );
+        assert_eq!(
+            multi
+                .rows
+                .iter()
+                .map(|r| (
+                    r.app.as_str(),
+                    r.group.as_str(),
+                    r.policy.as_str(),
+                    r.source.as_str(),
+                    r.download
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("AppA", "Proxy → Auto", "HK-01", "sub-a", 500),
+                ("AppA", "AI", "HK-01", "sub-b", 200),
+                ("AppB", "DIRECT", "DIRECT", "", 50),
+                ("", "", "Legacy Node", "", 20),
+            ]
+        );
+
+        let filtered_group = ledger::query(&Query {
+            from: yesterday,
+            to: today,
+            by: GroupBy::Group,
+            group: Some("AI".into()),
+            ..Query::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(filtered_group.rows.len(), 1);
+        assert_eq!(filtered_group.rows[0].group, "AI");
+        assert_eq!(filtered_group.rows[0].download, 200);
+
+        ledger::uninstall();
+        let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

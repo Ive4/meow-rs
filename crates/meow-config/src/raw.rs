@@ -2124,6 +2124,13 @@ pub struct RawTrafficLedger {
     /// the owning process of a flow from this host elsewhere, looked up
     /// for every such flow. Default true.
     pub apps: Option<bool>,
+    /// Default subscription/source identity for leaf proxies without explicit
+    /// per-node `source-id`. Empty by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_source: Option<String>,
+    /// Explicit local timezone offset in seconds east of UTC for day rollovers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset: Option<i32>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
@@ -2144,7 +2151,16 @@ impl RawTrafficLedger {
         meow_common::traffic_ledger::Options {
             hosts: raw.and_then(|ledger| ledger.hosts).unwrap_or(true),
             apps: raw.and_then(|ledger| ledger.apps).unwrap_or(true),
+            default_source: raw
+                .and_then(|ledger| ledger.default_source.clone())
+                .unwrap_or_default(),
         }
+    }
+
+    /// Clamped UTC offset in seconds if explicitly configured.
+    pub fn tz_offset(raw: Option<&Self>) -> Option<i32> {
+        raw.and_then(|ledger| ledger.tz_offset)
+            .map(|offset| offset.clamp(-50_400, 50_400))
     }
 }
 
@@ -2419,7 +2435,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{RawConfig, RawHealthCheck, RawProxyGroup, RawSubscription};
+    use super::{RawConfig, RawHealthCheck, RawProxyGroup, RawSubscription, RawTrafficLedger};
 
     #[test]
     fn subscription_proxy_normalization_matrix() {
@@ -2576,5 +2592,36 @@ mod tests {
         yaml.push_str("    K32:\n      ports: [notaport]\n");
         let err = serde_saphyr::from_str::<RawConfig>(&yaml).unwrap_err();
         assert!(err.to_string().contains("exceeds 32"), "msg: {err}");
+    }
+
+    #[test]
+    fn traffic_ledger_parses_default_source_and_clamps_tz_offset() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "traffic-ledger:\n  enable: true\n  hosts: false\n  apps: true\n  default-source: sub-123\n  tz-offset: 28800\n",
+        )
+        .unwrap();
+        let ledger = raw.traffic_ledger.as_ref();
+        assert!(RawTrafficLedger::enabled(ledger));
+        let opts = RawTrafficLedger::options(ledger);
+        assert!(!opts.hosts);
+        assert!(opts.apps);
+        assert_eq!(opts.default_source, "sub-123");
+        assert_eq!(RawTrafficLedger::tz_offset(ledger), Some(28_800));
+
+        let clamped: RawConfig =
+            serde_saphyr::from_str("traffic-ledger:\n  enable: true\n  tz-offset: 999999\n")
+                .unwrap();
+        assert_eq!(
+            RawTrafficLedger::tz_offset(clamped.traffic_ledger.as_ref()),
+            Some(50_400)
+        );
+
+        let clamped_neg: RawConfig =
+            serde_saphyr::from_str("traffic-ledger:\n  enable: true\n  tz-offset: -999999\n")
+                .unwrap();
+        assert_eq!(
+            RawTrafficLedger::tz_offset(clamped_neg.traffic_ledger.as_ref()),
+            Some(-50_400)
+        );
     }
 }

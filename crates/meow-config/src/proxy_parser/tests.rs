@@ -3482,12 +3482,9 @@ fn ssh_private_key_paths_are_local_configuration_only() {
                 private-key: client.key\n";
     #[cfg(feature = "ssh")]
     {
-        let Err(error) = super::parse_proxy_provider_node(
-            &proxy_config(node),
-            true,
-            false,
-            &direct_dialer(),
-        ) else {
+        let Err(error) =
+            super::parse_proxy_provider_node(&proxy_config(node), true, false, &direct_dialer())
+        else {
             panic!("provider configured a local SSH identity file");
         };
         assert!(
@@ -4634,4 +4631,11 @@ fn tls_proxies_reject_an_unusable_ech_list_and_reality_drops_it() {
     );
     parse_proxy_with_dialer_and_fp(&proxy_config(&reality), &direct, false, None, None)
         .expect("REALITY keeps its cover handshake and ignores ECH");
+}
+
+#[test]
+fn wrapped_proxy_reports_source_id_via_ledger_source() {
+    let raw = "name: static\ntype: http\nserver: 127.0.0.1\nport: 1080\nsource-id: secondary-sub\n";
+    let parsed = parse_proxy(&proxy_config(raw)).expect("valid proxy");
+    assert_eq!(parsed.ledger_source(), Some("secondary-sub"));
 }

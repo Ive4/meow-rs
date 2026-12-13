@@ -615,12 +615,11 @@ mod tests {
             dst_port: PORT,
             ..Default::default()
         };
-        assert!(super::resolve_hosts_override(
-            &tunnel.inner().routing_view(),
-            &mut meta
-        )
-        .await
-        .unwrap());
+        assert!(
+            super::resolve_hosts_override(&tunnel.inner().routing_view(), &mut meta)
+                .await
+                .unwrap()
+        );
         assert_eq!(meta.dst_ip, Some(Ipv4Addr::new(10, 77, 0, 1).into()));
 
         // Disabled-family system hosts override fails closed.
@@ -630,12 +629,11 @@ mod tests {
             dst_port: PORT,
             ..Default::default()
         };
-        assert!(super::resolve_hosts_override(
-            &tunnel.inner().routing_view(),
-            &mut meta_v6
-        )
-        .await
-        .is_err());
+        assert!(
+            super::resolve_hosts_override(&tunnel.inner().routing_view(), &mut meta_v6)
+                .await
+                .is_err()
+        );
 
         // Removing the system hosts entry returns Ok(false) without touching dst_ip.
         std::fs::write(&path, "").unwrap();
@@ -645,12 +643,11 @@ mod tests {
             dst_port: PORT,
             ..Default::default()
         };
-        assert!(!super::resolve_hosts_override(
-            &tunnel.inner().routing_view(),
-            &mut meta_removed
-        )
-        .await
-        .unwrap());
+        assert!(
+            !super::resolve_hosts_override(&tunnel.inner().routing_view(), &mut meta_removed)
+                .await
+                .unwrap()
+        );
         assert_eq!(meta_removed.dst_ip, None);
     }
 }

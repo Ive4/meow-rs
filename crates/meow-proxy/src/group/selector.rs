@@ -286,8 +286,7 @@ impl Proxy for SelectorGroup {
     }
 
     fn fail_closed_udp(&self) -> bool {
-        self.selected_proxy()
-            .is_some_and(|p| p.fail_closed_udp())
+        self.selected_proxy().is_some_and(|p| p.fail_closed_udp())
     }
 
     fn last_delay(&self) -> u16 {

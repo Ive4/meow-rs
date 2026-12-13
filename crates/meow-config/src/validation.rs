@@ -195,6 +195,8 @@ const COMMON_NODE_KEYS: &[&str] = &[
     "type",
     "name",
     "dialer-proxy",
+    "source-id",
+    "source-label",
     "routing-mark",
     "interface-name",
     "ip-version",

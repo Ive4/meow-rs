@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use super::lb_health::{
-    self, FailoverRecord, GroupHealthSnapshot, GroupHealthStatus, LbHealthHandoff,
-    LbHealthPolicy, LbHealthRegistry, MemberHealthSnapshot, MemberProbeStatus,
+    self, FailoverRecord, GroupHealthSnapshot, GroupHealthStatus, LbHealthHandoff, LbHealthPolicy,
+    LbHealthRegistry, MemberHealthSnapshot, MemberProbeStatus,
 };
 use super::{DialFailureTracker, UsageTracker};
 
@@ -258,14 +258,18 @@ impl LoadBalanceGroup {
         let members = self.member_proxies().unwrap_or_default();
         let candidates = reg.sync_members(&members);
         if !candidates.is_empty() {
-            let expected = (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
+            let expected =
+                (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
             reg.probe_candidates(candidates, &self.test_url, expected, timeout)
                 .await;
         }
         reg.next_pending_delay()
     }
 
-    pub async fn run_periodic_health_sweep(&self, timeout: Duration) -> (usize, usize, Option<Duration>) {
+    pub async fn run_periodic_health_sweep(
+        &self,
+        timeout: Duration,
+    ) -> (usize, usize, Option<Duration>) {
         let Some(reg) = &self.health_registry else {
             return (0, 0, None);
         };
@@ -279,12 +283,17 @@ impl LoadBalanceGroup {
         (passed, total, reg.next_pending_delay())
     }
 
-    pub async fn run_due_retests(&self, timeout: Duration, include_probing: bool) -> Option<Duration> {
+    pub async fn run_due_retests(
+        &self,
+        timeout: Duration,
+        include_probing: bool,
+    ) -> Option<Duration> {
         let reg = self.health_registry.as_ref()?;
         let members = self.member_proxies().unwrap_or_default();
         let candidates = reg.drain_due_retests(&members, include_probing);
         if !candidates.is_empty() {
-            let expected = (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
+            let expected =
+                (!self.expected_status.is_empty()).then_some(self.expected_status.as_str());
             reg.probe_candidates(candidates, &self.test_url, expected, timeout)
                 .await;
         }
@@ -638,7 +647,12 @@ impl LoadBalanceGroup {
         }
     }
 
-    fn handle_policy_dial_failure(&self, reg: &LbHealthRegistry, member: &Arc<dyn Proxy>, err: &MeowError) {
+    fn handle_policy_dial_failure(
+        &self,
+        reg: &LbHealthRegistry,
+        member: &Arc<dyn Proxy>,
+        err: &MeowError,
+    ) {
         if is_exempt_from_member_health(member)
             || err.is_capability_error()
             || err.is_local_resource_error()
@@ -684,7 +698,10 @@ fn is_proxy_connection_refused(err: &MeowError) -> bool {
         return false;
     }
     err.is_io_kind(std::io::ErrorKind::ConnectionRefused)
-        || err.to_string().to_ascii_lowercase().contains("connection refused")
+        || err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("connection refused")
 }
 
 /// Wait until any live provider watch updates. Closed watches are pruned so
@@ -872,13 +889,9 @@ impl ProxyAdapter for LoadBalanceGroup {
         let err = match result {
             Ok(conn) => {
                 return Ok(match front_hop {
-                    Some(target) => super::watch_front_hop(
-                        conn,
-                        &self.name,
-                        &self.chain_health,
-                        target,
-                        &proxy,
-                    ),
+                    Some(target) => {
+                        super::watch_front_hop(conn, &self.name, &self.chain_health, target, &proxy)
+                    }
                     None => conn,
                 });
             }
@@ -2339,7 +2352,11 @@ mod tests {
             assert_ne!(pick.name(), "C", "dead member must never be picked");
             seen.insert(pick.name().to_string());
         }
-        assert_eq!(seen.len(), 2, "random must distribute across both alive members");
+        assert_eq!(
+            seen.len(),
+            2,
+            "random must distribute across both alive members"
+        );
     }
 
     #[tokio::test]
@@ -2350,7 +2367,10 @@ mod tests {
         let group = policy_group(
             "lb-init",
             LbStrategy::RoundRobin,
-            vec![slot_of(vec![Arc::clone(&a) as Arc<dyn Proxy>]), slot_of(vec![Arc::clone(&b) as Arc<dyn Proxy>])],
+            vec![
+                slot_of(vec![Arc::clone(&a) as Arc<dyn Proxy>]),
+                slot_of(vec![Arc::clone(&b) as Arc<dyn Proxy>]),
+            ],
             LbHealthPolicy::default(),
         );
 
@@ -2384,7 +2404,9 @@ mod tests {
 
         // 1st failure: stays healthy and schedules confirmation probe.
         a.set_probe_status(Some(500));
-        let (_, _, next_confirm) = group.run_periodic_health_sweep(Duration::from_secs(1)).await;
+        let (_, _, next_confirm) = group
+            .run_periodic_health_sweep(Duration::from_secs(1))
+            .await;
         assert!(next_confirm.is_some());
         let s1 = group.health_snapshot();
         assert_eq!(s1.members[0].status, MemberProbeStatus::Healthy);
@@ -2400,13 +2422,17 @@ mod tests {
 
         // 1st recovery probe: still evicted (recovery_threshold = 2).
         a.set_probe_status(Some(204));
-        group.run_periodic_health_sweep(Duration::from_secs(1)).await;
+        group
+            .run_periodic_health_sweep(Duration::from_secs(1))
+            .await;
         let s3 = group.health_snapshot();
         assert_eq!(s3.members[0].status, MemberProbeStatus::Evicted);
         assert_eq!(s3.members[0].consecutive_successes, 1);
 
         // 2nd recovery probe: transitions back to Healthy.
-        group.run_periodic_health_sweep(Duration::from_secs(1)).await;
+        group
+            .run_periodic_health_sweep(Duration::from_secs(1))
+            .await;
         let s4 = group.health_snapshot();
         assert_eq!(s4.members[0].status, MemberProbeStatus::Healthy);
         assert_eq!(s4.members[0].consecutive_successes, 2);
@@ -2437,7 +2463,10 @@ mod tests {
 
         // First dial picks sub-a's 香港 01, refuses, evicts ONLY sub-a, and fails over to sub-b's 香港 01!
         let conn = group.dial_tcp(&meta_dst_host("example.com")).await;
-        assert!(conn.is_ok(), "failover must succeed via sub-b same-name node");
+        assert!(
+            conn.is_ok(),
+            "failover must succeed via sub-b same-name node"
+        );
         assert_eq!(a.dial_count(), 1);
         assert_eq!(b.dial_count(), 1);
 
@@ -2466,9 +2495,15 @@ mod tests {
             let a = PolicyMockProxy::new("n1", "s1", 1, false);
             let b = PolicyMockProxy::new("n2", "s2", 2, false);
             let c = PolicyMockProxy::new("n3", "s3", 3, false);
-            a.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("handshake failed".into())));
-            b.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("handshake failed".into())));
-            c.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("handshake failed".into())));
+            a.set_dial_behavior(MockDialBehavior::Fail(|| {
+                MeowError::Proxy("handshake failed".into())
+            }));
+            b.set_dial_behavior(MockDialBehavior::Fail(|| {
+                MeowError::Proxy("handshake failed".into())
+            }));
+            c.set_dial_behavior(MockDialBehavior::Fail(|| {
+                MeowError::Proxy("handshake failed".into())
+            }));
             let group = policy_group(
                 "lb-single-retry",
                 strategy,
@@ -2559,7 +2594,9 @@ mod tests {
     async fn health_policy_udp_does_not_failover() {
         let a = PolicyMockProxy::new("u1", "s1", 1, true);
         let b = PolicyMockProxy::new("u2", "s2", 2, true);
-        a.set_dial_behavior(MockDialBehavior::Fail(|| MeowError::Proxy("udp fail".into())));
+        a.set_dial_behavior(MockDialBehavior::Fail(|| {
+            MeowError::Proxy("udp fail".into())
+        }));
         let group = policy_group(
             "lb-udp",
             LbStrategy::RoundRobin,
@@ -2604,7 +2641,10 @@ mod tests {
 
         let snap = group.health_snapshot();
         assert_eq!(snap.healthy_count, 1, "only unchanged A stays healthy");
-        assert_eq!(snap.probing_count, 2, "changed B and new C reset to probing");
+        assert_eq!(
+            snap.probing_count, 2,
+            "changed B and new C reset to probing"
+        );
         let a_snap = snap.members.iter().find(|m| m.name == "A").unwrap();
         let b_snap = snap.members.iter().find(|m| m.name == "B").unwrap();
         let c_snap = snap.members.iter().find(|m| m.name == "C").unwrap();

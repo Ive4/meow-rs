@@ -747,11 +747,72 @@ impl Statistics {
         Arc::clone(self.ledger_names.entry(Arc::from(proxy)).or_default().key())
     }
 
+    pub(crate) fn source_name(&self, adapter: &dyn meow_common::ProxyAdapter) -> Arc<str> {
+        if matches!(
+            adapter.adapter_type(),
+            meow_common::AdapterType::Direct
+                | meow_common::AdapterType::Reject
+                | meow_common::AdapterType::RejectDrop
+                | meow_common::AdapterType::Pass
+                | meow_common::AdapterType::Compatible
+                | meow_common::AdapterType::Dns
+        ) {
+            return self.proxy_name("");
+        }
+        if let Some(source) = adapter.ledger_source().filter(|source| !source.is_empty()) {
+            return self.proxy_name(source);
+        }
+        meow_common::traffic_ledger::default_source()
+    }
+
+    pub(crate) fn group_name_from_chains(&self, chains: &[Arc<str>]) -> Arc<str> {
+        if chains.len() > 1 {
+            let mut path = String::new();
+            for (idx, hop) in chains[1..].iter().rev().enumerate() {
+                if idx > 0 {
+                    path.push_str(" → ");
+                }
+                path.push_str(hop.as_ref());
+            }
+            return self.proxy_name(&path);
+        }
+        if let Some(first) = chains.first() {
+            if matches!(
+                first.as_ref(),
+                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" | "DNS"
+            ) {
+                return self.proxy_name(first.as_ref());
+            }
+        }
+        self.proxy_name("")
+    }
+
+    fn default_source_for_policy(&self, policy: Option<&str>) -> Arc<str> {
+        match policy {
+            Some(
+                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" | "DNS",
+            )
+            | None => self.proxy_name(""),
+            Some(_) => meow_common::traffic_ledger::default_source(),
+        }
+    }
+
     /// The ledger route of a flow through the leaf proxy `policy` whose
     /// `dialer-proxy` hop `via` carries.
-    pub(crate) fn route(&self, policy: Arc<str>, via: Option<Arc<dyn Proxy>>) -> Route {
+    pub(crate) fn route(
+        &self,
+        source: Arc<str>,
+        group: Arc<str>,
+        policy: Arc<str>,
+        via: Option<Arc<dyn Proxy>>,
+    ) -> Route {
         Route {
+            source,
+            group,
             policy,
+            via_source: via
+                .as_deref()
+                .map(|hop| self.source_name(hop as &dyn meow_common::ProxyAdapter)),
             via: via.map(|hop| self.proxy_name(hop.name())),
         }
     }
@@ -760,9 +821,11 @@ impl Statistics {
     /// `dialer-proxy` hop `via` carries: the proxy's totals, and the
     /// flow's row in the traffic ledger while it records. End it with
     /// [`Self::end_udp_flow`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_udp_flow<'a>(
         &self,
         leaf: &'a str,
+        leaf_source: impl FnOnce() -> Arc<str>,
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
         metadata: &Metadata,
         notes: Option<ConnNotes>,
@@ -770,12 +833,30 @@ impl Statistics {
         groups: impl IntoIterator<Item = &'a str>,
     ) -> (Option<Uuid>, Arc<ConnCounters>) {
         let proxy = self.proxy_counters(leaf);
+        let group_list: SmallVec<[&str; 4]> = groups.into_iter().collect();
+        let group_name = if !group_list.is_empty() {
+            let mut path = String::new();
+            for (idx, hop) in group_list.iter().rev().enumerate() {
+                if idx > 0 {
+                    path.push_str(" → ");
+                }
+                path.push_str(hop);
+            }
+            self.proxy_name(&path)
+        } else if matches!(
+            leaf,
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" | "DNS"
+        ) {
+            self.proxy_name(leaf)
+        } else {
+            self.proxy_name("")
+        };
         let counters = ConnCounters::filed(
             notes,
             proxy,
             metadata,
             true,
-            || Some(self.route(self.proxy_name(leaf), via())),
+            || Some(self.route(leaf_source(), group_name, self.proxy_name(leaf), via())),
             &self.process_policy(),
         );
         let id = if self.is_headless() {
@@ -796,7 +877,7 @@ impl Statistics {
                     counters: Arc::clone(&counters),
                     start: chrono_now(),
                     chains: std::iter::once(leaf)
-                        .chain(groups)
+                        .chain(group_list)
                         .map(|name| self.proxy_name(name))
                         .collect(),
                     rule: rule.into(),
@@ -921,13 +1002,46 @@ impl Statistics {
         notes: Option<ConnNotes>,
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
     ) -> (Uuid, Arc<ConnCounters>) {
+        let fallback_source =
+            self.default_source_for_policy(chains.first().map(|name| name.as_ref()));
+        self.track_connection_with_source(
+            metadata,
+            rule,
+            rule_payload,
+            chains,
+            notes,
+            move || fallback_source,
+            via,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn track_connection_with_source(
+        &self,
+        metadata: Metadata,
+        rule: SmolStr,
+        rule_payload: SmolStr,
+        chains: SmallVec<[Arc<str>; 1]>,
+        notes: Option<ConnNotes>,
+        source: impl FnOnce() -> Arc<str>,
+        via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+    ) -> (Uuid, Arc<ConnCounters>) {
         let uuid = Uuid::new_v4();
+        let route_group_and_leaf = traffic_ledger::enabled().then(|| {
+            (
+                self.group_name_from_chains(&chains),
+                chains.first().cloned(),
+            )
+        });
         let counters = ConnCounters::filed(
             notes,
             chains.first().and_then(|leaf| self.proxy_counters(leaf)),
             &metadata,
             false,
-            || Some(self.route(Arc::clone(chains.first()?), via())),
+            move || {
+                let (group, leaf) = route_group_and_leaf?;
+                Some(self.route(source(), group, leaf?, via()))
+            },
             &self.process_policy(),
         );
         let info = ConnectionInfo {
@@ -1733,7 +1847,15 @@ mod ledger_tests {
             dst_ip: Some("198.51.100.207".parse().unwrap()),
             ..Metadata::default()
         };
-        let (id, flow) = stats.begin_udp_flow("DIRECT", || None, &udp, None, ("", ""), []);
+        let (id, flow) = stats.begin_udp_flow(
+            "DIRECT",
+            || Arc::from(""),
+            || None,
+            &udp,
+            None,
+            ("", ""),
+            [],
+        );
         stats.record_upload(&flow, 4);
         // A UDP flow is one request however often it settles.
         assert_eq!(report("198.51.100.207", GroupBy::Host).requests, 1);
@@ -1746,7 +1868,15 @@ mod ledger_tests {
             dst_ip: Some("198.51.100.208".parse().unwrap()),
             ..Metadata::default()
         };
-        let (id, lost) = stats.begin_udp_flow("DIRECT", || None, &idle, None, ("", ""), []);
+        let (id, lost) = stats.begin_udp_flow(
+            "DIRECT",
+            || Arc::from(""),
+            || None,
+            &idle,
+            None,
+            ("", ""),
+            [],
+        );
         stats.end_udp_flow(id, &lost);
         drop(lost);
         assert!(report("198.51.100.208", GroupBy::Host).rows.is_empty());
@@ -1788,6 +1918,7 @@ mod ledger_tests {
         };
         let (id, flow) = stats.begin_udp_flow(
             "Ledger Chained",
+            || Arc::from(""),
             || Some(Arc::clone(&front)),
             &chained_udp,
             None,
@@ -1970,6 +2101,98 @@ mod ledger_tests {
         assert_eq!(
             apps("cleared-ledger-test.example"),
             [("org.example.app".to_owned(), 5, 0)]
+        );
+        traffic_ledger::uninstall();
+    }
+
+    #[test]
+    fn source_attribution_distinguishes_explicit_default_and_builtin() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        traffic_ledger::install(
+            dir.path(),
+            Options {
+                hosts: true,
+                apps: false,
+                default_source: "primary-sub".into(),
+            },
+        )
+        .unwrap();
+        let stats = Statistics::new();
+        let direct = meow_proxy::DirectAdapter::new();
+        assert_eq!(stats.source_name(&direct).as_ref(), "");
+
+        struct SourcedAdapter {
+            name: &'static str,
+            source: Option<&'static str>,
+            health: meow_common::ProxyHealth,
+        }
+        #[async_trait::async_trait]
+        impl meow_common::ProxyAdapter for SourcedAdapter {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn adapter_type(&self) -> meow_common::AdapterType {
+                meow_common::AdapterType::Http
+            }
+            fn addr(&self) -> &str {
+                "127.0.0.1:1"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(
+                &self,
+                _metadata: &Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+                Err(meow_common::MeowError::NotSupported("stub".into()))
+            }
+            async fn dial_udp(
+                &self,
+                _metadata: &Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+                Err(meow_common::MeowError::NotSupported("stub".into()))
+            }
+            fn health(&self) -> &meow_common::ProxyHealth {
+                &self.health
+            }
+            fn ledger_source(&self) -> Option<&str> {
+                self.source
+            }
+        }
+        let secondary = SourcedAdapter {
+            name: "StaticSub",
+            source: Some("secondary-sub"),
+            health: meow_common::ProxyHealth::new(),
+        };
+        let explicit = SourcedAdapter {
+            name: "Explicit",
+            source: None,
+            health: meow_common::ProxyHealth::new(),
+        };
+        assert_eq!(stats.source_name(&secondary).as_ref(), "secondary-sub");
+        assert_eq!(stats.source_name(&explicit).as_ref(), "primary-sub");
+        assert_eq!(
+            stats
+                .group_name_from_chains(&[
+                    Arc::from("HK-01"),
+                    Arc::from("Auto"),
+                    Arc::from("Proxy"),
+                ])
+                .as_ref(),
+            "Proxy → Auto"
+        );
+        assert_eq!(
+            stats
+                .group_name_from_chains(&[Arc::from("DIRECT")])
+                .as_ref(),
+            "DIRECT"
+        );
+        assert_eq!(
+            stats.group_name_from_chains(&[Arc::from("HK-01")]).as_ref(),
+            ""
         );
         traffic_ledger::uninstall();
     }

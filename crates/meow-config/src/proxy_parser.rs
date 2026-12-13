@@ -168,7 +168,9 @@ impl WrappedProxy {
         let mut settings = serde_json::Value::Object(
             config
                 .iter()
-                .filter(|(key, _)| key.as_str() != "dialer-proxy")
+                .filter(|(key, _)| {
+                    !matches!(key.as_str(), "dialer-proxy" | "source-id" | "source-label")
+                })
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         );
@@ -181,10 +183,18 @@ impl WrappedProxy {
             self.adapter.client_fingerprint(),
         ))
         .expect("proxy settings are JSON");
-        self.route_node = Some(AppRouteNode::new(
-            provider,
-            Sha256::digest(canonical).into(),
-        ));
+        let source_id = config
+            .get("source-id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty());
+        let source_label = config
+            .get("source-label")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty());
+        self.route_node = Some(
+            AppRouteNode::new(provider, Sha256::digest(canonical).into())
+                .with_source_metadata(source_id, source_label),
+        );
         self.route_dialer = route_dialer;
         self.route_transport = route_transport;
         self
@@ -315,6 +325,14 @@ impl ProxyAdapter for WrappedProxy {
             ),
             None => self.adapter.dialer_hop(metadata),
         }
+    }
+
+    fn ledger_source(&self) -> Option<&str> {
+        self.route_node
+            .as_ref()
+            .and_then(|node| node.source_id.as_deref())
+            .filter(|source| !source.is_empty())
+            .or_else(|| self.adapter.ledger_source())
     }
 
     /// Configured dependency, independent of the front group's current pick.
@@ -544,6 +562,10 @@ impl ProxyAdapter for ChainedProxy {
     /// answer keeps reaching the probe through this wrapper.
     fn dialer_hop(&self, metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
         self.inner.dialer_hop(metadata)
+    }
+
+    fn ledger_source(&self) -> Option<&str> {
+        self.inner.ledger_source()
     }
 
     /// The injected leaf already reports the configured chain; forward.
@@ -5553,4 +5575,3 @@ use hysteria2::parse_hysteria2;
 use masque::parse_masque_with_destination;
 #[cfg(feature = "wireguard")]
 use wireguard::parse_wireguard;
-

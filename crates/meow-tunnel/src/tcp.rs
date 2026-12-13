@@ -178,12 +178,18 @@ impl<'a> ConnectionGuard<'a> {
         adapter: &dyn ProxyAdapter,
     ) -> Self {
         let route = || {
+            let chains = connection_chain(adapter, metadata);
             let leaf = leaf_proxy(adapter, metadata);
             let leaf: &dyn ProxyAdapter = match &leaf {
                 Some(leaf) => leaf.as_ref(),
                 None => adapter,
             };
-            Some(stats.route(stats.proxy_name(leaf.name()), leaf.dialer_hop(metadata)))
+            Some(stats.route(
+                stats.source_name(leaf),
+                stats.group_name_from_chains(&chains),
+                stats.proxy_name(leaf.name()),
+                leaf.dialer_hop(metadata),
+            ))
         };
         if let Some(counters) = stats.begin_headless_connection(metadata, route) {
             return Self {
@@ -196,12 +202,20 @@ impl<'a> ConnectionGuard<'a> {
         if chains.len() > 1 {
             conn_note!(Rule, "Policy path: {}", PolicyPath(&chains));
         }
-        let (id, counters) = stats.track_connection_with_counters(
+        let (id, counters) = stats.track_connection_with_source(
             metadata.pure(),
             rule,
             rule_payload,
             chains,
             ConnNotes::current(),
+            || {
+                let leaf = leaf_proxy(adapter, metadata);
+                let leaf: &dyn ProxyAdapter = match &leaf {
+                    Some(leaf) => leaf.as_ref(),
+                    None => adapter,
+                };
+                stats.source_name(leaf)
+            },
             || dialer_hop(adapter, metadata),
         );
         Self {
@@ -223,8 +237,20 @@ impl<'a> ConnectionGuard<'a> {
         // Obtain the handle before publishing the entry. A concurrent DELETE
         // must cancel this exact handle, even before its first poll.
         let headless = stats.begin_headless_connection(&metadata, || {
+            let first = chains.first()?;
+            let source = if matches!(
+                first.as_ref(),
+                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" | "DNS"
+            ) {
+                stats.proxy_name("")
+            } else {
+                meow_common::traffic_ledger::default_source()
+            };
             Some(Route {
-                policy: Arc::clone(chains.first()?),
+                source,
+                group: stats.group_name_from_chains(&chains),
+                policy: Arc::clone(first),
+                via_source: None,
                 via: None,
             })
         });

@@ -279,7 +279,9 @@ impl LbHealthRegistry {
         entry.digest = digest;
         entry.status = MemberProbeStatus::Evicted;
         entry.consecutive_successes = 0;
-        entry.consecutive_failures = entry.consecutive_failures.max(self.policy.failure_threshold);
+        entry.consecutive_failures = entry
+            .consecutive_failures
+            .max(self.policy.failure_threshold);
         entry.last_delay_ms = None;
         entry.last_error = Some(reason.clone());
         entry.last_checked_at = Some(SystemTime::now());
@@ -418,9 +420,13 @@ impl LbHealthRegistry {
                     .acquire()
                     .await
                     .expect("global delay probe semaphore is never closed");
-                let res =
-                    health::isolated_url_test(candidate.proxy.as_ref(), url, expected_status, timeout)
-                        .await;
+                let res = health::isolated_url_test(
+                    candidate.proxy.as_ref(),
+                    url,
+                    expected_status,
+                    timeout,
+                )
+                .await;
                 (candidate, res)
             })
             .buffer_unordered(health::PROVIDER_HEALTHCHECK_CONCURRENCY)
@@ -484,8 +490,7 @@ impl LbHealthRegistry {
                         entry.last_delay_ms = None;
                         entry.last_error = Some(err_msg.clone());
                         entry.consecutive_successes = 0;
-                        entry.consecutive_failures =
-                            entry.consecutive_failures.saturating_add(1);
+                        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
                         match entry.status {
                             MemberProbeStatus::Healthy => {
                                 if entry.consecutive_failures >= self.policy.failure_threshold {

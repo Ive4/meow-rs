@@ -290,7 +290,10 @@ impl GroupFilter {
         wildcard_patterns: Vec<String>,
     ) -> Result<Option<Self>, String> {
         let filter = compile_opt_regex(
-            &raw.filter.as_deref().filter(|s| !s.is_empty()).map(str::to_string),
+            &raw.filter
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             "filter",
         )?;
         let exclude_filter = compile_opt_regex(
@@ -1825,11 +1828,15 @@ impl ProxyProvider {
                         proxy.with_declared_name(raw_name)
                     } else {
                         proxy
-                    }
-                    .with_source_metadata(
+                    };
+                let proxy = if self.source_id.is_some() || self.source_label.is_some() {
+                    proxy.with_source_metadata(
                         self.source_id.as_deref(),
                         self.source_label.as_deref(),
-                    );
+                    )
+                } else {
+                    proxy
+                };
                 Arc::new(proxy) as Arc<dyn Proxy>
             })
         };

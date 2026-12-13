@@ -454,7 +454,9 @@ impl TunnelInner {
         resolver: &Resolver,
         diagnostics: &UdpDiagnostics,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        let notes = (!self.stats.is_headless()).then(|| diagnostics.0.clone()).flatten();
+        let notes = (!self.stats.is_headless())
+            .then(|| diagnostics.0.clone())
+            .flatten();
         let request = display_host.map(|host| {
             let mut req = metadata.clone();
             if req.host.is_empty() {
@@ -736,7 +738,12 @@ impl TunnelInner {
         let Some((leaf, via)) = counted else {
             return Ok((conn, None));
         };
-        let leaf = leaf.as_deref().map_or(proxy.name(), |leaf| leaf.name());
+        let leaf_adapter: &dyn ProxyAdapter = match &leaf {
+            Some(leaf) => leaf.as_ref(),
+            None => proxy,
+        };
+        let leaf_source = self.stats.source_name(leaf_adapter);
+        let leaf = leaf_adapter.name();
         // The first element is always the accounted leaf. Append the
         // enclosing groups in reverse dial order, ending at the rule target.
         let groups = path
@@ -748,6 +755,7 @@ impl TunnelInner {
         let request = request.unwrap_or(metadata);
         let (id, counters) = self.stats.begin_udp_flow(
             leaf,
+            || leaf_source,
             || via,
             request,
             notes,
@@ -2918,6 +2926,7 @@ mod tests {
         };
         let (id, counters) = stats.begin_udp_flow(
             "DIRECT",
+            || Arc::from(""),
             || None,
             &meta,
             None,

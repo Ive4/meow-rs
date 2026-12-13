@@ -902,9 +902,16 @@ pub(super) async fn swap_config_and_reconcile_tun(
         (
             meow_config::raw::RawTrafficLedger::enabled(raw),
             meow_config::raw::RawTrafficLedger::options(raw),
+            meow_config::raw::RawTrafficLedger::tz_offset(raw),
         )
     };
     let _ = tokio::task::spawn_blocking(move || {
+        if let Some(offset) = ledger.2 {
+            meow_common::traffic_ledger::set_time_zone(meow_common::traffic_ledger::TimeZone {
+                offset,
+                next: None,
+            });
+        }
         meow_common::traffic_ledger::reconfigure(ledger.0, ledger.1);
     })
     .await;
@@ -1296,7 +1303,9 @@ pub(super) async fn put_configs(
                 let resolved = resolve_api_config_path(&p, current_config_path.as_deref())?;
                 let document = read_regular_config_bytes(&resolved)?;
                 if meow_config::is_age_payload(&document) {
-                    return Err("encrypted configuration must be decrypted before reload".to_string());
+                    return Err(
+                        "encrypted configuration must be decrypted before reload".to_string()
+                    );
                 }
                 meow_config::parse_raw_config_bytes(&document, "config file")
                     .map_err(|e| format!("config parse error: {e}"))
@@ -1307,7 +1316,9 @@ pub(super) async fn put_configs(
             tokio::task::spawn_blocking(move || {
                 let document = decode_config_payload(payload, true).map_err(str::to_string)?;
                 if meow_config::is_age_payload(&document) {
-                    return Err("encrypted configuration must be decrypted before reload".to_string());
+                    return Err(
+                        "encrypted configuration must be decrypted before reload".to_string()
+                    );
                 }
                 meow_config::parse_raw_config_bytes(&document, "config payload")
                     .map_err(|e| format!("config parse error: {e}"))

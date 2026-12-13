@@ -118,7 +118,6 @@ pub use statistics::{ProxyTraffic, Statistics};
 pub use tcp::{route_inbound_tcp, route_inbound_tcp_owned, ConnectionGuard};
 pub use tunnel::{
     MatchedRule, OutboundFlush, PreHandleOutcome, PreHandleVerdict, ProcessLookupMode,
-    ResolvedTarget, TrackedTcp,
-    TunHandle, TunOwner, Tunnel, TunnelInner, UsingProxy,
+    ResolvedTarget, TrackedTcp, TunHandle, TunOwner, Tunnel, TunnelInner, UsingProxy,
 };
 pub use udp::UdpFlushWatch;

@@ -478,6 +478,51 @@ mod unix_capture;
 #[cfg(windows)]
 mod windows_capture;
 
+#[cfg(unix)]
+fn detect_local_time_zone() -> meow_common::traffic_ledger::TimeZone {
+    let mut now = 0 as libc::time_t;
+    // SAFETY: `now` is a valid stack variable for `libc::time`.
+    unsafe {
+        libc::time(&mut now);
+    }
+    // SAFETY: `libc::tm` is a C POD struct overwritten by `localtime_r`.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` and `local` remain valid across `localtime_r`.
+    let ptr = unsafe { libc::localtime_r(&now, &mut local) };
+    let offset = if ptr.is_null() {
+        0
+    } else {
+        i32::try_from(local.tm_gmtoff).unwrap_or(0)
+    };
+    meow_common::traffic_ledger::TimeZone { offset, next: None }
+}
+
+#[cfg(windows)]
+fn detect_local_time_zone() -> meow_common::traffic_ledger::TimeZone {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // Win32 TIME_ZONE_ID_STANDARD = 1, TIME_ZONE_ID_DAYLIGHT = 2.
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    // SAFETY: `TIME_ZONE_INFORMATION` is a Win32 POD struct filled by `GetTimeZoneInformation`.
+    let mut info: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid mutable pointer to `TIME_ZONE_INFORMATION`.
+    let id = unsafe { GetTimeZoneInformation(&mut info) };
+    let bias_minutes = if id == TIME_ZONE_ID_DAYLIGHT {
+        info.Bias.saturating_add(info.DaylightBias)
+    } else if id == TIME_ZONE_ID_STANDARD {
+        info.Bias.saturating_add(info.StandardBias)
+    } else {
+        info.Bias
+    };
+    let offset = bias_minutes.saturating_neg().saturating_mul(60);
+    meow_common::traffic_ledger::TimeZone { offset, next: None }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn detect_local_time_zone() -> meow_common::traffic_ledger::TimeZone {
+    meow_common::traffic_ledger::TimeZone::default()
+}
+
 // The "remedy" tail shared by the failure warnings below.
 #[cfg(unix)]
 const NOFILE_REMEDY: &str =
@@ -708,6 +753,10 @@ fn run_application_inner(
         // the startup's own events (a provider that fails to load) are
         // recorded; the run is marked started once it is up.
         meow_common::logbook::apply(meow_config::raw::RawLogbook::enabled(raw.logbook.as_ref()));
+        let tz = meow_config::raw::RawTrafficLedger::tz_offset(raw.traffic_ledger.as_ref())
+            .map(|offset| meow_common::traffic_ledger::TimeZone { offset, next: None })
+            .unwrap_or_else(detect_local_time_zone);
+        meow_common::traffic_ledger::set_time_zone(tz);
         meow_common::traffic_ledger::apply(
             meow_config::raw::RawTrafficLedger::enabled(raw.traffic_ledger.as_ref()),
             meow_config::raw::RawTrafficLedger::options(raw.traffic_ledger.as_ref()),
@@ -1105,7 +1154,6 @@ mod subcommands;
 #[cfg(test)]
 use subcommands::convert_ruleset;
 use subcommands::handle_subcommand;
-
 
 /// Build a listener bind address from an IP-literal `listen` string and a port.
 ///
