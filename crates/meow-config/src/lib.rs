@@ -4328,6 +4328,17 @@ struct BuiltProxyLayer {
 /// caller publishes the returned map into it and must keep the cell alive
 /// for as long as the adapters are used. `providers` is the candidate
 /// provider set from [`materialize_proxy_providers`].
+fn parse_switch_strategy(raw: Option<&str>) -> anyhow::Result<meow_proxy::SwitchStrategy> {
+    match raw {
+        None => Ok(meow_proxy::SwitchStrategy::Balanced),
+        Some(value) => meow_proxy::SwitchStrategy::parse(value).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid switch-strategy '{value}': expected balanced, conservative, sensitive, or classic"
+            )
+        }),
+    }
+}
+
 fn build_proxy_layer(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
@@ -4354,6 +4365,7 @@ fn build_proxy_layer(
             meow_common::MAX_DURATION_SECS
         );
     }
+    let default_switch_strategy = parse_switch_strategy(raw.switch_strategy.as_deref())?;
     // Built-in proxies — upstream registers DIRECT, REJECT, REJECT-DROP,
     // COMPATIBLE, PASS, PASS-RULE (`config.go` ~line 891).
     let make_direct = |compatible: bool| {
@@ -4612,12 +4624,14 @@ fn build_proxy_layer(
                 continue;
             }
 
-            match proxy_parser::parse_proxy_group_with_store(
+            match proxy_parser::parse_proxy_group_with_options(
                 raw_group,
                 &proxies,
                 &include_all_proxies,
                 providers,
                 selection,
+                true,
+                default_switch_strategy,
             ) {
                 Ok(group) => {
                     let name = SmolStr::from(group.name());
@@ -4654,12 +4668,14 @@ fn build_proxy_layer(
         if strict {
             let mut details = Vec::new();
             for raw_group in &still_remaining {
-                if let Err(e) = proxy_parser::parse_proxy_group_with_store(
+                if let Err(e) = proxy_parser::parse_proxy_group_with_options(
                     raw_group,
                     &proxies,
                     &include_all_proxies,
                     providers,
                     selection,
+                    true,
+                    default_switch_strategy,
                 ) {
                     details.push(format!("'{}': {e}", raw_group.name));
                 }
@@ -4685,12 +4701,14 @@ fn build_proxy_layer(
                 continue;
             }
 
-            match proxy_parser::parse_proxy_group_lenient_with_store(
+            match proxy_parser::parse_proxy_group_with_options(
                 raw_group,
                 &proxies,
                 &include_all_proxies,
                 providers,
                 selection,
+                false,
+                default_switch_strategy,
             ) {
                 Ok(group) => {
                     let name = SmolStr::from(group.name());

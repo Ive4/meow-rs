@@ -239,14 +239,14 @@ Evaluated on periodic probe completion (and lazily on dial if stale, bounded to 
 2. **Dual Hysteresis Check**:
    ```text
    required_margin = max(tolerance_ms as f64, current_cost * relative_margin)
-   // default: tolerance_ms = 50, relative_margin = 0.20 (20%)
+   // Balanced default: tolerance_ms = 120, relative_margin = 0.30 (30%)
    ```
    Candidate beats incumbent only if `best_cost + required_margin < current_cost`.
 3. **Cooldown Check**:
-   If `switched_at.elapsed() < min_stay` (default `60s`), do not promote (keep incumbent).
+   If `switched_at.elapsed() < min_stay` (Balanced default `180s`), do not promote (keep incumbent).
 4. **Consecutive Streak Check**:
    - If the same candidate wins, increment `challenger.streak`.
-   - Promote only when `streak >= promotion_streak` (default `2`).
+   - Promote only when `streak >= promotion_streak` (Balanced default `3`).
    - If incumbent holds or a different candidate takes the lead, reset `challenger`.
 5. **Existing Connections**:
    - Never forcibly closed on Slow Path promotion. Existing TCP/UDP sessions continue on their original proxy until they close naturally.
@@ -255,10 +255,19 @@ Evaluated on periodic probe completion (and lazily on dial if stale, bounded to 
 
 All advanced fields are optional with sensible defaults; `PUT /configs` round-trips every field cleanly.
 
+Top-level or per-group `switch-strategy` selects a built-in strategy preset (`balanced` [default], `conservative`, `sensitive`, `classic`), while individual keys on a group still override preset defaults:
+- `balanced` (default): circuit-breaking & sequential `dial-failover` enabled (`max_attempts = 2`), `hedge-dial: false`, `tolerance: 120`, `relative-margin: 0.30`, `min-stay: 180`, `promotion-streak: 3`, `slow-throughput-kbps: 100`, `QualityPolicy` (`window: 45s`, `refused_threshold: 2`, `timeout_threshold: 3`, `ttfb_stall_threshold: 10s`, `base_backoff: 20s`).
+- `conservative`: high stability (`hedge-dial: false`, `tolerance: 200`, `relative-margin: 0.40`, `min-stay: 300`, `promotion-streak: 4`, `slow-throughput-kbps: 0`, `window: 60s`, `refused_threshold: 2`, `timeout_threshold: 4`, `ttfb_stall_threshold: 15s`, `base_backoff: 30s`).
+- `sensitive`: fast switching & hedged dialing (`hedge-dial: true`, `max_attempts = 3`, `tolerance: 50`, `relative-margin: 0.20`, `min-stay: 60`, `promotion-streak: 2`, `slow-throughput-kbps: 200`, `window: 30s`, `refused_threshold: 1`, `timeout_threshold: 2`, `ttfb_stall_threshold: 5s`, `base_backoff: 15s`).
+- `classic`: legacy mihomo-style passive health checks (`circuit_breaker: false`, `dial-failover: false`, `hedge-dial: false`, `max_attempts: 1`, `url-test` default `tolerance: 150`).
+
 ```yaml
+switch-strategy: balanced      # optional global default: balanced | conservative | sensitive | classic
+
 proxy-groups:
   - name: Auto-Best
     type: auto
+    switch-strategy: balanced  # optional per-group override
     proxies:
       - "HK-*"
       - "SG-*"
@@ -267,18 +276,20 @@ proxy-groups:
     interval: 180              # default: 180s
     timeout: 5000              # default: 5000ms
     lazy: true                 # default: true
-    tolerance: 50              # absolute hysteresis floor in ms (default: 50)
-    min-stay: 60               # cooldown seconds after proactive switch (default: 60)
-    promotion-streak: 2        # consecutive wins required to promote (default: 2)
-    dial-failover: true        # sequential failover on dial error (default: true)
-    hedge-dial: true           # staggered concurrent dial on slow primary (default: true)
-    hedge-delay-ms: 400        # optional fixed override; omit for dynamic 2*RTT [250..800ms]
-    slow-throughput-kbps: 200  # optional throughput penalty threshold (default: 200 KiB/s)
+    tolerance: 120             # absolute hysteresis floor in ms (Balanced default: 120)
+    relative-margin: 0.30      # relative hysteresis margin 0.0..=2.0 (Balanced default: 0.30)
+    min-stay: 180              # cooldown seconds after proactive switch (Balanced default: 180)
+    promotion-streak: 3        # consecutive wins required to promote (Balanced default: 3)
+    dial-failover: true        # sequential failover on dial error (Balanced default: true)
+    hedge-dial: false          # staggered concurrent dial on slow primary (Balanced default: false)
+    hedge-delay-ms: 400        # optional fixed override when hedge-dial is true; omit for dynamic 2*RTT [250..800ms]
+    slow-throughput-kbps: 100  # optional throughput penalty threshold (Balanced default: 100 KiB/s)
 ```
 
 Optional overrides on `url-test` / `fallback`:
-- `dial-failover` (default `true`)
-- `hedge-dial` (default `false`)
+- `switch-strategy` (`balanced` | `conservative` | `sensitive` | `classic`)
+- `dial-failover` (default `true`, `false` under `classic`)
+- `hedge-dial` (default `false`, `true` under `sensitive`)
 - `hedge-delay-ms` (optional)
 
 ### 6.4 REST API Observability (`meow-api`)

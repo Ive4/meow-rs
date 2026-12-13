@@ -1182,6 +1182,11 @@ pub struct RawConfig {
     pub profile: Option<RawProfile>,
     /// `ntp:` — mihomo's protocol-clock sync service ([`RawNtp`]).
     pub ntp: Option<RawNtp>,
+    /// Global default `switch-strategy:` (`balanced`, `conservative`,
+    /// `sensitive`, `classic`) inherited by `auto`, `url-test`, and `fallback`
+    /// groups unless overridden per group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_strategy: Option<String>,
     /// Keys no field above models land here — `validation::validate_and_warn`
     /// warns on them by name (forward-compat, ADR-0002) instead of serde
     /// dropping them silently (issue #974). `BTreeMap` so the save path
@@ -1957,6 +1962,14 @@ pub struct RawProxyGroup {
     /// Throughput threshold in KiB/s below which large flows incur a slow-node penalty (`type: auto`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slow_throughput_kbps: Option<f64>,
+    /// Automatic switching preset (`balanced`, `conservative`, `sensitive`, `classic`)
+    /// overriding top-level `switch-strategy` for `auto`, `url-test`, and `fallback` groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_strategy: Option<String>,
+    /// Minimum relative cost improvement margin (`0.0..=2.0`) required to switch
+    /// away from the current active node in `type: auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_margin: Option<f64>,
     /// Keys no field above models land here — `validation` warns on them
     /// (e.g. `test-timeout`, which mihomo spells `timeout`; issue #974).
     #[serde(flatten)]

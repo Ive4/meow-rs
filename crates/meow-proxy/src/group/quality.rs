@@ -69,9 +69,61 @@ enum OutcomeKind {
     Failure(FailureKind),
 }
 
+/// Automatic switching policy presets for `auto`, `url-test`, and `fallback`
+/// groups (configurable globally via top-level `switch-strategy:` or per group).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SwitchStrategy {
+    /// Balanced default: circuit breaking and sequential dial failover enabled,
+    /// concurrent hedge dialing disabled, and relaxed thresholds to avoid
+    /// switching on short-lived network jitter or long-TTFB AI responses.
+    #[default]
+    Balanced,
+    /// High-stability preset: high error tolerance, longer cooldown/hysteresis,
+    /// no concurrent hedge dialing, and throughput penalties disabled.
+    Conservative,
+    /// High-responsiveness preset matching the aggressive original defaults
+    /// (`50ms` tolerance, `5s` TTFB stall, `2` timeouts in `30s`, `1` refused
+    /// trip, concurrent `hedge_dial`).
+    Sensitive,
+    /// Upstream Clash/mihomo-style passive mode: disables local circuit-breaker
+    /// quality tracking, dial failover, and hedge dialing, relying purely on
+    /// periodic health-check delays.
+    Classic,
+}
+
+impl SwitchStrategy {
+    /// Parse a YAML/config `switch-strategy` value (`balanced`, `conservative`,
+    /// `sensitive`, `classic`), ignoring surrounding whitespace and ASCII case.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Some(Self::Balanced),
+            "conservative" => Some(Self::Conservative),
+            "sensitive" => Some(Self::Sensitive),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Conservative => "conservative",
+            Self::Sensitive => "sensitive",
+            Self::Classic => "classic",
+        }
+    }
+}
+
+impl std::fmt::Display for SwitchStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QualityPolicy {
     pub window: Duration,
+    pub refused_threshold: u32,
     pub timeout_threshold: u32,
     pub other_error_threshold: u32,
     pub soft_fault_threshold: u32,
@@ -86,6 +138,7 @@ impl Default for QualityPolicy {
     fn default() -> Self {
         Self {
             window: Duration::from_secs(30),
+            refused_threshold: 1,
             timeout_threshold: 2,
             other_error_threshold: 3,
             soft_fault_threshold: 3,
@@ -94,6 +147,39 @@ impl Default for QualityPolicy {
             max_backoff: Duration::from_secs(120),
             ttfb_stall_threshold: Duration::from_secs(5),
             slow_throughput_bps: 200.0 * 1024.0,
+        }
+    }
+}
+
+impl QualityPolicy {
+    /// Returns the built-in quality policy preset for `strategy`.
+    pub fn for_strategy(strategy: SwitchStrategy) -> Self {
+        match strategy {
+            SwitchStrategy::Balanced => Self {
+                window: Duration::from_secs(45),
+                refused_threshold: 2,
+                timeout_threshold: 3,
+                other_error_threshold: 4,
+                soft_fault_threshold: 5,
+                recovery_threshold: 2,
+                base_backoff: Duration::from_secs(20),
+                max_backoff: Duration::from_secs(120),
+                ttfb_stall_threshold: Duration::from_secs(10),
+                slow_throughput_bps: 100.0 * 1024.0,
+            },
+            SwitchStrategy::Conservative | SwitchStrategy::Classic => Self {
+                window: Duration::from_secs(60),
+                refused_threshold: 2,
+                timeout_threshold: 4,
+                other_error_threshold: 5,
+                soft_fault_threshold: 6,
+                recovery_threshold: 2,
+                base_backoff: Duration::from_secs(30),
+                max_backoff: Duration::from_secs(180),
+                ttfb_stall_threshold: Duration::from_secs(15),
+                slow_throughput_bps: 0.0,
+            },
+            SwitchStrategy::Sensitive => Self::default(),
         }
     }
 }
@@ -257,7 +343,10 @@ impl MemberState {
             return true;
         }
         let should_trip = match kind {
-            FailureKind::Refused => true,
+            FailureKind::Refused => {
+                self.count_failures_matching(|k| matches!(k, FailureKind::Refused))
+                    >= policy.refused_threshold.max(1)
+            }
             FailureKind::Timeout => {
                 self.count_failures_matching(|k| {
                     matches!(k, FailureKind::Timeout | FailureKind::Refused)
@@ -774,6 +863,22 @@ impl DialResilienceOptions {
             max_attempts: 3,
         }
     }
+
+    /// Strategy-based dial resilience defaults for `auto`, `url-test`, and
+    /// `fallback` groups.
+    pub fn for_strategy(strategy: SwitchStrategy, is_auto: bool) -> Self {
+        match strategy {
+            SwitchStrategy::Balanced | SwitchStrategy::Conservative => Self::resilient(),
+            SwitchStrategy::Sensitive => Self {
+                circuit_breaker: true,
+                dial_failover: true,
+                hedge_dial: true,
+                hedge_delay_ms: if is_auto { None } else { Some(500) },
+                max_attempts: 3,
+            },
+            SwitchStrategy::Classic => Self::legacy(),
+        }
+    }
 }
 
 /// Dial TCP across an ordered list of candidates with optional sequential
@@ -1064,5 +1169,52 @@ mod tests {
         let snap = store.snapshot("good", 50);
         assert!(snap.ttfb_ewma_ms.is_some());
         assert_eq!(snap.circuit_state, CircuitStateKind::Healthy);
+    }
+
+    #[test]
+    fn switch_strategy_presets_and_refused_threshold() {
+        assert_eq!(SwitchStrategy::default(), SwitchStrategy::Balanced);
+        assert_eq!(SwitchStrategy::parse("balanced"), Some(SwitchStrategy::Balanced));
+        assert_eq!(
+            SwitchStrategy::parse("  Conservative "),
+            Some(SwitchStrategy::Conservative)
+        );
+        assert_eq!(SwitchStrategy::parse("SENSITIVE"), Some(SwitchStrategy::Sensitive));
+        assert_eq!(SwitchStrategy::parse("classic"), Some(SwitchStrategy::Classic));
+        assert_eq!(SwitchStrategy::parse("invalid"), None);
+
+        let balanced = QualityPolicy::for_strategy(SwitchStrategy::Balanced);
+        assert_eq!(balanced.refused_threshold, 2);
+        assert_eq!(balanced.timeout_threshold, 3);
+        assert_eq!(balanced.ttfb_stall_threshold, Duration::from_secs(10));
+
+        let conservative = QualityPolicy::for_strategy(SwitchStrategy::Conservative);
+        assert_eq!(conservative.refused_threshold, 2);
+        assert_eq!(conservative.timeout_threshold, 4);
+        assert_eq!(conservative.slow_throughput_bps, 0.0);
+
+        let t0 = Instant::now();
+        let store = MemberQualityStore::new(balanced);
+        let refused = MeowError::Io(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        store.record_dial_failure_at("n1", &refused, t0);
+        assert!(
+            store.is_available_at("n1", t0 + Duration::from_secs(1)),
+            "Balanced strategy must tolerate a single Refused failure"
+        );
+        store.record_dial_failure_at("n1", &refused, t0 + Duration::from_secs(2));
+        assert!(
+            !store.is_available_at("n1", t0 + Duration::from_secs(3)),
+            "Balanced strategy should trip Open after second Refused within window"
+        );
+
+        assert!(!DialResilienceOptions::for_strategy(SwitchStrategy::Balanced, true).hedge_dial);
+        assert!(DialResilienceOptions::for_strategy(SwitchStrategy::Sensitive, true).hedge_dial);
+        assert_eq!(
+            DialResilienceOptions::for_strategy(SwitchStrategy::Classic, true),
+            DialResilienceOptions::legacy()
+        );
     }
 }

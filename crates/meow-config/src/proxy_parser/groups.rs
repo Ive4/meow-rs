@@ -13,6 +13,7 @@ pub fn parse_proxy_group(
         true,
         providers,
         None,
+        meow_proxy::SwitchStrategy::Balanced,
     )
 }
 
@@ -32,6 +33,29 @@ pub fn parse_proxy_group_with_store(
         true,
         providers,
         store,
+        meow_proxy::SwitchStrategy::Balanced,
+    )
+}
+
+/// Variant of [`parse_proxy_group_with_store`] that carries both strictness
+/// and the top-level inherited `switch-strategy`.
+pub fn parse_proxy_group_with_options(
+    config: &crate::raw::RawProxyGroup,
+    existing_proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    include_all_proxies: &[Arc<dyn Proxy>],
+    providers: &HashMap<String, Arc<crate::proxy_provider::ProxyProvider>>,
+    store: Option<&meow_proxy::SelectorWriter>,
+    strict: bool,
+    default_strategy: meow_proxy::SwitchStrategy,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    parse_proxy_group_inner(
+        config,
+        existing_proxies,
+        include_all_proxies,
+        strict,
+        providers,
+        store,
+        default_strategy,
     )
 }
 
@@ -55,6 +79,7 @@ pub fn parse_proxy_group_lenient(
         false,
         providers,
         None,
+        meow_proxy::SwitchStrategy::Balanced,
     )
 }
 
@@ -74,6 +99,7 @@ pub fn parse_proxy_group_lenient_with_store(
         false,
         providers,
         store,
+        meow_proxy::SwitchStrategy::Balanced,
     )
 }
 
@@ -133,6 +159,7 @@ fn parse_proxy_group_inner(
     strict: bool,
     providers: &HashMap<String, Arc<crate::proxy_provider::ProxyProvider>>,
     selector_store: Option<&meow_proxy::SelectorWriter>,
+    default_strategy: meow_proxy::SwitchStrategy,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     if config.group_type == "app-route" {
         return parse_app_route(config, existing_proxies, strict);
@@ -370,8 +397,17 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "url-test" => {
-            let tolerance = config.tolerance.unwrap_or(150);
-            let mut group =
+            let strategy = resolve_group_switch_strategy(config, default_strategy)?;
+            let default_tolerance = match strategy {
+                meow_proxy::SwitchStrategy::Balanced => 120,
+                meow_proxy::SwitchStrategy::Conservative => 200,
+                meow_proxy::SwitchStrategy::Sensitive => 50,
+                meow_proxy::SwitchStrategy::Classic => 150,
+            };
+            let tolerance = config.tolerance.unwrap_or(default_tolerance);
+            let mut resilience = meow_proxy::DialResilienceOptions::for_strategy(strategy, false);
+            apply_dial_resilience_overrides(&mut resilience, config, strategy, false);
+            let group =
                 UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
                     .with_runtime_options(
                         config
@@ -382,25 +418,16 @@ fn parse_proxy_group_inner(
                         selector_store.cloned(),
                     )
                     .with_app_route_source_options(app_route_source_options)
-                    .with_display(group_display(config));
-            if config.dial_failover.is_some()
-                || config.hedge_dial.is_some()
-                || config.hedge_delay_ms.is_some()
-            {
-                let dial_failover = config.dial_failover.unwrap_or(true);
-                let hedge_dial = config.hedge_dial.unwrap_or(false);
-                group = group.with_resilience(meow_proxy::DialResilienceOptions {
-                    circuit_breaker: dial_failover || hedge_dial,
-                    dial_failover,
-                    hedge_dial,
-                    hedge_delay_ms: config.hedge_delay_ms,
-                    max_attempts: if dial_failover || hedge_dial { 2 } else { 1 },
-                });
-            }
+                    .with_display(group_display(config))
+                    .with_resilience(resilience)
+                    .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
             Ok(Arc::new(group))
         }
         "fallback" => {
-            let mut group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
+            let strategy = resolve_group_switch_strategy(config, default_strategy)?;
+            let mut resilience = meow_proxy::DialResilienceOptions::for_strategy(strategy, false);
+            apply_dial_resilience_overrides(&mut resilience, config, strategy, false);
+            let group = FallbackGroup::new_with_providers(&config.name, proxies, slots)
                 .with_runtime_options(
                     config
                         .url
@@ -410,40 +437,30 @@ fn parse_proxy_group_inner(
                     selector_store.cloned(),
                 )
                 .with_app_route_source_options(app_route_source_options)
-                .with_display(group_display(config));
-            if config.dial_failover.is_some()
-                || config.hedge_dial.is_some()
-                || config.hedge_delay_ms.is_some()
-            {
-                let dial_failover = config.dial_failover.unwrap_or(true);
-                let hedge_dial = config.hedge_dial.unwrap_or(false);
-                group = group.with_resilience(meow_proxy::DialResilienceOptions {
-                    circuit_breaker: dial_failover || hedge_dial,
-                    dial_failover,
-                    hedge_dial,
-                    hedge_delay_ms: config.hedge_delay_ms,
-                    max_attempts: if dial_failover || hedge_dial { 2 } else { 1 },
-                });
-            }
+                .with_display(group_display(config))
+                .with_resilience(resilience)
+                .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
             Ok(Arc::new(group))
         }
         "auto" => {
-            let dial_failover = config.dial_failover.unwrap_or(true);
-            let hedge_dial = config.hedge_dial.unwrap_or(true);
-            let options = meow_proxy::AutoGroupOptions {
-                tolerance_ms: config.tolerance.unwrap_or(50),
-                min_stay: std::time::Duration::from_secs(config.min_stay.unwrap_or(60)),
-                promotion_streak: config.promotion_streak.unwrap_or(2).max(1),
-                resilience: meow_proxy::DialResilienceOptions {
-                    circuit_breaker: true,
-                    dial_failover,
-                    hedge_dial,
-                    hedge_delay_ms: config.hedge_delay_ms,
-                    max_attempts: if dial_failover || hedge_dial { 3 } else { 1 },
-                },
-                slow_throughput_kbps: config.slow_throughput_kbps.unwrap_or(200.0),
-                ..meow_proxy::AutoGroupOptions::default()
-            };
+            let strategy = resolve_group_switch_strategy(config, default_strategy)?;
+            let mut options = meow_proxy::AutoGroupOptions::for_strategy(strategy);
+            if let Some(tolerance) = config.tolerance {
+                options.tolerance_ms = tolerance;
+            }
+            if let Some(relative_margin) = parse_relative_margin(config)? {
+                options.relative_margin = relative_margin;
+            }
+            if let Some(min_stay) = config.min_stay {
+                options.min_stay = std::time::Duration::from_secs(min_stay);
+            }
+            if let Some(promotion_streak) = config.promotion_streak {
+                options.promotion_streak = promotion_streak.max(1);
+            }
+            if let Some(slow_throughput_kbps) = config.slow_throughput_kbps {
+                options.slow_throughput_kbps = slow_throughput_kbps;
+            }
+            apply_dial_resilience_overrides(&mut options.resilience, config, strategy, true);
             let group =
                 meow_proxy::AutoGroup::new_with_providers(&config.name, proxies, slots, options)
                     .with_runtime_options(
@@ -693,6 +710,83 @@ fn warn_inert_health_fields(group_type: &str, name: &str, config: &crate::raw::R
             );
         }
     }
+    for (field, present) in [
+        ("switch-strategy", config.switch_strategy.is_some()),
+        ("relative-margin", config.relative_margin.is_some()),
+    ] {
+        if present {
+            tracing::warn!(
+                group = name,
+                "{group_type}: '{field}' only applies to automatic groups and will be ignored."
+            );
+        }
+    }
+}
+
+fn resolve_group_switch_strategy(
+    config: &crate::raw::RawProxyGroup,
+    default_strategy: meow_proxy::SwitchStrategy,
+) -> std::result::Result<meow_proxy::SwitchStrategy, String> {
+    match config.switch_strategy.as_deref() {
+        None => Ok(default_strategy),
+        Some(value) => meow_proxy::SwitchStrategy::parse(value).ok_or_else(|| {
+            format!(
+                "group '{}': invalid switch-strategy '{}': expected balanced, conservative, sensitive, or classic",
+                config.name, value
+            )
+        }),
+    }
+}
+
+fn parse_relative_margin(
+    config: &crate::raw::RawProxyGroup,
+) -> std::result::Result<Option<f64>, String> {
+    let Some(val) = config.relative_margin else {
+        return Ok(None);
+    };
+    if !val.is_finite() || !(0.0..=2.0).contains(&val) {
+        return Err(format!(
+            "group '{}': relative-margin must be a finite value between 0.0 and 2.0",
+            config.name
+        ));
+    }
+    Ok(Some(val))
+}
+
+fn apply_dial_resilience_overrides(
+    resilience: &mut meow_proxy::DialResilienceOptions,
+    config: &crate::raw::RawProxyGroup,
+    strategy: meow_proxy::SwitchStrategy,
+    is_auto: bool,
+) {
+    let has_overrides = config.dial_failover.is_some()
+        || config.hedge_dial.is_some()
+        || config.hedge_delay_ms.is_some();
+    if !has_overrides {
+        return;
+    }
+    if let Some(v) = config.dial_failover {
+        resilience.dial_failover = v;
+    }
+    if let Some(v) = config.hedge_dial {
+        resilience.hedge_dial = v;
+    }
+    if let Some(ms) = config.hedge_delay_ms {
+        resilience.hedge_delay_ms = Some(ms);
+    }
+    resilience.circuit_breaker = (is_auto && strategy != meow_proxy::SwitchStrategy::Classic)
+        || resilience.dial_failover
+        || resilience.hedge_dial;
+    let active_attempts = if is_auto && matches!(strategy, meow_proxy::SwitchStrategy::Sensitive) {
+        3
+    } else {
+        2
+    };
+    resilience.max_attempts = if resilience.dial_failover || resilience.hedge_dial {
+        resilience.max_attempts.max(active_attempts)
+    } else {
+        1
+    };
 }
 
 /// `(field, present)` pairs for the provider-member fields a
@@ -927,6 +1021,8 @@ mod wildcard_and_auto_tests {
             hedge_dial: None,
             hedge_delay_ms: None,
             slow_throughput_kbps: None,
+            switch_strategy: None,
+            relative_margin: None,
             extra: Default::default(),
         }
     }
@@ -989,5 +1085,114 @@ mod wildcard_and_auto_tests {
         let group =
             parse_proxy_group(&cfg, &existing, &leaves, &HashMap::new()).expect("group builds");
         assert_eq!(group.members().unwrap(), vec!["HK-01", "HK-02"]);
+    }
+
+    #[test]
+    fn switch_strategy_presets_apply_defaults_and_allow_overrides() {
+        let leaves = vec![leaf("HK-01"), leaf("HK-02")];
+        let mut existing: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        for p in &leaves {
+            existing.insert(SmolStr::from(p.name()), Arc::clone(p));
+        }
+
+        // Default is Balanced: hedge_dial is disabled and thresholds are relaxed.
+        let cfg_auto = base_group("Auto-Default", "auto", vec!["HK-*"]);
+        let group =
+            parse_proxy_group(&cfg_auto, &existing, &leaves, &HashMap::new()).expect("auto builds");
+        let auto = group
+            .as_any()
+            .expect("AutoGroup Any")
+            .downcast_ref::<meow_proxy::AutoGroup>()
+            .expect("AutoGroup");
+        assert!(!auto.options().resilience.hedge_dial);
+        assert!(auto.options().resilience.dial_failover);
+        assert_eq!(auto.options().tolerance_ms, 120);
+        assert_eq!(auto.options().min_stay, std::time::Duration::from_secs(180));
+        assert_eq!(auto.options().promotion_streak, 3);
+        assert_eq!(auto.options().quality_policy.timeout_threshold, 3);
+        assert_eq!(auto.options().quality_policy.refused_threshold, 2);
+
+        // Top-level Conservative inherited unless per-group switch-strategy overrides it.
+        let group_cons = parse_proxy_group_with_options(
+            &cfg_auto,
+            &existing,
+            &leaves,
+            &HashMap::new(),
+            None,
+            true,
+            meow_proxy::SwitchStrategy::Conservative,
+        )
+        .expect("conservative auto builds");
+        let auto_cons = group_cons
+            .as_any()
+            .expect("AutoGroup Any")
+            .downcast_ref::<meow_proxy::AutoGroup>()
+            .expect("AutoGroup");
+        assert_eq!(auto_cons.options().tolerance_ms, 200);
+        assert_eq!(auto_cons.options().slow_throughput_kbps, 0.0);
+        assert!(!auto_cons.options().resilience.hedge_dial);
+
+        // Sensitive preset + explicit override for tolerance.
+        let mut cfg_sens = base_group("Auto-Sensitive", "auto", vec!["HK-*"]);
+        cfg_sens.switch_strategy = Some("sensitive".to_string());
+        cfg_sens.tolerance = Some(80);
+        let group_sens = parse_proxy_group_with_options(
+            &cfg_sens,
+            &existing,
+            &leaves,
+            &HashMap::new(),
+            None,
+            true,
+            meow_proxy::SwitchStrategy::Conservative,
+        )
+        .expect("sensitive override builds");
+        let auto_sens = group_sens
+            .as_any()
+            .expect("AutoGroup Any")
+            .downcast_ref::<meow_proxy::AutoGroup>()
+            .expect("AutoGroup");
+        assert!(auto_sens.options().resilience.hedge_dial);
+        assert_eq!(auto_sens.options().tolerance_ms, 80);
+        assert_eq!(auto_sens.options().promotion_streak, 2);
+
+        // url-test Classic vs Balanced defaults.
+        let cfg_ut = base_group("UT", "url-test", vec!["HK-*"]);
+        let group_ut_bal =
+            parse_proxy_group(&cfg_ut, &existing, &leaves, &HashMap::new()).expect("ut balanced");
+        let ut_bal = group_ut_bal
+            .as_any()
+            .expect("UrlTestGroup Any")
+            .downcast_ref::<meow_proxy::UrlTestGroup>()
+            .expect("UrlTestGroup");
+        assert_eq!(ut_bal.tolerance(), 120);
+        assert!(ut_bal.resilience().circuit_breaker);
+        assert!(!ut_bal.resilience().hedge_dial);
+
+        let group_ut_cls = parse_proxy_group_with_options(
+            &cfg_ut,
+            &existing,
+            &leaves,
+            &HashMap::new(),
+            None,
+            true,
+            meow_proxy::SwitchStrategy::Classic,
+        )
+        .expect("ut classic");
+        let ut_cls = group_ut_cls
+            .as_any()
+            .expect("UrlTestGroup Any")
+            .downcast_ref::<meow_proxy::UrlTestGroup>()
+            .expect("UrlTestGroup");
+        assert_eq!(ut_cls.tolerance(), 150);
+        assert_eq!(ut_cls.resilience(), meow_proxy::DialResilienceOptions::legacy());
+
+        // Unknown switch-strategy or out-of-range relative-margin must fail.
+        let mut cfg_bad = base_group("Bad", "auto", vec!["HK-*"]);
+        cfg_bad.switch_strategy = Some("turbo".to_string());
+        assert!(parse_proxy_group(&cfg_bad, &existing, &leaves, &HashMap::new()).is_err());
+
+        let mut cfg_bad_margin = base_group("BadMargin", "auto", vec!["HK-*"]);
+        cfg_bad_margin.relative_margin = Some(2.5);
+        assert!(parse_proxy_group(&cfg_bad_margin, &existing, &leaves, &HashMap::new()).is_err());
     }
 }

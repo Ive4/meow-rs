@@ -120,6 +120,16 @@ impl FallbackGroup {
         self
     }
 
+    #[must_use]
+    pub fn with_quality_policy(mut self, policy: super::quality::QualityPolicy) -> Self {
+        self.quality = Arc::new(MemberQualityStore::new(policy));
+        self
+    }
+
+    pub fn resilience(&self) -> DialResilienceOptions {
+        self.resilience
+    }
+
     fn find_member(&self, name: &str) -> Option<Arc<dyn Proxy>> {
         for p in &self.static_proxies {
             if p.name() == name {
@@ -492,6 +502,10 @@ impl Proxy for FallbackGroup {
 
     fn on_probe_result(&self, member: &str, delay_ms: u16) {
         self.quality.record_probe_result(member, delay_ms);
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 

@@ -139,6 +139,20 @@ impl UrlTestGroup {
         self
     }
 
+    #[must_use]
+    pub fn with_quality_policy(mut self, policy: super::quality::QualityPolicy) -> Self {
+        self.quality = Arc::new(MemberQualityStore::new(policy));
+        self
+    }
+
+    pub fn resilience(&self) -> DialResilienceOptions {
+        self.resilience
+    }
+
+    pub fn tolerance(&self) -> u16 {
+        self.tolerance
+    }
+
     fn contains_name(&self, name: &str) -> bool {
         self.static_proxies.iter().any(|p| p.name() == name)
             || self.provider_slots.iter().any(|slot| {
@@ -656,6 +670,10 @@ impl Proxy for UrlTestGroup {
     }
 
     fn selection(&self) -> Option<&dyn ProxySelection> {
+        Some(self)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
 

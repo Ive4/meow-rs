@@ -30,6 +30,7 @@ pub struct AutoGroupOptions {
     pub promotion_streak: u32,
     pub resilience: DialResilienceOptions,
     pub slow_throughput_kbps: f64,
+    pub quality_policy: QualityPolicy,
 }
 
 impl Default for AutoGroupOptions {
@@ -41,6 +42,53 @@ impl Default for AutoGroupOptions {
             promotion_streak: 2,
             resilience: DialResilienceOptions::for_auto(),
             slow_throughput_kbps: 200.0,
+            quality_policy: QualityPolicy::default(),
+        }
+    }
+}
+
+impl AutoGroupOptions {
+    /// Returns the built-in `AutoGroupOptions` preset for `strategy`.
+    pub fn for_strategy(strategy: super::quality::SwitchStrategy) -> Self {
+        use super::quality::SwitchStrategy;
+        let quality_policy = QualityPolicy::for_strategy(strategy);
+        match strategy {
+            SwitchStrategy::Balanced => Self {
+                tolerance_ms: 120,
+                relative_margin: 0.30,
+                min_stay: Duration::from_secs(180),
+                promotion_streak: 3,
+                resilience: DialResilienceOptions::for_strategy(strategy, true),
+                slow_throughput_kbps: 100.0,
+                quality_policy,
+            },
+            SwitchStrategy::Conservative => Self {
+                tolerance_ms: 200,
+                relative_margin: 0.40,
+                min_stay: Duration::from_secs(300),
+                promotion_streak: 4,
+                resilience: DialResilienceOptions::for_strategy(strategy, true),
+                slow_throughput_kbps: 0.0,
+                quality_policy,
+            },
+            SwitchStrategy::Sensitive => Self {
+                tolerance_ms: 50,
+                relative_margin: 0.20,
+                min_stay: Duration::from_secs(60),
+                promotion_streak: 2,
+                resilience: DialResilienceOptions::for_strategy(strategy, true),
+                slow_throughput_kbps: 200.0,
+                quality_policy,
+            },
+            SwitchStrategy::Classic => Self {
+                tolerance_ms: 150,
+                relative_margin: 0.30,
+                min_stay: Duration::from_secs(180),
+                promotion_streak: 2,
+                resilience: DialResilienceOptions::for_strategy(strategy, true),
+                slow_throughput_kbps: 0.0,
+                quality_policy,
+            },
         }
     }
 }
@@ -110,10 +158,8 @@ impl AutoGroup {
         slots: Vec<ProviderSlot>,
         options: AutoGroupOptions,
     ) -> Self {
-        let policy = QualityPolicy {
-            slow_throughput_bps: options.slow_throughput_kbps.max(0.0) * 1024.0,
-            ..QualityPolicy::default()
-        };
+        let mut policy = options.quality_policy.clone();
+        policy.slow_throughput_bps = options.slow_throughput_kbps.max(0.0) * 1024.0;
         Self {
             name: SmolStr::from(name),
             static_proxies: proxies,
@@ -161,6 +207,11 @@ impl AutoGroup {
 
     pub fn quality_store(&self) -> &Arc<MemberQualityStore> {
         &self.quality
+    }
+
+    /// Return a snapshot of the group's resolved `AutoGroupOptions`.
+    pub fn options(&self) -> &AutoGroupOptions {
+        &self.options
     }
 
     pub fn diagnostics(&self) -> AutoGroupDiagnostics {

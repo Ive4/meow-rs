@@ -5545,7 +5545,7 @@ mod wireguard;
 pub(crate) use groups::StaticGroupFilter;
 pub use groups::{
     parse_proxy_group, parse_proxy_group_lenient, parse_proxy_group_lenient_with_store,
-    parse_proxy_group_with_store,
+    parse_proxy_group_with_options, parse_proxy_group_with_store,
 };
 #[cfg(feature = "hysteria2")]
 use hysteria2::parse_hysteria2;
