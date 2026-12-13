@@ -4729,12 +4729,14 @@ fn build_proxy_layer(
             // which rejects missing static members, meow-rs does not fail the
             // entire config here.
             for raw_group in &lenient_remaining {
-                match proxy_parser::parse_proxy_group_lenient_with_store(
+                match proxy_parser::parse_proxy_group_with_options(
                     raw_group,
                     &proxies,
                     &include_all_proxies,
                     providers,
                     selection,
+                    false,
+                    default_switch_strategy,
                 ) {
                     Ok(group) => {
                         let name = SmolStr::from(group.name());

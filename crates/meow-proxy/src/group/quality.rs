@@ -1174,13 +1174,22 @@ mod tests {
     #[test]
     fn switch_strategy_presets_and_refused_threshold() {
         assert_eq!(SwitchStrategy::default(), SwitchStrategy::Balanced);
-        assert_eq!(SwitchStrategy::parse("balanced"), Some(SwitchStrategy::Balanced));
+        assert_eq!(
+            SwitchStrategy::parse("balanced"),
+            Some(SwitchStrategy::Balanced)
+        );
         assert_eq!(
             SwitchStrategy::parse("  Conservative "),
             Some(SwitchStrategy::Conservative)
         );
-        assert_eq!(SwitchStrategy::parse("SENSITIVE"), Some(SwitchStrategy::Sensitive));
-        assert_eq!(SwitchStrategy::parse("classic"), Some(SwitchStrategy::Classic));
+        assert_eq!(
+            SwitchStrategy::parse("SENSITIVE"),
+            Some(SwitchStrategy::Sensitive)
+        );
+        assert_eq!(
+            SwitchStrategy::parse("classic"),
+            Some(SwitchStrategy::Classic)
+        );
         assert_eq!(SwitchStrategy::parse("invalid"), None);
 
         let balanced = QualityPolicy::for_strategy(SwitchStrategy::Balanced);

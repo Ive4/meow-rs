@@ -407,20 +407,19 @@ fn parse_proxy_group_inner(
             let tolerance = config.tolerance.unwrap_or(default_tolerance);
             let mut resilience = meow_proxy::DialResilienceOptions::for_strategy(strategy, false);
             apply_dial_resilience_overrides(&mut resilience, config, strategy, false);
-            let group =
-                UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
-                    .with_runtime_options(
-                        config
-                            .url
-                            .clone()
-                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
-                        config.expected_status.clone().unwrap_or_default(),
-                        selector_store.cloned(),
-                    )
-                    .with_app_route_source_options(app_route_source_options)
-                    .with_display(group_display(config))
-                    .with_resilience(resilience)
-                    .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
+            let group = UrlTestGroup::new_with_providers(&config.name, proxies, tolerance, slots)
+                .with_runtime_options(
+                    config
+                        .url
+                        .clone()
+                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                    config.expected_status.clone().unwrap_or_default(),
+                    selector_store.cloned(),
+                )
+                .with_app_route_source_options(app_route_source_options)
+                .with_display(group_display(config))
+                .with_resilience(resilience)
+                .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
             Ok(Arc::new(group))
         }
         "fallback" => {
@@ -1184,7 +1183,10 @@ mod wildcard_and_auto_tests {
             .downcast_ref::<meow_proxy::UrlTestGroup>()
             .expect("UrlTestGroup");
         assert_eq!(ut_cls.tolerance(), 150);
-        assert_eq!(ut_cls.resilience(), meow_proxy::DialResilienceOptions::legacy());
+        assert_eq!(
+            ut_cls.resilience(),
+            meow_proxy::DialResilienceOptions::legacy()
+        );
 
         // Unknown switch-strategy or out-of-range relative-margin must fail.
         let mut cfg_bad = base_group("Bad", "auto", vec!["HK-*"]);
