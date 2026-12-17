@@ -124,22 +124,67 @@ fn extract_ech_config_list(msg: &hickory_proto::op::Message) -> Option<Vec<u8>> 
 }
 
 async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Result<Vec<u8>, String> {
+    if clients.is_empty() {
+        #[cfg(feature = "dns-encrypted")]
+        let scope = format!("system + DoH {DOH_FALLBACK_HOST}");
+        #[cfg(not(feature = "dns-encrypted"))]
+        let scope = "system";
+        return Err(format!(
+            "ech-dns: HTTPS lookup for {name} failed via all nameservers ({scope}): no nameservers"
+        ));
+    }
+
     let mut last_err: Option<String> = None;
     let mut saw_response = false;
-    for c in clients {
-        match c.query(name, RecordType::HTTPS).await {
-            Ok(msg) => {
-                saw_response = true;
-                // Keep advancing through remaining resolvers / DoH fallbacks
-                // when an earlier resolver stripped or refused HTTPS RR (e.g.
-                // empty NOERROR / REFUSED / NOTIMP).
-                if let Some(ech) = extract_ech_config_list(&msg) {
-                    return Ok(ech);
+    let race = async {
+        let mut slots: Vec<_> = clients
+            .iter()
+            .map(|c| {
+                let client = Arc::clone(c);
+                Some(Box::pin(async move {
+                    client.query(name, RecordType::HTTPS).await
+                }))
+            })
+            .collect();
+        let mut remaining = slots.len();
+        std::future::poll_fn(|cx| {
+            for slot in &mut slots {
+                if let Some(fut) = slot.as_mut() {
+                    if let std::task::Poll::Ready(res) = std::future::Future::poll(fut.as_mut(), cx)
+                    {
+                        *slot = None;
+                        remaining -= 1;
+                        match res {
+                            Ok(msg) => {
+                                saw_response = true;
+                                if let Some(ech) = extract_ech_config_list(&msg) {
+                                    return std::task::Poll::Ready(Some(ech));
+                                }
+                            }
+                            Err(e) => last_err = Some(format!("{e}")),
+                        }
+                    }
                 }
             }
-            Err(e) => last_err = Some(format!("{e}")),
+            if remaining == 0 {
+                std::task::Poll::Ready(None)
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    };
+
+    match tokio::time::timeout(Duration::from_secs(3), race).await {
+        Ok(Some(ech)) => return Ok(ech),
+        Ok(None) => {}
+        Err(_) => {
+            if last_err.is_none() {
+                last_err = Some("timed out".to_string());
+            }
         }
     }
+
     if saw_response {
         Err(format!(
             "ech-dns: no ECH config (SvcParam key 5) in HTTPS record for {name}"
@@ -179,11 +224,28 @@ pub async fn preresolve_ech(
     proxies: &mut [HashMap<String, Value>],
     strict: bool,
 ) -> Result<(), String> {
+    preresolve_ech_with(proxies, strict, |name| async move {
+        fetch_ech_from_dns(&name).await
+    })
+    .await
+}
+
+async fn preresolve_ech_with<F, Fut>(
+    proxies: &mut [HashMap<String, Value>],
+    strict: bool,
+    fetch: F,
+) -> Result<(), String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+{
     check_ech_defects(proxies, strict)?;
     if crate::is_offline_validate() {
         return Ok(());
     }
-    for proxy in proxies {
+    let mut targets: Vec<(usize, String, String)> = Vec::new();
+    let mut unique_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (idx, proxy) in proxies.iter().enumerate() {
         // REALITY never uses ECH, so its lookup would be wasted. A
         // `type: dns` node owns no transport at all — every option key on
         // it is ignored — so an `ech-opts:` there must not cost an HTTPS
@@ -203,10 +265,10 @@ pub async fn preresolve_ech(
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        let Some(ech_opts) = proxy.get_mut("ech-opts") else {
+        let Some(ech_opts) = proxy.get("ech-opts") else {
             continue;
         };
-        let Some(ech_map) = ech_opts.as_object_mut() else {
+        let Some(ech_map) = ech_opts.as_object() else {
             continue;
         };
 
@@ -231,19 +293,44 @@ pub async fn preresolve_ech(
         let Some(query_name) = query_name else {
             continue;
         };
+        unique_names.insert(query_name.clone());
+        targets.push((idx, proxy_name, query_name));
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
 
-        match fetch_ech_from_dns(&query_name).await {
-            Ok(bytes) => {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let futs: Vec<_> = unique_names
+        .into_iter()
+        .map(|query_name| {
+            let fut = fetch(query_name.clone());
+            async move { (query_name, fut.await) }
+        })
+        .collect();
+    let resolved: HashMap<String, Result<Vec<u8>, String>> =
+        crate::dns_parser::join_all_local(futs)
+            .await
+            .into_iter()
+            .collect();
+
+    for (idx, proxy_name, query_name) in targets {
+        match resolved.get(&query_name) {
+            Some(Ok(bytes)) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
                 tracing::info!(
                     proxy = %proxy_name,
                     query = %query_name,
                     len = bytes.len(),
                     "ech-opts: fetched ECH config from DNS HTTPS record"
                 );
-                ech_map.insert("config".to_string(), Value::String(b64));
+                if let Some(ech_map) = proxies[idx]
+                    .get_mut("ech-opts")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    ech_map.insert("config".to_string(), Value::String(b64));
+                }
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 tracing::warn!(
                     proxy = %proxy_name,
                     query = %query_name,
@@ -251,6 +338,7 @@ pub async fn preresolve_ech(
                     "ech-opts: DNS lookup failed; dials fail closed until config is reloaded with an ECHConfigList"
                 );
             }
+            None => {}
         }
     }
     Ok(())
@@ -507,5 +595,112 @@ mod tests {
         assert_eq!(got, expected);
         t1.abort();
         t2.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_ech_from_clients_races_past_blackhole() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
+        use hickory_proto::rr::rdata::HTTPS;
+        use hickory_proto::rr::{Name, Record};
+        use std::str::FromStr;
+
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+
+        let fast_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast_sock.local_addr().unwrap();
+        let expected = vec![0xfe, 0x0d, 0xaa, 0xbb];
+        let expected_clone = expected.clone();
+        let fast_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = fast_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                let svcb = SVCB::new(
+                    1,
+                    Name::from_str(".").unwrap(),
+                    vec![(
+                        SvcParamKey::EchConfigList,
+                        SvcParamValue::EchConfigList(EchConfigList(expected_clone)),
+                    )],
+                );
+                resp.add_answer(Record::from_rdata(
+                    Name::from_str("example.com.").unwrap(),
+                    60,
+                    RData::HTTPS(HTTPS(svcb)),
+                ));
+                let _ = fast_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let clients = vec![
+            Arc::new(DnsClient::udp(blackhole_addr).with_timeout(Duration::from_secs(5))),
+            Arc::new(DnsClient::udp(fast_addr).with_timeout(Duration::from_secs(5))),
+        ];
+        let started = std::time::Instant::now();
+        let got = fetch_ech_from_clients("example.com", &clients)
+            .await
+            .expect("must race past blackhole");
+        assert_eq!(got, expected);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        fast_task.abort();
+        drop(blackhole);
+    }
+
+    #[tokio::test]
+    async fn preresolve_ech_deduplicates_queries_and_runs_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut proxies: Vec<HashMap<String, Value>> = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "p1",
+                "server": "slow.example",
+                "ech-opts": {"enable": true},
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "name": "p2",
+                "server": "shared.example",
+                "ech-opts": {"enable": true},
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "name": "p3",
+                "server": "other.example",
+                "ech-opts": {"enable": true, "query-server-name": "shared.example"},
+            }))
+            .unwrap(),
+        ];
+
+        let started = std::time::Instant::now();
+        preresolve_ech_with(&mut proxies, false, |name| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if name == "slow.example" {
+                    Err("timeout".to_string())
+                } else {
+                    Ok(vec![1, 2, 3, 4])
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(proxies[0]["ech-opts"].get("config").is_none());
+        assert!(proxies[1]["ech-opts"]["config"].as_str().is_some());
+        assert_eq!(
+            proxies[1]["ech-opts"]["config"],
+            proxies[2]["ech-opts"]["config"]
+        );
     }
 }

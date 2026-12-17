@@ -204,18 +204,20 @@ pub fn build_rule_set_from_mrs_with_behavior(
             }
         }
         return match actual {
+            RuleSetBehavior::Domain if !strict => {
+                let set = reader
+                    .into_succinct_domain_set()
+                    .map_err(|e| e.to_string())?;
+                Ok(Box::new(SuccinctDomainRuleSet { set }))
+            }
             RuleSetBehavior::Domain => {
                 let mut builder = DomainRuleSetBuilder::new();
                 let mut first_err = None;
                 let skipped = reader
                     .for_each_domain(|d| {
                         if first_err.is_none() {
-                            if strict {
-                                if let Err(e) = builder.push_checked(d) {
-                                    first_err = Some(e);
-                                }
-                            } else {
-                                builder.push(d);
+                            if let Err(e) = builder.push_checked(d) {
+                                first_err = Some(e);
                             }
                         }
                     })
@@ -328,6 +330,30 @@ impl DomainRuleSet {
             builder.push(entry);
         }
         builder.build()
+    }
+}
+
+/// Immutable upstream `.mrs` domain rule-set backed by [`SuccinctDomainSet`].
+pub struct SuccinctDomainRuleSet {
+    set: crate::mrs_parser::SuccinctDomainSet,
+}
+
+impl RuleSet for SuccinctDomainRuleSet {
+    fn behavior(&self) -> RuleSetBehavior {
+        RuleSetBehavior::Domain
+    }
+
+    fn matches(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
+        let host = metadata.rule_host();
+        !host.is_empty() && self.set.contains(host)
+    }
+
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    fn matches_domain(&self, domain: &str) -> bool {
+        self.set.contains(domain)
     }
 }
 
@@ -1441,5 +1467,55 @@ mod tests {
         };
         assert!(set.matches(&meta, &RuleMatchHelper));
         assert!(set.matches_domain("mail.google.com."));
+    }
+
+    #[test]
+    fn succinct_mrs_domain_ruleset_matches_lenient_trie_parity() {
+        let bytes = crate::mrs_parser::tests::test_upstream_domain_mrs(&[
+            "exact.example",
+            "wildcard.example",
+            "+.wildcard.example",
+            "+.suffixonly.example",
+            "*.one.example",
+        ]);
+        let ctx = ParserContext::default();
+        let succinct = build_rule_set_from_mrs_with_behavior(
+            &bytes,
+            &ctx,
+            Some(RuleSetBehavior::Domain),
+            false,
+        )
+        .unwrap();
+        let parsed = crate::mrs_parser::parse_upstream_ruleset_mrs(&bytes).unwrap();
+        let trie = DomainRuleSet::from_entries(&parsed.entries);
+
+        assert_eq!(succinct.behavior(), RuleSetBehavior::Domain);
+        assert_eq!(succinct.len(), trie.len());
+        for probe in [
+            "exact.example",
+            "EXACT.EXAMPLE.",
+            "sub.exact.example",
+            "wildcard.example",
+            "a.wildcard.example",
+            "a.b.wildcard.example",
+            "suffixonly.example",
+            "a.suffixonly.example",
+            "a.b.suffixonly.example",
+            "one.example",
+            "a.one.example",
+            "a.b.one.example",
+            "other.example",
+        ] {
+            assert_eq!(
+                succinct.matches_domain(probe),
+                trie.matches_domain(probe),
+                "matches_domain mismatch on {probe}"
+            );
+            assert_eq!(
+                succinct.matches(&meta_host(probe), &helper()),
+                trie.matches(&meta_host(probe), &helper()),
+                "matches(Metadata) mismatch on {probe}"
+            );
+        }
     }
 }

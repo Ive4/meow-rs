@@ -361,6 +361,11 @@ pub struct RuleProvider {
     /// Holds a payload: false only for the empty set a provider whose
     /// payload was unavailable is registered with, until one lands.
     filled: AtomicBool,
+    source_raw: parking_lot::Mutex<Option<RawRuleProvider>>,
+    local_payload_strict: parking_lot::Mutex<bool>,
+    source_file_stamp: Arc<parking_lot::Mutex<Option<FileStamp>>>,
+    geo_fingerprint: parking_lot::Mutex<Option<GeoDataFileFingerprint>>,
+    geo_scan_lines: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 /// What a provider's load leaves for the logbook.
@@ -564,34 +569,46 @@ impl RuleProvider {
         let ctx_clone = self.ctx.clone();
         let format = self.format;
         let cache_write = self.cache_write_target(gen);
+        let source_raw_snapshot = self.source_raw.lock().clone();
         // A file provider's refresh re-reads user-authored bytes, so the
         // REMATCH-NAME gate that armed at load applies again; http bytes
         // stay third-party content (issue #974).
         let local = self.provider_type == ProviderType::File;
         let provider_name = self.name.clone();
         let vehicle = self.vehicle.clone();
-        let (boxed, parsed_as) = crate::spawn_blocking_with_current_dispatcher(move || {
-            let source = if local {
-                provider_payload_source(&provider_name, "file", Some(&vehicle))
-            } else {
-                provider_payload_source(&provider_name, "http", None)
-            };
-            let parsed = parse_bytes_to_ruleset_with_format(
-                &bytes, behavior, format, &ctx_clone, strict, local, &source,
-            )?;
-            // Persist the payload only *after* the parse succeeds so the
-            // cache always holds the last usable payload — a cache-first
-            // restart then picks up the newest refresh rather than the
-            // initial-load-era file (issue #543). The
-            // write+rename runs on this blocking thread: synchronous fs
-            // I/O on the async worker can stall the executor (issue #621).
-            if let Some((path, state, generation)) = cache_write {
-                state.write_if_newest(&path, &bytes, generation);
-            }
-            Ok::<_, anyhow::Error>(parsed)
-        })
-        .await
-        .map_err(|e| anyhow!("parse task panicked: {e}"))??;
+        let (boxed, parsed_as, written_stamp, refreshed_geo_scan) =
+            crate::spawn_blocking_with_current_dispatcher(move || {
+                let source = if local {
+                    provider_payload_source(&provider_name, "file", Some(&vehicle))
+                } else {
+                    provider_payload_source(&provider_name, "http", None)
+                };
+                let (rules, parsed_as) = parse_bytes_to_ruleset_with_format(
+                    &bytes, behavior, format, &ctx_clone, strict, local, &source,
+                )?;
+                let scan = (behavior == RuleSetBehavior::Classical).then(|| {
+                    extract_classical_geo_scan_lines(source_raw_snapshot.as_ref(), &bytes)
+                });
+                // Persist the payload only *after* the parse succeeds so the
+                // cache always holds the last usable payload — a cache-first
+                // restart then picks up the newest refresh rather than the
+                // initial-load-era file (issue #543). The
+                // write+rename runs on this blocking thread: synchronous fs
+                // I/O on the async worker can stall the executor (issue #621).
+                let stamp = if let Some((path, state, generation)) = cache_write {
+                    state
+                        .write_if_newest(&path, &bytes, generation)
+                        .then(|| file_stamp(&path))
+                        .flatten()
+                } else if local {
+                    file_stamp(Path::new(&vehicle))
+                } else {
+                    None
+                };
+                Ok::<_, anyhow::Error>((rules, parsed_as, stamp, scan))
+            })
+            .await
+            .map_err(|e| anyhow!("parse task panicked: {e}"))??;
         let count = boxed.len();
         let new_rules: Arc<dyn RuleSet> = Arc::from(boxed);
         // The compiled rule table bakes each RULE-SET slot's "needs IP /
@@ -630,6 +647,12 @@ impl RuleProvider {
         }
         *self.rules.write() = new_rules;
         *self.payload_format.lock() = parsed_as;
+        if let Some(stamp) = written_stamp {
+            *self.source_file_stamp.lock() = Some(stamp);
+        }
+        if let Some(scan) = refreshed_geo_scan {
+            *self.geo_scan_lines.lock() = scan;
+        }
         *installed = gen;
         self.touch();
         debug!(provider = %self.name, "rule-provider refreshed: {} rules", count);
@@ -710,9 +733,147 @@ impl RuleProvider {
         let Some((path, state, generation)) = self.cache_write_target(0) else {
             return;
         };
+        let stamp_slot = Arc::clone(&self.source_file_stamp);
         tokio::task::spawn_blocking(move || {
-            state.write_if_newest(&path, &bytes, generation);
+            if state.write_if_newest(&path, &bytes, generation) {
+                *stamp_slot.lock() = file_stamp(&path);
+            }
         });
+    }
+
+    pub(crate) fn set_rebuild_reuse_metadata(
+        &self,
+        cfg: &RawRuleProvider,
+        local_payload_strict: bool,
+        geo_fp: Option<GeoDataFileFingerprint>,
+    ) {
+        *self.source_raw.lock() = Some(cfg.clone());
+        *self.local_payload_strict.lock() = local_payload_strict;
+        if self.behavior == RuleSetBehavior::Classical {
+            *self.geo_fingerprint.lock() = geo_fp;
+        }
+    }
+
+    pub(crate) fn geo_scan_lines_snapshot(&self) -> Vec<String> {
+        self.geo_scan_lines.lock().clone()
+    }
+
+    pub(crate) fn can_reuse_ruleset(
+        &self,
+        cfg: &RawRuleProvider,
+        cache_dir: Option<&Path>,
+        strict: bool,
+        local_payload_strict: bool,
+        geo_fp: Option<&GeoDataFileFingerprint>,
+    ) -> bool {
+        if !self.filled.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.source_raw.lock().as_ref() != Some(cfg) {
+            return false;
+        }
+        if *self.local_payload_strict.lock() != local_payload_strict {
+            return false;
+        }
+        let expected_provider_strict = match self.provider_type {
+            ProviderType::Inline | ProviderType::File => local_payload_strict,
+            ProviderType::Http => strict,
+        };
+        if self.strict != expected_provider_strict {
+            return false;
+        }
+        if self.behavior == RuleSetBehavior::Classical
+            && self.geo_fingerprint.lock().as_ref() != geo_fp
+        {
+            return false;
+        }
+        match self.provider_type {
+            ProviderType::Inline => true,
+            ProviderType::File => {
+                let Ok(Some(resolved)) = resolve_path(cfg, cache_dir, &self.name, false) else {
+                    return false;
+                };
+                if resolved.display().to_string() != self.vehicle {
+                    return false;
+                }
+                let Some(disk_stamp) = file_stamp(&resolved) else {
+                    return false;
+                };
+                *self.source_file_stamp.lock() == Some(disk_stamp)
+            }
+            ProviderType::Http => {
+                let Ok(resolved) = resolve_path(cfg, cache_dir, &self.name, false) else {
+                    return false;
+                };
+                if resolved != self.cache_path {
+                    return false;
+                }
+                match resolved.as_deref() {
+                    None => self.source_file_stamp.lock().is_none(),
+                    Some(path) => file_stamp(path) == *self.source_file_stamp.lock(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clone_for_rebuild(
+        &self,
+        cfg: &RawRuleProvider,
+        download_proxy: Option<&Arc<dyn Proxy>>,
+        dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
+        ctx: ParserContext,
+    ) -> Self {
+        let interval = cfg.interval.unwrap_or(0);
+        let stamp = *self.source_file_stamp.lock();
+        let pending_write = self.pending_cache_write.lock().clone();
+        let initial_fetch = if self.provider_type == ProviderType::Http
+            && *self.install_gen.lock() == 0
+            && pending_write.is_none()
+            && cache_needs_revalidation(stamp.and_then(|s| s.modified), interval)
+        {
+            InitialFetch::Revalidate
+        } else {
+            InitialFetch::Settled
+        };
+        let format_val = *self.payload_format.lock();
+        let updated_val = self.updated_at.load(Ordering::Relaxed);
+        let fetch = if self.provider_type == ProviderType::Http {
+            FetchContext {
+                proxy: download_proxy.cloned(),
+                headers: provider_headers(cfg),
+                _dialer_registry: dialer_registry.cloned(),
+            }
+        } else {
+            FetchContext::default()
+        };
+        Self {
+            name: self.name.clone(),
+            provider_type: self.provider_type,
+            behavior: self.behavior,
+            vehicle: self.vehicle.clone(),
+            interval,
+            updated_at: AtomicU::new(updated_val),
+            rules: RwLock::new(Arc::clone(&self.rules.read())),
+            fetch,
+            strict: self.strict,
+            ctx,
+            format: self.format,
+            payload_format: parking_lot::Mutex::new(format_val),
+            cache_path: self.cache_path.clone(),
+            cache_write_state: self.cache_write_state.clone(),
+            cache_instance: parking_lot::Mutex::new(None),
+            install_gen: parking_lot::Mutex::new(0),
+            refresh_gen: AtomicU::new(1),
+            initial_fetch: parking_lot::Mutex::new(initial_fetch),
+            load_note: parking_lot::Mutex::new(None),
+            pending_cache_write: parking_lot::Mutex::new(pending_write),
+            filled: AtomicBool::new(true),
+            source_raw: parking_lot::Mutex::new(Some(cfg.clone())),
+            local_payload_strict: parking_lot::Mutex::new(*self.local_payload_strict.lock()),
+            source_file_stamp: Arc::new(parking_lot::Mutex::new(stamp)),
+            geo_fingerprint: parking_lot::Mutex::new(self.geo_fingerprint.lock().clone()),
+            geo_scan_lines: Arc::new(parking_lot::Mutex::new(self.geo_scan_lines.lock().clone())),
+        }
     }
 
     fn owe(&self, owed: InitialFetch) {
@@ -743,7 +904,7 @@ impl RuleProvider {
     fn swap_rules(&self, (rules, format): (Box<dyn RuleSet>, RuleSetFormat)) {
         *self.rules.write() = Arc::from(rules);
         *self.payload_format.lock() = format;
-        self.filled.store(true, Ordering::Relaxed);
+        self.filled.store(true, Ordering::Release);
         self.touch();
     }
 
@@ -1251,6 +1412,92 @@ fn read_file_payload(
         .with_context(|| format!("reading provider file {}", path.display()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub fn as_tuple(&self) -> (u64, u64, u32) {
+        let (secs, nanos) = self
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        (self.len, secs, nanos)
+    }
+}
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GeoDataFileFingerprint {
+    pub geoip: Option<(PathBuf, Option<FileStamp>)>,
+    pub asn: Option<(PathBuf, Option<FileStamp>)>,
+    pub geosite: Option<(PathBuf, Option<FileStamp>)>,
+}
+
+/// True when an http rule-provider has no readable on-disk cache within the
+/// payload cap and will require a startup network download.
+pub(crate) fn http_provider_needs_download(
+    name: &str,
+    cfg: &RawRuleProvider,
+    cache_dir: Option<&Path>,
+) -> bool {
+    if crate::is_offline_validate() || cfg.provider_type != "http" {
+        return false;
+    }
+    match http_source(name, cfg, cache_dir) {
+        Err(_) => false,
+        Ok((_, Some(path))) => !matches!(
+            std::fs::metadata(&path),
+            Ok(meta) if meta.is_file() && meta.len() <= internal_http::MAX_BODY_BYTES as u64
+        ),
+        Ok((_, None)) => true,
+    }
+}
+
+/// Resolve `http` provider download proxy using the same lookup rules as `load_providers`.
+pub(crate) fn effective_download_proxy_for_reuse(
+    cfg: &RawRuleProvider,
+    default_proxy: Option<&Arc<dyn Proxy>>,
+    lookup: ProxyLookup<'_>,
+) -> Result<Option<Arc<dyn Proxy>>> {
+    if cfg.provider_type != "http" {
+        return Ok(None);
+    }
+    effective_download_proxy(cfg, default_proxy, lookup)
+}
+
+fn extract_classical_geo_scan_lines(cfg: Option<&RawRuleProvider>, bytes: &[u8]) -> Vec<String> {
+    if is_mrs_bytes(bytes) {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<String> = match cfg.and_then(|c| payload_entries_for_scan(c, &text)) {
+        Some(entries) => entries,
+        None => text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect(),
+    };
+    lines
+        .into_iter()
+        .filter(|l| crate::line_references_any_geo(l))
+        .collect()
+}
+
 /// An http provider's `url:` and resolved cache location.
 fn http_source<'a>(
     name: &str,
@@ -1442,7 +1689,20 @@ pub fn load_providers_prefetched_split(
     if raw_providers.is_empty() {
         return Ok(out);
     }
-    for (name, cfg) in raw_providers {
+
+    struct PreparedLoad<'a> {
+        name: &'a String,
+        cfg: &'a RawRuleProvider,
+        download_proxy: Option<Arc<dyn Proxy>>,
+        payload: Option<&'a Prefetched>,
+        local_payload: bool,
+    }
+
+    let mut sorted: Vec<(&String, &RawRuleProvider)> = raw_providers.iter().collect();
+    sorted.sort_by_key(|(a, _)| *a);
+
+    let mut tasks = Vec::with_capacity(sorted.len());
+    for (name, cfg) in sorted {
         let download_proxy = if cfg.provider_type == "http" {
             match effective_download_proxy(cfg, default_proxy, lookup) {
                 Ok(p) => p,
@@ -1463,18 +1723,86 @@ pub fn load_providers_prefetched_split(
         };
         let payload = prefetched.entries.get(name);
         let local_payload = matches!(cfg.provider_type.as_str(), "inline" | "file");
-        match load_one(
+        tasks.push(PreparedLoad {
             name,
             cfg,
-            cache_dir,
-            ctx,
-            download_proxy.as_ref(),
+            download_proxy,
             payload,
-            prefetched.user_agent(),
-            dialer_registry,
-            strict,
-            local_payload_strict,
-        ) {
+            local_payload,
+        });
+    }
+
+    if tasks.is_empty() {
+        return Ok(out);
+    }
+
+    let outcomes: Vec<Result<RuleProvider, LoadError>> = if tasks.len() == 1 {
+        tasks
+            .iter()
+            .map(|task| {
+                load_one(
+                    task.name,
+                    task.cfg,
+                    cache_dir,
+                    ctx,
+                    task.download_proxy.as_ref(),
+                    task.payload,
+                    prefetched.user_agent(),
+                    dialer_registry,
+                    strict,
+                    local_payload_strict,
+                )
+            })
+            .collect()
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<parking_lot::Mutex<Option<Result<RuleProvider, LoadError>>>> = (0..tasks
+            .len())
+            .map(|_| parking_lot::Mutex::new(None))
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(2, std::num::NonZero::get)
+            .clamp(1, 4)
+            .min(tasks.len());
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    tracing::dispatcher::with_default(&dispatch, || loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(task) = tasks.get(idx) else {
+                            break;
+                        };
+                        let res = load_one(
+                            task.name,
+                            task.cfg,
+                            cache_dir,
+                            ctx,
+                            task.download_proxy.as_ref(),
+                            task.payload,
+                            prefetched.user_agent(),
+                            dialer_registry,
+                            strict,
+                            local_payload_strict,
+                        );
+                        *slots[idx].lock() = Some(res);
+                    });
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .expect("all rule-provider tasks completed")
+            })
+            .collect()
+    };
+
+    for (task, outcome) in tasks.into_iter().zip(outcomes) {
+        let name = task.name;
+        let local_payload = task.local_payload;
+        match outcome {
             Ok(provider) => {
                 debug!(
                     "Loaded rule-provider '{}' ({}/{}): {} entries",
@@ -1486,25 +1814,7 @@ pub fn load_providers_prefetched_split(
                 out.insert(name.clone(), Arc::new(provider));
             }
             Err(LoadError::Acquisition(provider, e)) => {
-                // A fetch/read failure is transient, not a config defect —
-                // register the provider with an empty rule set in BOTH
-                // modes so `RULE-SET,<name>` references resolve (instead of
-                // failing strict validation as "unknown provider") and a
-                // later `PUT /providers/rules/{name}` refresh can heal it.
-                // Matches mihomo, which registers failed providers.
-                //
-                // Remote *payload* parse defects funnel here too — a feed's
-                // malformed bytes are third-party content the operator
-                // cannot fix by editing the config, so they take the same
-                // registered-empty + background-retry shape. That is a
-                // deliberate lenient-side change: such a defect used to
-                // drop the provider outright until the next config reload;
-                // the spec (§4.2 "registered empty in both modes") and
-                // upstream's failed-provider registration both prefer the
-                // retryable shape.
                 warn!("rule-provider '{name}': payload unavailable, starting empty: {e:#}");
-                // A download unfinished at the deadline is not a
-                // failure; the adopted download records its own outcome.
                 if !matches!(*provider.initial_fetch.lock(), InitialFetch::Adopt(_)) {
                     *provider.load_note.lock() = Some(LoadNote::Failed(format!("{e:#}")));
                 }
@@ -1516,17 +1826,6 @@ pub fn load_providers_prefetched_split(
                         && local_payload_strict
                         && matches!(e, LoadError::Payload(_))) =>
             {
-                // A local payload parse failure is operator-authored rule
-                // content the document will persist: it is an authoritative
-                // rule-admission verdict, not an environment defect force
-                // may degrade. Tag it so the forced API fallback can never
-                // launder it into a verbatim commit (issue #1062 review) —
-                // an externally mutable `file:` payload can validate clean
-                // and still be replaced before the lenient retry rereads
-                // it, so the retry's own verdict must carry the type.
-                // Remote/http acquisition failures deliberately stay
-                // untyped: feed outages are the degradation force exists
-                // for.
                 let err = anyhow::anyhow!("rule-provider '{name}' failed to load: {e:#}");
                 if local_payload && matches!(e, LoadError::Payload(_)) {
                     return Err(crate::rule_admission_err(&err));
@@ -1922,6 +2221,10 @@ fn load_file(
         &provider_payload_source(name, "file", Some(&path.display().to_string())),
     )
     .map_err(LoadError::Payload)?;
+    *provider.source_file_stamp.lock() = file_stamp(&path);
+    if behavior == RuleSetBehavior::Classical {
+        *provider.geo_scan_lines.lock() = extract_classical_geo_scan_lines(Some(cfg), bytes);
+    }
     provider.fill_fresh(parsed);
     Ok(provider)
 }
@@ -2025,7 +2328,13 @@ fn load_http(
         // content — degrade a parse defect like a fetched one (registered
         // empty + retry), never a config verdict on third-party bytes.
         Prefetched::Fresh(bytes) => match parse(bytes) {
-            Ok(parsed) => provider.fill_fresh(parsed),
+            Ok(parsed) => {
+                if behavior == RuleSetBehavior::Classical {
+                    *provider.geo_scan_lines.lock() =
+                        extract_classical_geo_scan_lines(Some(cfg), bytes);
+                }
+                provider.fill_fresh(parsed);
+            }
             Err(e) => {
                 provider.owe(InitialFetch::Retry);
                 return Err(LoadError::Acquisition(
@@ -2047,7 +2356,13 @@ fn load_http(
                         e.context("ignoring the payload, which does not parse"),
                     ));
                 }
-                Ok(parsed) => provider.fill_fresh(parsed),
+                Ok(parsed) => {
+                    if behavior == RuleSetBehavior::Classical {
+                        *provider.geo_scan_lines.lock() =
+                            extract_classical_geo_scan_lines(Some(cfg), bytes);
+                    }
+                    provider.fill_fresh(parsed);
+                }
             }
             // Rejected bytes never reach the cache — only a payload that
             // parsed is persisted, and only once the provider commits:
@@ -2061,6 +2376,14 @@ fn load_http(
         }
         Prefetched::Cached { bytes, modified } => match parse(bytes) {
             Ok(parsed) => {
+                *provider.source_file_stamp.lock() = Some(FileStamp {
+                    len: bytes.len() as u64,
+                    modified: *modified,
+                });
+                if behavior == RuleSetBehavior::Classical {
+                    *provider.geo_scan_lines.lock() =
+                        extract_classical_geo_scan_lines(Some(cfg), bytes);
+                }
                 provider.swap_rules(parsed);
                 // Report the cache's age, not the load time.
                 if let Some(modified) = modified {
@@ -2145,6 +2468,11 @@ fn make_provider(
         load_note: parking_lot::Mutex::new(None),
         pending_cache_write: parking_lot::Mutex::new(None),
         filled: AtomicBool::new(false),
+        source_raw: parking_lot::Mutex::new(None),
+        local_payload_strict: parking_lot::Mutex::new(false),
+        source_file_stamp: Arc::new(parking_lot::Mutex::new(None)),
+        geo_fingerprint: parking_lot::Mutex::new(None),
+        geo_scan_lines: Arc::new(parking_lot::Mutex::new(Vec::new())),
     }
 }
 

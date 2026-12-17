@@ -1827,3 +1827,81 @@ mod anytls_listeners_api_tests {
         assert!(resolve_api_config_path(&sibling.to_string_lossy(), Some(&active_str)).is_err());
     }
 }
+
+#[cfg(test)]
+mod reload_rejected_tests {
+    use super::*;
+    use crate::log_stream::{LogBroadcastLayer, LogLevel};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    fn install_capture_fallback() {
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::subscriber::Interest;
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Fallback;
+
+        impl Subscriber for Fallback {
+            fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+                Interest::sometimes()
+            }
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                false
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, _: &Event<'_>) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Fallback);
+        });
+    }
+
+    #[test]
+    fn reload_rejected_logs_warning_for_4xx_and_error_for_5xx() {
+        install_capture_fallback();
+        let (tx, mut rx) = broadcast::channel(16);
+        let registry = tracing_subscriber::registry().with(LogBroadcastLayer { tx });
+        let (warn_status, err_status) = tracing::subscriber::with_default(registry, || {
+            let warn_resp = super::super::config_reload::reload_rejected(
+                StatusCode::BAD_REQUEST,
+                "invalid rule target",
+            );
+            let err_resp = super::super::config_reload::reload_rejected(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config parse task failed: cancelled",
+            );
+            (warn_resp.status(), err_resp.status())
+        });
+
+        assert_eq!(warn_status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_status, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let first = rx.try_recv().expect("4xx rejection must emit tracing log");
+        assert_eq!(first.level, LogLevel::Warning);
+        assert!(
+            first
+                .payload
+                .contains("config reload rejected (400 Bad Request): invalid rule target"),
+            "payload: {}",
+            first.payload
+        );
+
+        let second = rx.try_recv().expect("5xx rejection must emit tracing log");
+        assert_eq!(second.level, LogLevel::Error);
+        assert!(
+            second.payload.contains(
+                "config reload rejected (500 Internal Server Error): config parse task failed: cancelled"
+            ),
+            "payload: {}",
+            second.payload
+        );
+    }
+}

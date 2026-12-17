@@ -159,6 +159,17 @@ pub enum BootstrapError {
     UnknownProxy { nameserver: String, proxy: String },
 }
 
+/// Controls when hostname-based upstream nameservers resolve their bootstrap IP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapMode {
+    /// Resolve all hostname upstreams up front and fail startup if any cannot resolve.
+    Eager,
+    /// Start immediately with lazy resolution on first dial plus background warmup.
+    Lazy,
+    /// Offline validation: skip network bootstrap completely using unroutable placeholders.
+    Offline,
+}
+
 /// Broadcast channel used to share a singleflight lookup result.
 /// Capacity 1 is enough — subscribers call `recv()` at most once.
 ///
@@ -434,6 +445,8 @@ impl FallbackFilter {
     }
 }
 
+pub type GeoipMmdbStamp = (std::path::PathBuf, Option<(u64, u64, u32)>);
+
 pub struct Resolver {
     main: Vec<Arc<DnsClient>>,
     fallback: Option<Vec<Arc<DnsClient>>>,
@@ -448,6 +461,9 @@ pub struct Resolver {
     policy: Option<NameserverPolicy>,
     response_rules: Vec<ResponseRule>,
     fallback_filter: Option<FallbackFilter>,
+    /// File path and `(len, mtime_secs, mtime_nanos)` stamp observed when
+    /// building `fallback_filter.geoip_reader` (`Some` iff `geoip` is enabled).
+    geoip_mmdb_stamp: Option<GeoipMmdbStamp>,
     /// IPv4 fake-IP pool (None when fake-ip mode is disabled or only v6 is configured).
     fakeip_v4: Option<Arc<Pool>>,
     /// IPv6 fake-IP pool.
@@ -529,6 +545,41 @@ impl Resolver {
 
     pub fn main_nameservers(&self) -> &[Arc<DnsClient>] {
         &self.main
+    }
+
+    /// Snapshot unexpired lazy-bootstrap IP mappings across main, fallback,
+    /// policy, and direct clients so a config reload carries warm entries.
+    pub fn snapshot_lazy_bootstrap_cache(&self) -> HashMap<String, (IpAddr, std::time::Instant)> {
+        let mut out = HashMap::new();
+        self.collect_lazy_bootstrap_cache(&mut out);
+        out
+    }
+
+    fn collect_lazy_bootstrap_cache(
+        &self,
+        out: &mut HashMap<String, (IpAddr, std::time::Instant)>,
+    ) {
+        let policy_clients = self.policy.iter().flat_map(|p| p.clients().iter());
+        for client in self
+            .main
+            .iter()
+            .chain(self.fallback.iter().flatten())
+            .chain(policy_clients)
+        {
+            if let Some((host, ip, expires_at)) = client.cached_lazy_bootstrap() {
+                let key = host.to_ascii_lowercase();
+                out.entry(key)
+                    .and_modify(|slot| {
+                        if expires_at > slot.1 {
+                            *slot = (ip, expires_at);
+                        }
+                    })
+                    .or_insert((ip, expires_at));
+            }
+        }
+        if let Some(direct) = &self.direct {
+            direct.collect_lazy_bootstrap_cache(out);
+        }
     }
 }
 
@@ -672,7 +723,7 @@ impl FamilySet {
 
     /// Every IP carried by a positive (`Answer`) family — used by the
     /// fallback-filter's `ip_gated` check and by the bootstrap path.
-    fn positive_ips(&self) -> Vec<IpAddr> {
+    pub(crate) fn positive_ips(&self) -> Vec<IpAddr> {
         let mut out = Vec::new();
         for ans in [&self.v4, &self.v6].into_iter().flatten() {
             if let FamilyAnswer::Answer { ips, .. } = ans {
@@ -793,7 +844,7 @@ fn filter_bootstrap_ip_version(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum UpstreamRouting {
+pub(crate) enum UpstreamRouting {
     All,
     UnproxiedOnly,
 }
@@ -810,7 +861,7 @@ enum UpstreamRouting {
 /// failure observed alongside a partial answer is reported alongside so the
 /// caller can cache the partial *and* still surface the cause when no
 /// complete answer arrives.
-async fn query_pool_set(
+pub(crate) async fn query_pool_set(
     clients: &[Arc<DnsClient>],
     host: &str,
     want: QueryFamilies,
@@ -1204,6 +1255,7 @@ impl Resolver {
             policy: None,
             response_rules: Vec::new(),
             fallback_filter: None,
+            geoip_mmdb_stamp: None,
             fakeip_v4: None,
             fakeip_v6: None,
             fakeip_skipper: None,
@@ -1282,6 +1334,73 @@ impl Resolver {
         fallback_filter: Option<FallbackFilter>,
         proxy_registry: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
         skip_bootstrap: bool,
+    ) -> Result<Self, BootstrapError> {
+        let bootstrap_mode = if skip_bootstrap {
+            BootstrapMode::Offline
+        } else {
+            BootstrapMode::Eager
+        };
+        Self::new_with_bootstrap_mode(
+            main_urls,
+            fallback_urls,
+            default_ns,
+            mode,
+            hosts,
+            use_hosts,
+            ipv6,
+            policy,
+            fallback_filter,
+            proxy_registry,
+            bootstrap_mode,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_bootstrap_mode(
+        main_urls: Vec<NameServerEntry>,
+        fallback_urls: Vec<NameServerEntry>,
+        default_ns: Vec<NameServerEntry>,
+        mode: DnsMode,
+        hosts: impl Into<Arc<DomainTrie<HostEntry>>>,
+        use_hosts: bool,
+        ipv6: bool,
+        policy: Option<NameserverPolicy>,
+        fallback_filter: Option<FallbackFilter>,
+        proxy_registry: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
+        bootstrap_mode: BootstrapMode,
+    ) -> Result<Self, BootstrapError> {
+        Self::new_with_bootstrap_mode_and_seed(
+            main_urls,
+            fallback_urls,
+            default_ns,
+            mode,
+            hosts,
+            use_hosts,
+            ipv6,
+            policy,
+            fallback_filter,
+            proxy_registry,
+            bootstrap_mode,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_bootstrap_mode_and_seed(
+        main_urls: Vec<NameServerEntry>,
+        fallback_urls: Vec<NameServerEntry>,
+        default_ns: Vec<NameServerEntry>,
+        mode: DnsMode,
+        hosts: impl Into<Arc<DomainTrie<HostEntry>>>,
+        use_hosts: bool,
+        ipv6: bool,
+        policy: Option<NameserverPolicy>,
+        fallback_filter: Option<FallbackFilter>,
+        proxy_registry: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
+        bootstrap_mode: BootstrapMode,
+        bootstrap_seed: Option<&HashMap<String, (IpAddr, std::time::Instant)>>,
     ) -> Result<Self, BootstrapError> {
         // ── Validate proxy references up front so misconfig fails loud.
         // `default_ns` entries are forbidden from carrying a proxy tag —
@@ -1412,14 +1531,30 @@ impl Resolver {
         // is allowed. Hostname upstreams get an unreachable placeholder
         // so client construction still succeeds; `-t` exits without ever
         // querying the resolver, so the placeholder is never dialed.
+        let mut lazy_bootstrap_clients: Option<Arc<[Arc<DnsClient>]>> = None;
         let resolved_map: HashMap<String, IpAddr> = if hostnames_needing_bootstrap.is_empty() {
             HashMap::new()
-        } else if skip_bootstrap {
+        } else if bootstrap_mode == BootstrapMode::Offline {
             for host in &hostnames_needing_bootstrap {
                 tracing::debug!("offline validation: deferred DNS bootstrap for '{host}'");
             }
             // RFC 5737 TEST-NET-1 — strictly unroutable, unlike
             // UNSPECIFIED which aliases to localhost on POSIX stacks.
+            let placeholder = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+            hostnames_needing_bootstrap
+                .iter()
+                .map(|host| (host.clone(), placeholder))
+                .collect()
+        } else if bootstrap_mode == BootstrapMode::Lazy {
+            let clients = bootstrap_clients(&default_ns).await;
+            if default_ns.is_empty() {
+                tracing::warn!(
+                    "default-nameserver not configured; bootstrapping '{}' lazily via system DNS ({} server(s) from /etc/resolv.conf or hardcoded fallback)",
+                    first_encrypted_with_hostname.as_deref().unwrap_or("?"),
+                    clients.len(),
+                );
+            }
+            lazy_bootstrap_clients = Some(Arc::from(clients));
             let placeholder = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
             hostnames_needing_bootstrap
                 .iter()
@@ -1438,26 +1573,28 @@ impl Resolver {
                 );
             }
 
-            // Resolve sequentially — fail-fast on first failure. Bootstrap
-            // is deliberately dual-stack and **ignores the `ipv6`
-            // preference** (the `true` below is not a placeholder): a
-            // hostname-based encrypted upstream must be reachable at boot
-            // even when its name only has an AAAA record, so filtering
-            // v6 answers here by the user's `ipv6: false` would make such
-            // upstreams unbootstrappable. The `ipv6` flag governs
-            // resolution for proxied/direct traffic, not DNS
-            // infrastructure connectivity.
-            let mut map = HashMap::new();
-            for host in &hostnames_needing_bootstrap {
-                let (set, err) = query_pool_set(
-                    &bootstrap_clients,
-                    host,
-                    QueryFamilies::BOTH,
-                    true,
-                    UpstreamRouting::All,
-                    None,
-                )
+            // Resolve all hostnames needing bootstrap concurrently, while
+            // collecting results in deterministic BTreeSet order so the first
+            // failure matches the sequential order.
+            let results =
+                futures::future::join_all(hostnames_needing_bootstrap.iter().map(|host| {
+                    let clients = &bootstrap_clients;
+                    async move {
+                        let (set, err) = query_pool_set(
+                            clients,
+                            host,
+                            QueryFamilies::BOTH,
+                            true,
+                            UpstreamRouting::All,
+                            None,
+                        )
+                        .await;
+                        (host, set, err)
+                    }
+                }))
                 .await;
+            let mut map = HashMap::with_capacity(results.len());
+            for (host, set, err) in results {
                 let first = set.and_then(|set| set.positive_ips().into_iter().next());
                 match first {
                     Some(ip) => {
@@ -1486,13 +1623,19 @@ impl Resolver {
             .iter()
             .zip(main_proxies)
             .map(|(url, proxy)| {
-                Self::build_single_resolver_with_proxy_bootstrap(
+                let client = Self::build_single_resolver_with_options(
                     url,
                     &resolved_map,
                     proxy,
                     proxy_bootstrap.clone(),
                     None,
-                )
+                    lazy_bootstrap_clients.as_ref(),
+                );
+                if let Some(seed) = bootstrap_seed {
+                    client.seed_lazy_bootstrap_from(seed);
+                }
+                client.spawn_lazy_bootstrap_warmup();
+                client
             })
             .collect();
         let fallback = if fallback_urls.is_empty() {
@@ -1503,13 +1646,19 @@ impl Resolver {
                     .iter()
                     .zip(fallback_proxies)
                     .map(|(url, proxy)| {
-                        Self::build_single_resolver_with_proxy_bootstrap(
+                        let client = Self::build_single_resolver_with_options(
                             url,
                             &resolved_map,
                             proxy,
                             proxy_bootstrap.clone(),
                             None,
-                        )
+                            lazy_bootstrap_clients.as_ref(),
+                        );
+                        if let Some(seed) = bootstrap_seed {
+                            client.seed_lazy_bootstrap_from(seed);
+                        }
+                        client.spawn_lazy_bootstrap_warmup();
+                        client
                     })
                     .collect(),
             )
@@ -1527,6 +1676,7 @@ impl Resolver {
             policy,
             response_rules: Vec::new(),
             fallback_filter,
+            geoip_mmdb_stamp: None,
             fakeip_v4: None,
             fakeip_v6: None,
             fakeip_skipper: None,
@@ -1574,6 +1724,27 @@ impl Resolver {
         Self::build_single_resolver_with_proxy_bootstrap(url, resolved, proxy, None, None)
     }
 
+    pub fn build_single_resolver_with_lazy_bootstrap(
+        url: &NameServerUrl,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+        bootstrap_clients: &Arc<[Arc<DnsClient>]>,
+    ) -> Arc<DnsClient> {
+        let mut resolved = HashMap::new();
+        if proxy.is_none() {
+            if let Some(host) = url.needs_bootstrap() {
+                resolved.insert(host.to_string(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+            }
+        }
+        Self::build_single_resolver_with_options(
+            url,
+            &resolved,
+            proxy,
+            None,
+            None,
+            Some(bootstrap_clients),
+        )
+    }
+
     fn build_single_resolver_with_proxy_bootstrap(
         url: &NameServerUrl,
         resolved: &HashMap<String, IpAddr>,
@@ -1581,7 +1752,30 @@ impl Resolver {
         bootstrap: Option<Arc<dyn meow_common::HostResolver>>,
         timeout: Option<Duration>,
     ) -> Arc<DnsClient> {
+        Self::build_single_resolver_with_options(url, resolved, proxy, bootstrap, timeout, None)
+    }
+
+    fn build_single_resolver_with_options(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+        bootstrap: Option<Arc<dyn meow_common::HostResolver>>,
+        timeout: Option<Duration>,
+        lazy_bootstrap: Option<&Arc<[Arc<DnsClient>]>>,
+    ) -> Arc<DnsClient> {
+        let lazy_target = if proxy.is_none() {
+            lazy_bootstrap
+                .and_then(|clients| Some((url.needs_bootstrap()?, url_port(url)?, clients)))
+        } else {
+            None
+        };
         let client = Self::build_resolver_client(url, resolved, proxy);
+        let client = match lazy_target {
+            Some((host, port, clients)) => {
+                client.with_lazy_bootstrap(Arc::from(host), port, Arc::clone(clients))
+            }
+            None => client,
+        };
         let client = match bootstrap {
             Some(resolver) => client.with_proxy_bootstrap(resolver),
             None => client,
@@ -1731,7 +1925,20 @@ impl Resolver {
             (None, _) => client,
         }
     }
+}
 
+fn url_port(url: &NameServerUrl) -> Option<u16> {
+    match url {
+        NameServerUrl::Udp { port, .. }
+        | NameServerUrl::Tcp { port, .. }
+        | NameServerUrl::Tls { port, .. }
+        | NameServerUrl::Https { port, .. }
+        | NameServerUrl::Quic { port, .. } => Some(*port),
+        NameServerUrl::System | NameServerUrl::RCode { .. } => None,
+    }
+}
+
+impl Resolver {
     /// Resolve `host` through bootstrap-safe sources only: `hosts:` and the
     /// shared cache first, then the applicable policy/main/fallback tiers
     /// with every proxied client removed. The tier pass bypasses
@@ -3242,6 +3449,17 @@ impl Resolver {
     /// resolves through this resolver.
     pub fn direct_resolver(&self) -> Option<&Arc<Resolver>> {
         self.direct.as_ref()
+    }
+
+    /// Record the GeoIP MMDB path and file stamp inspected while building
+    /// `fallback_filter`, so hot-reloads can verify whether the MMDB changed.
+    pub fn set_geoip_mmdb_stamp(&mut self, stamp: Option<GeoipMmdbStamp>) {
+        self.geoip_mmdb_stamp = stamp;
+    }
+
+    /// The GeoIP MMDB path and file stamp observed at resolver build time.
+    pub fn geoip_mmdb_stamp(&self) -> Option<&GeoipMmdbStamp> {
+        self.geoip_mmdb_stamp.as_ref()
     }
 
     pub fn mode(&self) -> DnsMode {
@@ -7205,5 +7423,377 @@ mod bootstrap_transport_tests {
         assert!(ans.is_some());
         fast_task.abort();
         drop(silent);
+    }
+
+    #[tokio::test]
+    async fn lazy_bootstrap_never_blocks_on_dead_host_and_resolves_healthy_upstream() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+
+        let silent_bootstrap = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_bootstrap.local_addr().unwrap();
+
+        let healthy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy.local_addr().unwrap();
+        let healthy_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = healthy.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+                        ));
+                    }
+                }
+                let _ = healthy.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let start = std::time::Instant::now();
+        let resolver = tokio::time::timeout(
+            Duration::from_millis(500),
+            Resolver::new_with_bootstrap_mode(
+                vec![
+                    NameServerEntry::from(
+                        NameServerUrl::parse("https://dead-doh.invalid/dns-query").unwrap(),
+                    ),
+                    NameServerEntry::from(
+                        NameServerUrl::parse(&format!("udp://{healthy_addr}")).unwrap(),
+                    ),
+                ],
+                vec![],
+                vec![NameServerEntry::from(
+                    NameServerUrl::parse(&format!("udp://{silent_addr}")).unwrap(),
+                )],
+                DnsMode::Normal,
+                DomainTrie::new(),
+                false,
+                false,
+                None,
+                None,
+                &HashMap::new(),
+                super::BootstrapMode::Lazy,
+            ),
+        )
+        .await
+        .expect("lazy bootstrap must not block on unreachable bootstrap servers")
+        .expect("lazy resolver construction must succeed");
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        let ips = tokio::time::timeout(
+            Duration::from_millis(500),
+            resolver.resolve_ips("healthy.example"),
+        )
+        .await
+        .expect("healthy upstream must answer without waiting for dead hostname bootstrap")
+        .unwrap();
+        assert_eq!(ips, Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]));
+
+        healthy_task.abort();
+        drop(silent_bootstrap);
+    }
+
+    #[tokio::test]
+    async fn lazy_bootstrap_resolves_on_first_query_and_caches_ip() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            120,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 10))),
+                        ));
+                    }
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let bootstrap_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_addr = bootstrap_sock.local_addr().unwrap();
+        let bootstrap_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&bootstrap_hits);
+        let bootstrap_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = bootstrap_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                if req.queries.iter().any(|q| q.query_type == RecordType::A) {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            120,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                }
+                let _ = bootstrap_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let policy_client = Resolver::build_single_resolver_with_lazy_bootstrap(
+            &NameServerUrl::parse(&format!("udp://lazy-upstream.test:{upstream_port}")).unwrap(),
+            None,
+            &Arc::from(vec![Arc::new(DnsClient::udp(bootstrap_addr))]),
+        );
+        // Pure lazy construction must not issue any bootstrap query yet.
+        assert_eq!(bootstrap_hits.load(Ordering::SeqCst), 0);
+
+        let r1 = policy_client
+            .lookup_ip_with_ipv6("one.test", false)
+            .await
+            .unwrap();
+        assert_eq!(r1.ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+        assert_eq!(bootstrap_hits.load(Ordering::SeqCst), 1);
+
+        let r2 = policy_client
+            .lookup_ip_with_ipv6("two.test", false)
+            .await
+            .unwrap();
+        assert_eq!(r2.ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]);
+        assert_eq!(
+            bootstrap_hits.load(Ordering::SeqCst),
+            1,
+            "second query within TTL must reuse cached lazy bootstrap address"
+        );
+
+        upstream_task.abort();
+        bootstrap_task.abort();
+    }
+
+    #[tokio::test]
+    async fn lazy_bootstrap_keeps_ipv4_answer_when_aaaa_is_silent() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            120,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 11))),
+                        ));
+                    }
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let bootstrap_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_addr = bootstrap_sock.local_addr().unwrap();
+        let bootstrap_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = bootstrap_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                // Answer A immediately, silently drop AAAA so dual-stack client hits lazy timeout.
+                if req.queries.iter().any(|q| q.query_type == RecordType::A) {
+                    let mut resp =
+                        Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.metadata.recursion_available = true;
+                    for q in &req.queries {
+                        resp.add_query(q.clone());
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            120,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                    let _ = bootstrap_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+                }
+            }
+        });
+
+        // Bootstrap client uses 3s timeout (> 2s LAZY_BOOTSTRAP_TIMEOUT), matching bootstrap_clients().
+        let policy_client = Resolver::build_single_resolver_with_lazy_bootstrap(
+            &NameServerUrl::parse(&format!("udp://silent-aaaa-upstream.test:{upstream_port}"))
+                .unwrap(),
+            None,
+            &Arc::from(vec![Arc::new(
+                DnsClient::udp(bootstrap_addr).with_timeout(Duration::from_secs(3)),
+            )]),
+        );
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(4),
+            policy_client.lookup_ip_with_ipv6("target.test", false),
+        )
+        .await
+        .expect("lazy bootstrap must complete at its 2s deadline")
+        .expect("valid A answer must not be discarded when AAAA is silent");
+        assert_eq!(res.ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))]);
+
+        upstream_task.abort();
+        bootstrap_task.abort();
+    }
+
+    #[tokio::test]
+    async fn lazy_bootstrap_cache_carried_over_across_reload() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            120,
+                            RData::A(A(Ipv4Addr::new(198, 51, 100, 12))),
+                        ));
+                    }
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let bootstrap_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap_addr = bootstrap_sock.local_addr().unwrap();
+        let bootstrap_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = bootstrap_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                resp.metadata.recursion_available = true;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                    if q.query_type == RecordType::A {
+                        resp.add_answer(Record::from_rdata(
+                            q.name.clone(),
+                            120,
+                            RData::A(A(Ipv4Addr::LOCALHOST)),
+                        ));
+                    }
+                }
+                let _ = bootstrap_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let url = NameServerEntry::from(
+            NameServerUrl::parse(&format!("udp://reload-lazy.test:{upstream_port}")).unwrap(),
+        );
+        let r1 = Resolver::new_with_bootstrap_mode(
+            vec![url.clone()],
+            vec![],
+            vec![NameServerEntry::from(
+                NameServerUrl::parse(&format!("udp://{bootstrap_addr}")).unwrap(),
+            )],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            false,
+            None,
+            None,
+            &HashMap::new(),
+            super::BootstrapMode::Lazy,
+        )
+        .await
+        .unwrap();
+        let ips1 = r1.resolve_ips("before.test").await.unwrap();
+        assert_eq!(
+            ips1,
+            Some(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12))])
+        );
+
+        let seed = r1.snapshot_lazy_bootstrap_cache();
+        assert!(seed.contains_key("reload-lazy.test"));
+
+        let silent_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_sock.local_addr().unwrap();
+        let silent_hits = Arc::new(AtomicUsize::new(0));
+        let silent_hits_clone = Arc::clone(&silent_hits);
+        let silent_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((_n, _peer)) = silent_sock.recv_from(&mut buf).await {
+                silent_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let r2 = Resolver::new_with_bootstrap_mode_and_seed(
+            vec![url],
+            vec![],
+            vec![NameServerEntry::from(
+                NameServerUrl::parse(&format!("udp://{silent_addr}")).unwrap(),
+            )],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            false,
+            None,
+            None,
+            &HashMap::new(),
+            super::BootstrapMode::Lazy,
+            Some(&seed),
+        )
+        .await
+        .unwrap();
+        // Give any mistakenly spawned warmup task a moment to fire before checking hits.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let ips2 = tokio::time::timeout(
+            Duration::from_millis(500),
+            r2.resolve_ips("after.test"),
+        )
+        .await
+        .expect("reloaded resolver must reuse carried-over bootstrap IP without hitting dead bootstrap")
+        .unwrap();
+        assert_eq!(
+            ips2,
+            Some(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12))])
+        );
+        assert_eq!(silent_hits.load(Ordering::SeqCst), 0);
+
+        upstream_task.abort();
+        bootstrap_task.abort();
+        silent_task.abort();
     }
 }

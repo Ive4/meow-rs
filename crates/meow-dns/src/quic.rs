@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boring::ssl::{SslContextBuilder, SslMethod, SslVerifyMode};
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use quiche::h3;
 use quiche::h3::NameValue as _;
 use rand::RngCore;
@@ -285,7 +285,7 @@ impl Io {
 /// DNS over QUIC / DoH3 for one nameserver entry.
 pub(crate) struct QuicUpstream {
     mode: QuicMode,
-    server: SocketAddr,
+    server: RwLock<SocketAddr>,
     sni: Arc<str>,
     /// Extra CA roots (DER) for the handshake — empty in production; the
     /// integration tests inject a self-signed chain here instead of disabling
@@ -331,7 +331,7 @@ impl std::fmt::Debug for QuicUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QuicUpstream")
             .field("mode", &self.mode)
-            .field("server", &self.server)
+            .field("server", &self.server())
             .field("sni", &self.sni)
             .finish_non_exhaustive()
     }
@@ -347,7 +347,7 @@ impl QuicUpstream {
         let server = meow_common::canonical_socket_addr(server);
         Self {
             mode,
-            server,
+            server: RwLock::new(server),
             sni,
             extra_roots: SyncMutex::new(Vec::new()),
             proxy: SyncMutex::new(None),
@@ -355,6 +355,26 @@ impl QuicUpstream {
             driver: Mutex::new(None),
             stale: AtomicBool::new(false),
             h3_parked_until: SyncMutex::new(None),
+        }
+    }
+
+    fn server(&self) -> SocketAddr {
+        *self.server.read()
+    }
+
+    pub(crate) fn set_server(&self, addr: SocketAddr) {
+        let addr = meow_common::canonical_socket_addr(addr);
+        let changed = {
+            let mut guard = self.server.write();
+            if *guard == addr {
+                false
+            } else {
+                *guard = addr;
+                true
+            }
+        };
+        if changed {
+            self.mark_stale();
         }
     }
 
@@ -512,7 +532,7 @@ impl QuicUpstream {
         let reset_notify = Arc::new(Notify::new());
         let task = DriverTask {
             mode: self.mode.clone(),
-            server: self.server,
+            server: self.server(),
             sni: Arc::clone(&self.sni),
             extra_roots,
             proxy,

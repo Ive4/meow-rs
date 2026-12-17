@@ -694,30 +694,49 @@ mod dialer_proxy_tests {
             "{one_proxy}rule-providers:\n  rs:\n    type: http\n    behavior: domain\n    url: http://x/y\n    path: ./rs.yaml"
         ))
         .unwrap();
-        assert!(prefetch_proxy_layer_needed(&with_http, &geo));
+        assert!(prefetch_proxy_layer_needed(&with_http, &geo, None));
 
-        // A `file` provider counts too — its payload can carry geo keys the
-        // raw scan cannot see yet.
+        let cache_dir = tempfile::tempdir().unwrap();
+        // Uncached http provider under a cache directory still needs the layer.
+        assert!(prefetch_proxy_layer_needed(
+            &with_http,
+            &geo,
+            Some(cache_dir.path())
+        ));
+        // Cached http provider under a cache directory skips duplicate proxy construction.
+        std::fs::write(cache_dir.path().join("rs.yaml"), b"payload: []\n").unwrap();
+        assert!(!prefetch_proxy_layer_needed(
+            &with_http,
+            &geo,
+            Some(cache_dir.path())
+        ));
+        {
+            let _offline = super::enter_thread_offline_validate();
+            assert!(!prefetch_proxy_layer_needed(&with_http, &geo, None));
+        }
+        assert!(prefetch_proxy_layer_needed(&with_http, &geo, None));
+
+        // A `file` provider never downloads over HTTP.
         let with_file: raw::RawConfig = serde_saphyr::from_str(&format!(
             "{one_proxy}rule-providers:\n  rs:\n    type: file\n    behavior: domain\n    path: ./rs.yaml"
         ))
         .unwrap();
-        assert!(prefetch_proxy_layer_needed(&with_file, &geo));
+        assert!(!prefetch_proxy_layer_needed(&with_file, &geo, None));
 
         // Inline-only, rules free of geo references → nothing to fetch.
         let inline_only: raw::RawConfig = serde_saphyr::from_str(&format!(
             "{one_proxy}rule-providers:\n  rs:\n    type: inline\n    behavior: domain\n    payload: ['.example.com']"
         ))
         .unwrap();
-        assert!(!prefetch_proxy_layer_needed(&inline_only, &geo));
-        assert!(!prefetch_proxy_layer_needed(&no_providers, &geo));
+        assert!(!prefetch_proxy_layer_needed(&inline_only, &geo, None));
+        assert!(!prefetch_proxy_layer_needed(&no_providers, &geo, None));
 
         // No `proxies:` at all → the layer can never exist.
         let empty_proxies: raw::RawConfig = serde_saphyr::from_str(
             "rule-providers:\n  rs:\n    type: http\n    behavior: domain\n    url: http://x/y\n    path: ./rs.yaml",
         )
         .unwrap();
-        assert!(!prefetch_proxy_layer_needed(&empty_proxies, &geo));
+        assert!(!prefetch_proxy_layer_needed(&empty_proxies, &geo, None));
 
         // Inline-only but a GEOIP rule with a missing DB → the geodata
         // download needs the layer.
@@ -731,7 +750,11 @@ mod dialer_proxy_tests {
              rules:\n  - GEOIP,CN,DIRECT"
         ))
         .unwrap();
-        assert!(prefetch_proxy_layer_needed(&geoip_rules, &missing_mmdb));
+        assert!(prefetch_proxy_layer_needed(
+            &geoip_rules,
+            &missing_mmdb,
+            None
+        ));
 
         // Same rules with the DB present → nothing downloads → no layer.
         let present = dir.path().join("geoip.mmdb");
@@ -740,7 +763,11 @@ mod dialer_proxy_tests {
             mmdb_path: Some(present),
             ..geo
         };
-        assert!(!prefetch_proxy_layer_needed(&geoip_rules, &present_mmdb));
+        assert!(!prefetch_proxy_layer_needed(
+            &geoip_rules,
+            &present_mmdb,
+            None
+        ));
     }
 
     /// Issue #974 — a config with no `proxies:` but provider-fed
@@ -786,7 +813,7 @@ mod dialer_proxy_tests {
         .unwrap();
         let geo = geodata::parse_geodata(&raw).unwrap();
         assert!(
-            prefetch_proxy_layer_needed(&raw, &geo),
+            prefetch_proxy_layer_needed(&raw, &geo, None),
             "groups alone must not short-circuit the layer"
         );
 
@@ -2867,7 +2894,7 @@ mod geoip_context_tests {
         assert_eq!(downloads[0].1, missing_mmdb);
         assert_eq!(downloads[0].0, &geo.mmdb_url);
         assert!(
-            prefetch_proxy_layer_needed(&raw, &geo),
+            prefetch_proxy_layer_needed(&raw, &geo, None),
             "a missing referenced DB must force the prefetch proxy layer"
         );
 
@@ -4478,6 +4505,7 @@ rules:
                 strict: effective_rule_strict(raw.strict),
                 strict_key_present: raw.strict.is_some(),
             }),
+            None,
         )
         .expect("the retry must treat the feed rule as leniently as the persisted document");
 
@@ -4501,6 +4529,7 @@ rules:
                 strict: true,
                 strict_key_present: true,
             }),
+            None,
         );
         assert!(
             err.is_err(),
@@ -8026,5 +8055,159 @@ rules:
         }
         assert!(cfg.proxies.contains_key("DIRECT"));
         assert!(cfg.proxies.contains_key("p1"));
+    }
+
+    #[test]
+    fn thread_offline_validate_is_scoped_and_does_not_leak() {
+        assert!(!crate::is_offline_validate());
+        {
+            let _guard = crate::enter_thread_offline_validate();
+            assert!(crate::is_offline_validate());
+            let other = std::thread::spawn(crate::is_offline_validate)
+                .join()
+                .unwrap();
+            assert!(
+                !other,
+                "thread-local offline validation must not leak to sibling threads"
+            );
+        }
+        assert!(!crate::is_offline_validate());
+    }
+
+    #[test]
+    fn rule_provider_reuse_shares_ruleset_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("local.yaml");
+        std::fs::write(&file_path, "payload:\n  - a.example\n").unwrap();
+        let base_yaml = format!(
+            "rule-providers:\n  loc:\n    type: file\n    behavior: domain\n    path: '{}'\n\
+             rules:\n  - RULE-SET,loc,DIRECT\n  - MATCH,DIRECT\n",
+            file_path.display()
+        );
+        let raw1: raw::RawConfig = serde_saphyr::from_str(&base_yaml).unwrap();
+        let sel = meow_proxy::SelectionBacking::new(None);
+        let p_dialer = meow_proxy::dialer::ProxyRegistry::default();
+        let dns_cell = meow_dns::new_dns_outbound_cell();
+
+        let r1 = super::rebuild_from_raw_runtime_with_reuse(
+            &raw1,
+            None,
+            &HashMap::new(),
+            Some(dir.path()),
+            &p_dialer,
+            &sel,
+            &dns_cell,
+            None,
+            None,
+        )
+        .unwrap();
+        let p1 = r1.rule_providers.get("loc").unwrap();
+        assert_eq!(p1.rule_count(), 1);
+
+        let r2 = super::rebuild_from_raw_runtime_with_reuse(
+            &raw1,
+            None,
+            &HashMap::new(),
+            Some(dir.path()),
+            &p_dialer,
+            &sel,
+            &dns_cell,
+            None,
+            Some(&r1.rule_providers),
+        )
+        .unwrap();
+        let p2 = r2.rule_providers.get("loc").unwrap();
+        assert!(
+            Arc::ptr_eq(&p1.snapshot(), &p2.snapshot()),
+            "unchanged file rule-provider must share the underlying RuleSet Arc"
+        );
+
+        std::fs::write(&file_path, "payload:\n  - a.example\n  - b.example\n").unwrap();
+        let r3 = super::rebuild_from_raw_runtime_with_reuse(
+            &raw1,
+            None,
+            &HashMap::new(),
+            Some(dir.path()),
+            &p_dialer,
+            &sel,
+            &dns_cell,
+            None,
+            Some(&r2.rule_providers),
+        )
+        .unwrap();
+        let p3 = r3.rule_providers.get("loc").unwrap();
+        assert!(!Arc::ptr_eq(&p2.snapshot(), &p3.snapshot()));
+        assert_eq!(p3.rule_count(), 2);
+
+        let changed_yaml = format!(
+            "rule-providers:\n  loc:\n    type: file\n    behavior: domain\n    format: text\n    path: '{}'\n\
+             rules:\n  - RULE-SET,loc,DIRECT\n  - MATCH,DIRECT\n",
+            file_path.display()
+        );
+        let raw_changed: raw::RawConfig = serde_saphyr::from_str(&changed_yaml).unwrap();
+        assert!(!p3.can_reuse_ruleset(
+            raw_changed
+                .rule_providers
+                .as_ref()
+                .unwrap()
+                .get("loc")
+                .unwrap(),
+            Some(dir.path()),
+            false,
+            true,
+            None,
+        ));
+    }
+
+    #[test]
+    fn geosite_index_cache_reuses_and_invalidates_on_file_or_allowlist_change() {
+        use meow_rules::mrs_parser::{write_geosite_mrs, GeositePayload};
+        let dir = tempfile::tempdir().unwrap();
+        let geosite_path = dir.path().join("geosite.mrs");
+        let bytes1 = write_geosite_mrs(&GeositePayload {
+            categories: vec![
+                ("alpha".into(), vec!["one.example".into()]),
+                ("beta".into(), vec!["two.example".into()]),
+            ],
+        })
+        .unwrap();
+        std::fs::write(&geosite_path, bytes1).unwrap();
+
+        let yaml_alpha = format!(
+            "geodata:\n  geosite-path: '{}'\nrules:\n  - GEOSITE,alpha,DIRECT\n  - MATCH,DIRECT\n",
+            geosite_path.display()
+        );
+        let raw_alpha: raw::RawConfig = serde_saphyr::from_str(&yaml_alpha).unwrap();
+        let ctx1 = super::build_parser_context_from_raw(&raw_alpha, &Default::default()).unwrap();
+        let ctx2 = super::build_parser_context_from_raw(&raw_alpha, &Default::default()).unwrap();
+        assert!(Arc::ptr_eq(
+            ctx1.geosite.as_ref().unwrap(),
+            ctx2.geosite.as_ref().unwrap()
+        ));
+
+        let yaml_both = format!(
+            "geodata:\n  geosite-path: '{}'\nrules:\n  - GEOSITE,alpha,DIRECT\n  - GEOSITE,beta,DIRECT\n  - MATCH,DIRECT\n",
+            geosite_path.display()
+        );
+        let raw_both: raw::RawConfig = serde_saphyr::from_str(&yaml_both).unwrap();
+        let ctx3 = super::build_parser_context_from_raw(&raw_both, &Default::default()).unwrap();
+        assert!(!Arc::ptr_eq(
+            ctx2.geosite.as_ref().unwrap(),
+            ctx3.geosite.as_ref().unwrap()
+        ));
+
+        let bytes2 = write_geosite_mrs(&GeositePayload {
+            categories: vec![(
+                "alpha".into(),
+                vec!["one.example".into(), "extra.example".into()],
+            )],
+        })
+        .unwrap();
+        std::fs::write(&geosite_path, bytes2).unwrap();
+        let ctx4 = super::build_parser_context_from_raw(&raw_alpha, &Default::default()).unwrap();
+        assert!(!Arc::ptr_eq(
+            ctx2.geosite.as_ref().unwrap(),
+            ctx4.geosite.as_ref().unwrap()
+        ));
     }
 }

@@ -16546,3 +16546,276 @@ async fn put_configs_rejects_traversing_external_ui_name() {
         }
     }
 }
+
+#[test]
+fn put_configs_rejection_emits_tracing_warning_without_logbook() {
+    use base64::Engine as _;
+    use meow_api::log_stream::{LogBroadcastLayer, LogLevel};
+    use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt as _, Layer as _};
+
+    #[derive(Clone)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    install_capture_fallback();
+    let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let (tx, mut rx) = broadcast::channel(32);
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(sink.clone())
+                .with_ansi(false)
+                .with_filter(LevelFilter::WARN),
+        )
+        .with(LogBroadcastLayer { tx });
+
+    tracing::subscriber::with_default(subscriber, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _globals_lane = process_globals_lane().await;
+                meow_common::logbook::uninstall();
+                assert!(!meow_common::logbook::enabled());
+                let state = test_state(test_raw_config());
+
+                let bad_yaml = "mode: rule\nlocal-application-rules:\n  - BAD-RULE,foo,DIRECT\nrules:\n  - MATCH,DIRECT\n";
+                let resp = put_configs_payload(&state, bad_yaml, "").await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let body = body_json(resp).await;
+                assert!(
+                    body["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("local-application-rules"),
+                    "{body}"
+                );
+
+                let fmt_logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    fmt_logs.contains("config reload rejected (400 Bad Request):")
+                        && fmt_logs.contains("local-application-rules"),
+                    "rejected PUT /configs must emit tracing warning: {fmt_logs}"
+                );
+                let stream_logs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                assert!(
+                    stream_logs.iter().any(|m| {
+                        m.level == LogLevel::Warning
+                            && m.payload.contains("config reload rejected (400 Bad Request):")
+                            && m.payload.contains("local-application-rules")
+                    }),
+                    "rejected PUT /configs must broadcast warning log: {stream_logs:?}"
+                );
+
+                sink.0.lock().unwrap().clear();
+                while rx.try_recv().is_ok() {}
+
+                let preview_payload =
+                    base64::engine::general_purpose::STANDARD.encode("mode: [unterminated\n");
+                let preview_resp = create_router(Arc::clone(&state))
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/configs/modules/preview")
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(
+                                serde_json::json!({ "payload": preview_payload }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(preview_resp.status(), StatusCode::BAD_REQUEST);
+                let preview_body = body_json(preview_resp).await;
+                assert!(
+                    preview_body["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("config parse error"),
+                    "{preview_body}"
+                );
+
+                let preview_fmt_logs =
+                    String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+                assert!(
+                    !preview_fmt_logs.contains("config reload rejected"),
+                    "preview parse error must not log as config reload rejection: {preview_fmt_logs}"
+                );
+                let preview_stream_logs: Vec<_> =
+                    std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                assert!(
+                    !preview_stream_logs
+                        .iter()
+                        .any(|m| m.payload.contains("config reload rejected")),
+                    "preview parse error must not broadcast config reload rejection: {preview_stream_logs:?}"
+                );
+            });
+    });
+}
+
+#[tokio::test]
+async fn put_configs_local_application_rules_only_fast_path_preserves_connections_and_updates_rules(
+) {
+    let _globals_lane = process_globals_lane().await;
+    let base_raw = RawConfig {
+        mixed_port: Some(7890),
+        mode: Some("rule".into()),
+        rules: Some(vec![
+            "DOMAIN,example.com,DIRECT".into(),
+            "MATCH,DIRECT".into(),
+        ]),
+        ..Default::default()
+    };
+    let state = test_state(base_raw);
+    let (_client, _remote, task) = live_connection(&state).await;
+    assert_eq!(state.tunnel.statistics().active_connection_count(), 1);
+
+    let updated_yaml = r#"
+mixed-port: 7890
+mode: rule
+local-application-rules:
+  - 'AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:\AC:\\\\app\.exe\z))),REJECT'
+rules:
+  - DOMAIN,example.com,DIRECT
+  - MATCH,DIRECT
+"#;
+    let resp = put_configs_payload(&state, updated_yaml, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    // Live TCP connection must survive local-application-rules-only updates.
+    assert_eq!(state.tunnel.statistics().active_connection_count(), 1);
+    assert!(state.tunnel.inner().local_application_lookup_enabled());
+
+    state.tunnel.close_all_connections();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn put_configs_rules_only_fast_path_reuses_providers_and_terminates_live_streams() {
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let rp_file = dir.path().join("domains.yaml");
+    std::fs::write(&rp_file, "payload:\n  - provider-hit.example\n").unwrap();
+    let config_path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+    let state = test_state_with_backing(test_raw_config(), Some(config_path));
+
+    let rp_path_str = rp_file.display().to_string();
+    let yaml1 = format!(
+        "mode: rule\nrule-providers:\n  doms:\n    type: file\n    behavior: domain\n    path: '{rp_path_str}'\nrules:\n  - MATCH,DIRECT\n"
+    );
+    let r1 = put_configs_payload(&state, &yaml1, "").await;
+    assert_eq!(r1.status(), StatusCode::NO_CONTENT);
+    let p1 = state.rule_providers.read().get("doms").cloned().unwrap();
+
+    let (mut client, mut remote, task) = live_connection(&state).await;
+    let yaml2 = format!(
+        "mode: rule\nrule-providers:\n  doms:\n    type: file\n    behavior: domain\n    path: '{rp_path_str}'\nrules:\n  - RULE-SET,doms,REJECT\n  - MATCH,DIRECT\n"
+    );
+    let r2 = put_configs_payload(&state, &yaml2, "").await;
+    assert_eq!(r2.status(), StatusCode::NO_CONTENT);
+    // Tracked TCP streams must be cancelled like cold reload.
+    assert_socket_closed(&mut client).await;
+    assert_socket_closed(&mut remote).await;
+    task.await.unwrap();
+
+    let p2 = state.rule_providers.read().get("doms").cloned().unwrap();
+    assert!(
+        Arc::ptr_eq(&p1, &p2) && Arc::ptr_eq(&p1.snapshot(), &p2.snapshot()),
+        "rules-only fast path must reuse live RuleProvider and its RuleSet"
+    );
+    let meta = meow_common::Metadata {
+        host: "provider-hit.example".into(),
+        ..Default::default()
+    };
+    let resolved = state.tunnel.inner().resolve_proxy(&meta).await.unwrap();
+    assert_eq!(resolved.adapter.name(), "REJECT");
+}
+
+#[tokio::test]
+async fn post_configs_validate_accepts_valid_and_rejects_invalid_without_mutating_state_or_logbook()
+{
+    use base64::Engine as _;
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let log_dir = tempfile::tempdir().unwrap();
+    meow_common::logbook::install(log_dir.path(), meow_common::logbook::Options::default())
+        .unwrap();
+    let get_logbook_count = || async {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::get("/logbook")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_json(resp).await;
+        body["entries"].as_array().map_or(0, Vec::len)
+    };
+    let logbook_before = get_logbook_count().await;
+
+    let valid_payload = base64::engine::general_purpose::STANDARD.encode(
+        "mode: rule\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\nrules:\n  - MATCH,DIRECT\n",
+    );
+    let valid_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/configs/validate")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": valid_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_resp.status(), StatusCode::NO_CONTENT);
+
+    let invalid_payload = base64::engine::general_purpose::STANDARD
+        .encode("mode: rule\nrules:\n  - RULE-SET,missing_provider,DIRECT\n  - MATCH,DIRECT\n");
+    let invalid_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/configs/validate")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "payload": invalid_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(invalid_resp).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing_provider"),
+        "{body}"
+    );
+    let logbook_after = get_logbook_count().await;
+    meow_common::logbook::uninstall();
+    assert_eq!(logbook_after, logbook_before);
+    // Live tunnel routing and raw_config must remain untouched.
+    assert_eq!(
+        state.raw_config.read().rules.as_deref(),
+        test_raw_config().rules.as_deref()
+    );
+}

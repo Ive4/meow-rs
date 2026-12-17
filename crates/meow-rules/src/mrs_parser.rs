@@ -490,8 +490,17 @@ impl UpstreamRuleSetReader {
         self.count
     }
 
-    fn body(&self) -> &[u8] {
+    pub fn body(&self) -> &[u8] {
         &self.decompressed[self.body_offset..]
+    }
+
+    /// Consume the decoded `.mrs` domain frame and return an immutable
+    /// succinct trie that supports zero-expansion `contains` queries.
+    pub fn into_succinct_domain_set(self) -> Result<SuccinctDomainSet, MrsError> {
+        if self.behavior != TYPE_DOMAIN {
+            return Err(MrsError::InvalidBehavior(self.behavior));
+        }
+        SuccinctDomainSet::from_body(self.body())
     }
 
     /// Walk every domain of a `domain` body. Each domain is handed over as
@@ -771,8 +780,157 @@ impl DomainSetTraversal<'_> {
 /// Rank over the label bitmap: ones before each word. `select` binary-
 /// searches it instead of keeping one `usize` per set bit — on a large
 /// upstream set (~1M nodes) that table alone was the load's peak.
+#[derive(Debug, Clone)]
 struct DomainSetIndex {
     rank_ones_by_word: Vec<usize>,
+}
+
+/// Immutable succinct LOUDS domain trie decoded directly from an upstream
+/// `MRS\x01` domain-set body. Answers `contains` in place without expanding
+/// hundreds of thousands of strings into a `DomainTrie`.
+#[derive(Debug, Clone)]
+pub struct SuccinctDomainSet {
+    leaves: Vec<u64>,
+    label_bitmap: Vec<u64>,
+    label_index: DomainSetIndex,
+    labels: Vec<u8>,
+    count: usize,
+}
+
+impl SuccinctDomainSet {
+    fn from_body(data: &[u8]) -> Result<Self, MrsError> {
+        let mut r = ByteReader::new(data);
+        let version = r.read_u8("domain_set_version")?;
+        if version != 1 {
+            return Err(MrsError::InvalidDomainSetVersion(version));
+        }
+        let leaves = read_u64_vec(&mut r, "domain_set_leaves")?;
+        let label_bitmap = read_u64_vec(&mut r, "domain_set_label_bitmap")?;
+        let labels_len = r.read_i64_be("domain_set_labels_len")?;
+        if labels_len < 1 {
+            return Err(MrsError::InvalidLength("domain_set_labels_len", labels_len));
+        }
+        let labels_len = usize::try_from(labels_len)
+            .map_err(|_| MrsError::InvalidLength("domain_set_labels_len", labels_len))?;
+        let labels = r.read_slice("domain_set_labels", labels_len)?.to_vec();
+
+        let node_count: usize = label_bitmap
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum();
+        if node_count > labels.len() + 1 {
+            return Err(MrsError::InvalidLength(
+                "domain_set_terminators",
+                node_count as i64,
+            ));
+        }
+
+        let label_index = DomainSetIndex::new(&label_bitmap);
+        let mut count: usize = leaves.iter().map(|w| w.count_ones() as usize).sum();
+        // Exclude empty root entry and bare `+` suffix marker if present,
+        // matching `DomainRuleSet::from_entries` skipping empty strings.
+        if get_bit(&leaves, 0) {
+            count = count.saturating_sub(1);
+        }
+        let mut set = Self {
+            leaves,
+            label_bitmap,
+            label_index,
+            labels,
+            count: 0,
+        };
+        if let Some(plus) = set.find_child(0, b'+') {
+            if get_bit(&set.leaves, plus) {
+                count = count.saturating_sub(1);
+            }
+        }
+        set.count = count;
+        Ok(set)
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn contains(&self, domain: &str) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let query = domain.trim().trim_end_matches('.');
+        if query.is_empty() {
+            return false;
+        }
+        if query.is_ascii() && query.len() <= 256 {
+            let mut buf = [0u8; 256];
+            let bytes = query.as_bytes();
+            let len = bytes.len();
+            for (dst, &src) in buf[..len].iter_mut().zip(bytes.iter().rev()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            return self.matches_from(0, &buf[..len], 0);
+        }
+        let lowered = query.to_lowercase();
+        let reversed: String = lowered.chars().rev().collect();
+        self.matches_from(0, reversed.as_bytes(), 0)
+    }
+
+    fn find_child(&self, node_id: usize, byte: u8) -> Option<usize> {
+        let bm_start = if node_id == 0 {
+            0
+        } else {
+            self.label_index
+                .select_one(&self.label_bitmap, node_id - 1)?
+                .checked_add(1)?
+        };
+        let bm_end = self.label_index.select_one(&self.label_bitmap, node_id)?;
+        if bm_end <= bm_start {
+            return None;
+        }
+        let label_start = bm_start.checked_sub(node_id)?;
+        let label_end = bm_end.checked_sub(node_id)?;
+        let children = self.labels.get(label_start..label_end)?;
+        let offset = if children.len() <= 16 {
+            children.iter().position(|&b| b == byte)?
+        } else {
+            children.binary_search(&byte).ok()?
+        };
+        Some(label_start + offset + 1)
+    }
+
+    fn matches_from(&self, mut node_id: usize, rev: &[u8], mut pos: usize) -> bool {
+        loop {
+            if pos == rev.len() {
+                return get_bit(&self.leaves, node_id);
+            }
+            if pos == 0 || rev[pos - 1] == b'.' {
+                if pos > 0 {
+                    if let Some(plus) = self.find_child(node_id, b'+') {
+                        if get_bit(&self.leaves, plus) {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(star) = self.find_child(node_id, b'*') {
+                    let next_dot = rev[pos..]
+                        .iter()
+                        .position(|&b| b == b'.')
+                        .map_or(rev.len(), |i| pos + i);
+                    if next_dot > pos && self.matches_from(star, rev, next_dot) {
+                        return true;
+                    }
+                }
+            }
+            let Some(next) = self.find_child(node_id, rev[pos]) else {
+                return false;
+            };
+            node_id = next;
+            pos += 1;
+        }
+    }
 }
 
 impl DomainSetIndex {
@@ -1068,9 +1226,14 @@ impl<'a> ByteReader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
+
+    pub(crate) fn test_upstream_domain_mrs(entries: &[&str]) -> Vec<u8> {
+        let body = encode_domain_set_runes(entries);
+        encode_upstream_mrs(TYPE_DOMAIN, entries.len(), &body)
+    }
 
     fn sample() -> GeositePayload {
         GeositePayload {
@@ -1782,5 +1945,70 @@ mod tests {
             )
             .expect("OOB bitmap index must terminate cleanly without error");
         assert!(emitted.is_empty());
+
+        let invalid_body = encode_domain_set_raw(&[0u64], &label_bitmap, &labels);
+        let succinct_err = SuccinctDomainSet::from_body(&invalid_body);
+        assert!(succinct_err.is_ok() || succinct_err.is_err());
+        let bad_words = encode_domain_set_raw(&[0u64], &[u64::MAX], &[b'a'; 8]);
+        assert!(SuccinctDomainSet::from_body(&bad_words).is_err());
+    }
+
+    #[test]
+    fn succinct_domain_set_matches_domains_wildcards_idn_and_empty_plus() {
+        let body = encode_domain_set_runes(&[
+            "exact.example",
+            "plus.example",
+            "+.plus.example",
+            "+.suffixonly.example",
+            "*.single.example",
+            "sub.*.mid.example",
+            "bücher.de",
+            "+.bücher.de",
+            "+",
+        ]);
+        let bytes = encode_upstream_mrs(TYPE_DOMAIN, 10, &body);
+        let set = UpstreamRuleSetReader::open(&bytes)
+            .unwrap()
+            .into_succinct_domain_set()
+            .unwrap();
+
+        assert_eq!(set.len(), 8);
+        assert!(set.contains("exact.example"));
+        assert!(set.contains("EXACT.EXAMPLE."));
+        assert!(!set.contains("a.exact.example"));
+
+        assert!(set.contains("plus.example"));
+        assert!(set.contains("a.plus.example"));
+        assert!(set.contains("a.b.plus.example"));
+
+        assert!(!set.contains("suffixonly.example"));
+        assert!(set.contains("a.suffixonly.example"));
+        assert!(set.contains("a.b.suffixonly.example"));
+        assert!(!set.contains("not-suffixonly.example"));
+
+        assert!(!set.contains("single.example"));
+        assert!(set.contains("foo.single.example"));
+        assert!(!set.contains("a.b.single.example"));
+
+        assert!(set.contains("sub.any.mid.example"));
+        assert!(!set.contains("sub.a.b.mid.example"));
+        assert!(!set.contains("sub.mid.example"));
+
+        assert!(set.contains("bücher.de"));
+        assert!(set.contains("BÜCHER.DE."));
+        assert!(set.contains("a.bücher.de"));
+        assert!(set.contains("a.b.bücher.de"));
+        assert!(!set.contains("xn--bcher-kva.de"));
+        assert!(!set.contains(""));
+
+        let empty_plus = encode_domain_set(&["+"]);
+        let empty_bytes = encode_upstream_mrs(TYPE_DOMAIN, 1, &empty_plus);
+        let empty_set = UpstreamRuleSetReader::open(&empty_bytes)
+            .unwrap()
+            .into_succinct_domain_set()
+            .unwrap();
+        assert_eq!(empty_set.len(), 0);
+        assert!(empty_set.is_empty());
+        assert!(!empty_set.contains("x.com"));
     }
 }

@@ -384,6 +384,36 @@ pub(crate) fn prefer_errno(
 /// `factory().connect_tcp` — see ADR-0012 (issue #67 phase 2).
 pub type DnsProxy = Arc<dyn meow_common::Proxy>;
 
+#[derive(Clone, Copy)]
+struct LazyBootstrapCache {
+    addr: SocketAddr,
+    expires_at: Instant,
+}
+
+struct LazyBootstrap {
+    host: Arc<str>,
+    port: u16,
+    bootstrap_clients: Arc<[Arc<DnsClient>]>,
+    cache: parking_lot::RwLock<Option<LazyBootstrapCache>>,
+    inflight: AsyncMutex<()>,
+}
+
+const LAZY_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
+const LAZY_BOOTSTRAP_MIN_TTL: Duration = Duration::from_secs(30);
+const LAZY_BOOTSTRAP_MAX_TTL: Duration = Duration::from_secs(3600);
+const LAZY_BOOTSTRAP_DEFAULT_TTL: Duration = Duration::from_secs(300);
+
+fn family_min_positive_ttl(set: &FamilySet) -> Option<Duration> {
+    [set.v4.as_ref(), set.v6.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|ans| match ans {
+            FamilyAnswer::Answer { ttl, .. } if !ttl.is_zero() => Some(*ttl),
+            _ => None,
+        })
+        .min()
+}
+
 /// A single DNS upstream the resolver can query.
 pub struct DnsClient {
     transport: Transport,
@@ -396,6 +426,7 @@ pub struct DnsClient {
     /// target. See [`Resolver::build_single_resolver_with_proxy`].
     proxy_target: Option<(Arc<str>, u16)>,
     proxy_bootstrap: Option<Arc<dyn meow_common::HostResolver>>,
+    lazy_bootstrap: Option<Arc<LazyBootstrap>>,
     /// Extra CA roots (DER) for the DoT/DoH TLS handshake — empty in
     /// production; test code injects a self-signed chain here instead of
     /// disabling verification. See [`Self::with_tls_additional_roots`].
@@ -878,6 +909,7 @@ impl DnsClient {
             proxy: None,
             proxy_target: None,
             proxy_bootstrap: None,
+            lazy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -907,6 +939,7 @@ impl DnsClient {
             proxy: None,
             proxy_target: None,
             proxy_bootstrap: None,
+            lazy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -936,6 +969,7 @@ impl DnsClient {
             proxy: None,
             proxy_target: None,
             proxy_bootstrap: None,
+            lazy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -969,6 +1003,7 @@ impl DnsClient {
             proxy: None,
             proxy_target: None,
             proxy_bootstrap: None,
+            lazy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -1005,6 +1040,7 @@ impl DnsClient {
             proxy: None,
             proxy_target: None,
             proxy_bootstrap: None,
+            lazy_bootstrap: None,
             #[cfg(feature = "encrypted")]
             tls_extra_roots: Vec::new(),
             label: None,
@@ -1106,6 +1142,7 @@ impl DnsClient {
             proxy: None,
             proxy_target: None,
             proxy_bootstrap: None,
+            lazy_bootstrap: None,
             tls_extra_roots: Vec::new(),
             label: None,
             tcp_pool: Pool::new(TCP_POOL_CAPACITY, TCP_POOL_IDLE_TIMEOUT),
@@ -1187,6 +1224,157 @@ impl DnsClient {
         }
         self.proxy_bootstrap = Some(resolver);
         self
+    }
+
+    pub(crate) fn with_lazy_bootstrap(
+        mut self,
+        host: Arc<str>,
+        port: u16,
+        bootstrap_clients: Arc<[Arc<DnsClient>]>,
+    ) -> Self {
+        let lazy = Arc::new(LazyBootstrap {
+            host,
+            port,
+            bootstrap_clients,
+            cache: parking_lot::RwLock::new(None),
+            inflight: AsyncMutex::new(()),
+        });
+        #[cfg(feature = "quic-dns")]
+        if let Some(fallback) = self.doh_h1.as_mut() {
+            fallback.lazy_bootstrap = Some(Arc::clone(&lazy));
+        }
+        self.lazy_bootstrap = Some(lazy);
+        self
+    }
+
+    pub(crate) async fn resolve_direct_addr(&self) -> Result<SocketAddr, ClientError> {
+        let Some(lazy) = &self.lazy_bootstrap else {
+            return Ok(meow_common::canonical_socket_addr(
+                self.transport.dial_addr(),
+            ));
+        };
+        if let Some(cached) = *lazy.cache.read() {
+            if Instant::now() < cached.expires_at {
+                return Ok(cached.addr);
+            }
+        }
+        let _guard = lazy.inflight.lock().await;
+        if let Some(cached) = *lazy.cache.read() {
+            if Instant::now() < cached.expires_at {
+                return Ok(cached.addr);
+            }
+        }
+        let budget = active_query_deadline().map_or(LAZY_BOOTSTRAP_TIMEOUT, |dl| {
+            dl.saturating_duration_since(tokio::time::Instant::now())
+                .min(LAZY_BOOTSTRAP_TIMEOUT)
+        });
+        if budget.is_zero() {
+            return Err(ClientError::Timeout(Duration::ZERO));
+        }
+        let resolved = query_timeout_scope(
+            budget,
+            crate::resolver::query_pool_set(
+                &lazy.bootstrap_clients,
+                &lazy.host,
+                QueryFamilies::BOTH,
+                true,
+                crate::resolver::UpstreamRouting::All,
+                None,
+            ),
+        )
+        .await;
+        match resolved {
+            Ok((Some(set), _)) => {
+                if let Some(ip) = set.positive_ips().into_iter().next() {
+                    let ttl = family_min_positive_ttl(&set)
+                        .unwrap_or(LAZY_BOOTSTRAP_DEFAULT_TTL)
+                        .clamp(LAZY_BOOTSTRAP_MIN_TTL, LAZY_BOOTSTRAP_MAX_TTL);
+                    let addr = meow_common::canonical_socket_addr(SocketAddr::new(ip, lazy.port));
+                    *lazy.cache.write() = Some(LazyBootstrapCache {
+                        addr,
+                        expires_at: Instant::now() + ttl,
+                    });
+                    return Ok(addr);
+                }
+                Err(ClientError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "lazy DNS bootstrap for '{}' returned no addresses",
+                        lazy.host
+                    ),
+                )))
+            }
+            Ok((None, Some(err))) => Err(err),
+            Ok((None, None)) => Err(ClientError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("lazy DNS bootstrap for '{}' failed", lazy.host),
+            ))),
+            Err(_elapsed) => Err(ClientError::Timeout(budget)),
+        }
+    }
+
+    /// Return the unexpired lazy-bootstrap `(host, ip, expires_at)` entry if warm.
+    pub(crate) fn cached_lazy_bootstrap(&self) -> Option<(Arc<str>, IpAddr, Instant)> {
+        let lazy = self.lazy_bootstrap.as_ref()?;
+        let cached = (*lazy.cache.read())?;
+        if Instant::now() < cached.expires_at {
+            Some((Arc::clone(&lazy.host), cached.addr.ip(), cached.expires_at))
+        } else {
+            None
+        }
+    }
+
+    /// Pre-populate the lazy-bootstrap cache when a newer unexpired IP is carried
+    /// over from a prior resolver generation.
+    pub(crate) fn seed_lazy_bootstrap(&self, ip: IpAddr, expires_at: Instant) {
+        let Some(lazy) = &self.lazy_bootstrap else {
+            return;
+        };
+        if Instant::now() >= expires_at {
+            return;
+        }
+        let mut guard = lazy.cache.write();
+        if guard.as_ref().is_none_or(|c| c.expires_at < expires_at) {
+            *guard = Some(LazyBootstrapCache {
+                addr: meow_common::canonical_socket_addr(SocketAddr::new(ip, lazy.port)),
+                expires_at,
+            });
+        }
+    }
+
+    /// Seed this client's lazy-bootstrap cache from a prior resolver's snapshot.
+    pub fn seed_lazy_bootstrap_from(&self, seed: &HashMap<String, (IpAddr, Instant)>) {
+        let Some(lazy) = &self.lazy_bootstrap else {
+            return;
+        };
+        let key = lazy.host.to_ascii_lowercase();
+        if let Some(&(ip, expires_at)) = seed.get(&key) {
+            self.seed_lazy_bootstrap(ip, expires_at);
+        }
+    }
+
+    pub(crate) fn spawn_lazy_bootstrap_warmup(self: &Arc<Self>) {
+        let Some(lazy) = &self.lazy_bootstrap else {
+            return;
+        };
+        if lazy
+            .cache
+            .read()
+            .is_some_and(|cached| Instant::now() < cached.expires_at)
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        let client = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = client.resolve_direct_addr().await {
+                tracing::debug!(
+                    upstream = %client.upstream_label(),
+                    error = %e,
+                    "background DNS bootstrap warmup failed; will retry on query"
+                );
+            }
+        });
     }
 
     async fn proxy_scope<F: std::future::Future>(&self, future: F) -> F::Output {
@@ -1353,7 +1541,16 @@ impl DnsClient {
                             format!("{host}:{port}")
                         }
                     }
-                    None => socket_label(*addr, 53),
+                    None => match &self.lazy_bootstrap {
+                        Some(lazy) => {
+                            if lazy.port == 53 {
+                                lazy.host.to_string()
+                            } else {
+                                format!("{}:{}", lazy.host, lazy.port)
+                            }
+                        }
+                        None => socket_label(*addr, 53),
+                    },
                 },
                 #[cfg(test)]
                 Transport::TimedA { .. } => "timed-a".to_owned(),
@@ -1825,10 +2022,7 @@ impl DnsClient {
         if let Some(proxy) = self.proxy.as_ref() {
             self.proxy_dial(proxy).await
         } else {
-            // Same canonicalisation as `tcp_exchange_pooled`: a
-            // v4-mapped `tls://`/`https://` upstream is dialed as plain
-            // IPv4 — the mapped form fails connect() on a v6-only socket.
-            let addr = meow_common::canonical_socket_addr(self.transport.dial_addr());
+            let addr = self.resolve_direct_addr().await?;
             let tcp = factory().connect_tcp(addr).await?;
             Ok(Box::new(tcp))
         }
@@ -2288,8 +2482,13 @@ impl DnsClient {
         if let (Some(transport), Transport::Doh { addr, sni, path }) =
             (&self.preferred_doh, &self.transport)
         {
+            let resolved_addr = if self.proxy.is_none() {
+                self.resolve_direct_addr().await?
+            } else {
+                *addr
+            };
             let request = preferred_doh::DohRequest {
-                address: *addr,
+                address: resolved_addr,
                 server_name: sni,
                 path,
                 wire,
@@ -2377,8 +2576,14 @@ impl DnsClient {
                 ));
                 Ok(reply)
             }
-            Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
-            Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
+            Transport::Udp { .. } => {
+                let addr = self.resolve_direct_addr().await?;
+                udp_exchange(addr, wire, expected).await
+            }
+            Transport::Tcp { .. } => {
+                let addr = self.resolve_direct_addr().await?;
+                self.tcp_exchange_pooled(addr, wire, expected).await
+            }
             Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
                 "unexpected transport in single-server exchange",
             )),
@@ -2403,6 +2608,9 @@ impl DnsClient {
         let upstream = self.quic.as_ref().ok_or(ClientError::Protocol(
             "QUIC transport without an upstream driver",
         ))?;
+        if self.proxy.is_none() {
+            upstream.set_server(self.resolve_direct_addr().await?);
+        }
         let response = upstream.exchange(wire).await?;
         decode_validated_response(&response, expected)
     }
@@ -2419,6 +2627,9 @@ impl DnsClient {
             "prefer-h3 transport without an upstream driver",
         ))?;
         if upstream.h3_available() {
+            if self.proxy.is_none() {
+                upstream.set_server(self.resolve_direct_addr().await?);
+            }
             // Half the budget. A hung QUIC handshake must leave the DoH
             // fallback enough time to answer, or `prefer-h3` would turn a
             // dead UDP path into a dead resolver.
@@ -2464,6 +2675,9 @@ impl DnsClient {
             // meaningless without a fallback, so retry QUIC instead of
             // failing a query that a fresh connection could answer.
             upstream.park_h3(false);
+            if self.proxy.is_none() {
+                upstream.set_server(self.resolve_direct_addr().await?);
+            }
             let response = upstream.exchange(wire).await?;
             return decode_validated_response(&response, expected);
         };

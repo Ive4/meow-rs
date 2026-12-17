@@ -875,19 +875,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
     }
     logbook::reconfigure(logbook_enable);
 
-    if let Some(new_log_level) = new_log_level {
-        let level = new_log_level.as_deref().unwrap_or("info");
-        if crate::log_stream::is_valid_log_level(level) {
-            if let Err(e) = crate::log_stream::reload_log_level(level) {
-                warn!("failed to apply log-level '{level}': {e}");
-            }
-        } else {
-            warn!(
-                "unknown log-level '{level}' in PUT /configs — keeping current \
-                 filter (expected one of: debug, info, warning, warn, error, silent)"
-            );
-        }
-    }
+    apply_put_log_level(new_log_level);
 
     // The ledger's sqlite open/close cannot join the synchronous section
     // — it waits on its database — so it runs on the blocking pool, but
@@ -1155,31 +1143,96 @@ pub(super) async fn prepare_tcp_listener_update(
     })
 }
 
-#[cfg(feature = "listener-mixed")]
-fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
+fn raw_equal_ignoring_keys(old: &RawConfig, candidate: &RawConfig, ignored: &[&str]) -> bool {
     // Raw DNS/Hosts maps retain an order that JSON object equality ignores.
     if !dns_inputs_equal(old, candidate) {
         return false;
     }
-    let beyond_listeners = |raw: &RawConfig| {
+    let without_keys = |raw: &RawConfig| {
         let serde_json::Value::Object(mut fields) = serde_json::to_value(raw).ok()? else {
             return None;
         };
-        for key in [
+        for key in ignored {
+            fields.remove(*key);
+        }
+        Some(fields)
+    };
+    without_keys(old)
+        .zip(without_keys(candidate))
+        .is_some_and(|(old, new)| old == new)
+}
+
+fn apply_put_log_level(new_log_level: Option<Option<String>>) {
+    if let Some(new_log_level) = new_log_level {
+        let level = new_log_level.as_deref().unwrap_or("info");
+        if crate::log_stream::is_valid_log_level(level) {
+            if let Err(e) = crate::log_stream::reload_log_level(level) {
+                warn!("failed to apply log-level '{level}': {e}");
+            }
+        } else {
+            warn!(
+                "unknown log-level '{level}' in PUT /configs — keeping current \
+                 filter (expected one of: debug, info, warning, warn, error, silent)"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "listener-mixed")]
+fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
+    raw_equal_ignoring_keys(
+        old,
+        candidate,
+        &[
             "port",
             "socks-port",
             "mixed-port",
             "allow-lan",
             "bind-address",
             "listeners",
-        ] {
-            fields.remove(key);
-        }
-        Some(fields)
-    };
-    beyond_listeners(old)
-        .zip(beyond_listeners(candidate))
-        .is_some_and(|(old, new)| old == new)
+        ],
+    )
+}
+
+fn local_application_rules_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
+    raw_equal_ignoring_keys(
+        old,
+        candidate,
+        &[
+            "local-application-rules",
+            "find-process-mode",
+            "log-level",
+            "mode",
+        ],
+    )
+}
+
+fn rules_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
+    // `#name`/`rule-set:` DNS entries capture generation-bound adapters/providers
+    // that expect a full resolver rebuild on route commits (#533).
+    if !old.subscriptions.as_deref().is_none_or(<[_]>::is_empty)
+        || !candidate
+            .subscriptions
+            .as_deref()
+            .is_none_or(<[_]>::is_empty)
+        || dns_uses_runtime_refs(old)
+        || dns_uses_runtime_refs(candidate)
+    {
+        return false;
+    }
+    raw_equal_ignoring_keys(
+        old,
+        candidate,
+        &[
+            "rules",
+            "sub-rules",
+            "local-application-rules",
+            "mode",
+            "find-process-mode",
+            "log-level",
+            "connection-notes",
+        ],
+    )
 }
 
 pub(super) fn decode_config_payload(
@@ -1198,6 +1251,219 @@ pub(super) fn decode_config_payload(
         return Err("payload exceeds maximum size");
     }
     Ok(bytes)
+}
+
+#[derive(Deserialize)]
+pub(super) struct ValidateConfigBody {
+    payload: String,
+}
+
+/// Offline candidate validation equivalent to `meow -t` while reusing the
+/// live process's Geo caches and unchanged `RuleProvider` rule sets. Never
+/// acquires `CONFIG_MUTATION`, writes logbook entries, or mutates runtime state.
+pub(super) async fn validate_config_candidate(
+    State(state): State<Arc<AppState>>,
+    embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
+    Json(body): Json<ValidateConfigBody>,
+) -> Response {
+    let config_path = state.config_path.clone();
+    let embedded_root = embedded.map(|axum::Extension(root)| root.0);
+    let gate = state.listener_gate();
+    let providers: std::collections::HashMap<_, _> = state
+        .proxy_providers
+        .iter()
+        .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+        .collect();
+    let reusable_rule_providers = state.rule_providers.read().clone();
+    let payload = body.payload;
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+
+    let result = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, move || -> Result<(), (StatusCode, String)> {
+            let document = decode_config_payload(payload, true)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+            if meow_config::is_age_payload(&document) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "encrypted configuration must be decrypted before validation".to_string(),
+                ));
+            }
+            let raw_config = meow_config::parse_raw_config_bytes(&document, "config payload")
+                .map_err(|err| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("config parse error: {err}"),
+                    )
+                })?;
+            if let Err(msg) = reject_api_external_plugins(&raw_config) {
+                return Err((StatusCode::BAD_REQUEST, msg));
+            }
+            if let Err(e) =
+                meow_config::validate_external_ui_name(raw_config.external_ui_name.as_deref())
+            {
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if raw_config
+                    .subscriptions
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|s| !seen.insert(s.name.as_str()))
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "duplicate subscription name".to_string(),
+                    ));
+                }
+            }
+            if let Err(e) = meow_config::resolve_lan_acl(&raw_config) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("lan ACL config error: {e}"),
+                ));
+            }
+            let named_listeners =
+                meow_config::resolve_named_listeners(&raw_config).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("listeners config error: {e}"),
+                    )
+                })?;
+            if let Err(e) = crate::ensure_listeners_supported(&named_listeners, gate) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("listeners config error: {e}"),
+                ));
+            }
+            for l in &named_listeners {
+                if let meow_config::ListenerSpec::Vless(cfg) = &l.spec {
+                    if let Err(e) = meow_config::validate_vless_security_identity(&cfg.security) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("listener '{}': invalid vless security: {e}", l.name),
+                        ));
+                    }
+                }
+            }
+            if let Some(msg) = meow_config::listener_proxy_target_shape_err(&raw_config) {
+                return Err((StatusCode::BAD_REQUEST, msg));
+            }
+            if let Err(msg) = resolve_tcp_idle_timeout(&raw_config) {
+                return Err((StatusCode::BAD_REQUEST, msg));
+            }
+            if let Err(e) = meow_config::resolve_tcp_keepalive(&raw_config) {
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            }
+            if let Err(e) = meow_config::resolve_outbound_tcp_keepalive(&raw_config) {
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            }
+            if let Err(e) = meow_config::resolve_ntp(&raw_config) {
+                return Err((StatusCode::BAD_REQUEST, format!("ntp config error: {e}")));
+            }
+            if let Err(e) = meow_config::validate_global_ua(raw_config.global_ua.as_deref()) {
+                return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            }
+            if let Err(e) = meow_config::geodata::parse_geodata(&raw_config) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("geodata config error: {e}"),
+                ));
+            }
+            if let Err(e) = meow_config::parse_tun_config_with_dns(
+                raw_config.tun.as_ref(),
+                raw_config.max_connections,
+                raw_config.dns.as_ref(),
+            ) {
+                return Err((StatusCode::BAD_REQUEST, format!("tun config error: {e}")));
+            }
+            if let Err(msg) = meow_config::proxy_parser::check_mux_shape(
+                &raw_config,
+                raw_config.strict.unwrap_or(false),
+            ) {
+                return Err((StatusCode::BAD_REQUEST, msg));
+            }
+            if let Err(e) = meow_config::sniffer_config_from_raw(&raw_config) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("sniffer config error: {e}"),
+                ));
+            }
+
+            let embedded_config = embedded_root
+                .filter(|_| raw_config.flclash_require_provider_payloads == Some(true))
+                .map(|root| root.join("config.yaml"));
+            let resource_context = config_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .or(embedded_config.as_deref().and_then(std::path::Path::to_str));
+            let cache_dir = config_cache_dir(&raw_config, resource_context);
+
+            let _offline = meow_config::enter_thread_offline_validate();
+            let throwaway_registry = meow_proxy::dialer::ProxyRegistry::default();
+            let throwaway_dns_cell = meow_dns::new_dns_outbound_cell();
+            let rebuilt = meow_config::rebuild_from_raw_validate_with_reuse(
+                &raw_config,
+                None,
+                &providers,
+                cache_dir.as_deref(),
+                &throwaway_registry,
+                &throwaway_dns_cell,
+                Some(&reusable_rule_providers),
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("validation runtime error: {e}"),
+                    )
+                })?;
+            rt.block_on(async {
+                meow_config::resolve_http_actions(&raw_config)
+                    .await
+                    .map_err(|err| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("HTTP actions config error: {err:#}"),
+                        )
+                    })?;
+                meow_config::parse_dns_from_raw(
+                    &raw_config,
+                    cache_dir.as_deref(),
+                    &rebuilt.proxies,
+                    Some(&rebuilt.rule_providers),
+                    Some(&rebuilt.prefetched_payloads),
+                    None,
+                    Some(&rebuilt.dialer_registry),
+                )
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("dns config validation failed: {e}"),
+                    )
+                })?;
+                Ok(())
+            })
+        })
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err((status, message))) => {
+            (status, Json(serde_json::json!({ "message": message }))).into_response()
+        }
+        Err(join) => msg_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("config validation task failed: {join}"),
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1221,12 +1487,7 @@ pub(super) async fn preview_profile_modules(
     };
     let raw = match meow_config::parse_raw_config_bytes(&bytes, "config payload") {
         Ok(raw) => raw,
-        Err(err) => {
-            return reload_rejected(
-                StatusCode::BAD_REQUEST,
-                &format!("config parse error: {err}"),
-            )
-        }
+        Err(err) => return rejected(&format!("config parse error: {err}")),
     };
     match meow_config::profile_modules::preview(&raw) {
         Ok(preview) => Json(preview).into_response(),
@@ -1545,6 +1806,138 @@ pub(super) async fn put_configs(
         config_change("Replaced TCP listeners".into()).record();
         return StatusCode::NO_CONTENT.into_response();
     }
+
+    #[cfg(feature = "listener-mixed")]
+    let listeners_unchanged = tcp_listeners.is_none();
+    #[cfg(not(feature = "listener-mixed"))]
+    let listeners_unchanged = true;
+
+    if !profile_transaction && !force && listeners_unchanged {
+        let (is_app_rules_only, is_rules_only, new_log_level) = {
+            let live = state.raw_config.read();
+            let app_only = local_application_rules_only_change(&live, &raw_config);
+            let rules_only = !app_only && rules_only_change(&live, &raw_config);
+            let log_level =
+                (live.log_level != raw_config.log_level).then(|| raw_config.log_level.clone());
+            (app_only, rules_only, log_level)
+        };
+        let reload_counts = (
+            raw_config.proxies.as_ref().map_or(0, Vec::len),
+            raw_config.proxy_groups.as_ref().map_or(0, Vec::len),
+            raw_config.rules.as_ref().map_or(0, Vec::len),
+        );
+        let parsed_mode = raw_config
+            .mode
+            .as_deref()
+            .and_then(|mode| mode.parse().ok());
+
+        if is_app_rules_only {
+            let route = state.tunnel.route_snapshot();
+            let raw_clone = raw_config.clone();
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            let parsed = tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    meow_config::parse_local_application_rules_for_reload(
+                        &raw_clone,
+                        &route.proxies,
+                    )
+                })
+            })
+            .await;
+            let app_rules = match parsed {
+                Ok(Ok(rules)) => rules,
+                Ok(Err(e)) => return reload_rejected(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                Err(join) => {
+                    return reload_rejected(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("local-application-rules parse task failed: {join}"),
+                    );
+                }
+            };
+            let (_lane, ()) = run_owned_mutation(&state, mutation, move |state| async move {
+                let mut guard = state.raw_config.write();
+                state.tunnel.set_http_actions(http_actions);
+                state
+                    .tunnel
+                    .set_process_lookup_mode(raw_config.find_process_mode.unwrap_or_default());
+                if let Some(mode) = parsed_mode {
+                    state.tunnel.set_mode(mode);
+                }
+                state.tunnel.update_local_application_rules(app_rules);
+                *guard = raw_config;
+            })
+            .await;
+            apply_put_log_level(new_log_level);
+            reload_succeeded(reload_counts, &[], 0).record();
+            return StatusCode::NO_CONTENT.into_response();
+        }
+
+        if is_rules_only {
+            let route = state.tunnel.route_snapshot();
+            let rule_providers = state.rule_providers.read().clone();
+            let proxy_providers: std::collections::HashMap<_, _> = state
+                .proxy_providers
+                .iter()
+                .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+                .collect();
+            let raw_clone = raw_config.clone();
+            let proxies_for_parse = Arc::clone(&route.proxies);
+            let pp_for_parse = proxy_providers.clone();
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            let parsed = tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    meow_config::parse_rules_for_reload(
+                        &raw_clone,
+                        &proxies_for_parse,
+                        &pp_for_parse,
+                        &rule_providers,
+                    )
+                })
+            })
+            .await;
+            let parsed = match parsed {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return reload_rejected(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+                Err(join) => {
+                    return reload_rejected(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("rules parse task failed: {join}"),
+                    );
+                }
+            };
+            if let Err((status, msg)) = listener_route_deps_guard(
+                &state.listeners,
+                &raw_config,
+                &route.proxies,
+                &parsed.sub_rules,
+                &proxy_providers,
+            ) {
+                return reload_rejected(status, &msg);
+            }
+            drop(route);
+            let connection_notes = raw_config.connection_notes.unwrap_or(false);
+            let (_lane, dropped) = run_owned_mutation(&state, mutation, move |state| async move {
+                let mut guard = state.raw_config.write();
+                state.tunnel.set_http_actions(http_actions);
+                state
+                    .tunnel
+                    .set_process_lookup_mode(raw_config.find_process_mode.unwrap_or_default());
+                let dropped = state.tunnel.reload_rules_with_local_applications(
+                    parsed.rules,
+                    parsed.sub_rules,
+                    parsed_mode,
+                    parsed.local_application_rules,
+                );
+                state.tunnel.set_connection_notes(connection_notes);
+                *guard = raw_config;
+                dropped
+            })
+            .await;
+            apply_put_log_level(new_log_level);
+            reload_succeeded(reload_counts, &[], dropped).record();
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    }
     // Errors `force` pushed past, for the logbook.
     let mut forced: Vec<String> = Vec::new();
 
@@ -1777,6 +2170,7 @@ pub(super) async fn put_configs(
     // error under `strict: true` but resolvable under the mode that
     // actually built `proxies` (issue #533 review).
     let mut dns_raw: Option<RawConfig> = None;
+    let reusable_rule_providers = state.rule_providers.read().clone();
     let result = match rebuild_from_raw_runtime_async(
         raw_config.clone(),
         Arc::clone(&resolver_slot),
@@ -1786,6 +2180,7 @@ pub(super) async fn put_configs(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         None,
+        reusable_rule_providers.clone(),
     )
     .await
     {
@@ -1849,6 +2244,7 @@ pub(super) async fn put_configs(
                         strict: meow_config::effective_rule_strict(raw_config.strict),
                         strict_key_present: raw_config.strict.is_some(),
                     }),
+                    reusable_rule_providers,
                 )
                 .await
                 {
@@ -2563,8 +2959,13 @@ pub(super) async fn put_configs(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Answer a rejected `PUT /configs`, recording the failure in the logbook.
+/// Answer a rejected `PUT /configs`, logging the failure and recording it in the logbook.
 pub(super) fn reload_rejected(status: StatusCode, message: &str) -> Response {
+    if status.is_server_error() {
+        tracing::error!("config reload rejected ({status}): {message}");
+    } else {
+        tracing::warn!("config reload rejected ({status}): {message}");
+    }
     logbook::event(
         logbook::kind::CONFIG_RELOAD,
         Level::Error,

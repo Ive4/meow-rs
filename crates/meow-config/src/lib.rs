@@ -78,7 +78,12 @@ where
     R: Send + 'static,
 {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, f)).await
+    let offline = THREAD_OFFLINE_VALIDATE.with(std::cell::Cell::get);
+    tokio::task::spawn_blocking(move || {
+        let _offline = offline.then(enter_thread_offline_validate);
+        tracing::dispatcher::with_default(&dispatch, f)
+    })
+    .await
 }
 
 pub(crate) fn parse_optional_socket_addr(
@@ -2224,6 +2229,30 @@ impl ApiConfig {
 /// browser" on Save). Process-global because `-t` is a one-shot; the flag is
 /// never set on the live-serving path.
 static OFFLINE_VALIDATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static THREAD_OFFLINE_VALIDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scoped guard that turns on [`is_offline_validate`] on the current thread
+/// (and any [`spawn_blocking_with_current_dispatcher`] hops it spawns) and
+/// restores the prior thread-local value when dropped.
+pub struct OfflineValidateGuard {
+    prev: bool,
+}
+
+impl Drop for OfflineValidateGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        THREAD_OFFLINE_VALIDATE.with(|flag| flag.set(prev));
+    }
+}
+
+/// Enable offline validation on the current thread only until the returned guard
+/// drops — safe for concurrent `/configs/validate` requests inside a live daemon.
+pub fn enter_thread_offline_validate() -> OfflineValidateGuard {
+    let prev = THREAD_OFFLINE_VALIDATE.with(|flag| flag.replace(true));
+    OfflineValidateGuard { prev }
+}
 
 /// Enable offline (no remote fetch) config validation for this process. Call
 /// before [`load_config`] in the `-t` path.
@@ -2237,9 +2266,10 @@ pub fn set_offline_validate(on: bool) {
 }
 
 /// True when config loading must skip remote proxy-provider fetches (see
-/// [`set_offline_validate`]).
+/// [`set_offline_validate`] and [`enter_thread_offline_validate`]).
 pub fn is_offline_validate() -> bool {
     OFFLINE_VALIDATE.load(std::sync::atomic::Ordering::Relaxed)
+        || THREAD_OFFLINE_VALIDATE.with(std::cell::Cell::get)
 }
 
 /// Upper bound, in milliseconds, on how long a config load waits for the
@@ -2838,6 +2868,7 @@ pub fn rebuild_from_raw(raw: &raw::RawConfig) -> Result<RebuildResult, anyhow::E
         None,
         false,
         None,
+        None,
     )
 }
 
@@ -2921,6 +2952,7 @@ pub fn rebuild_from_raw_with_resolver(
         shared_rule_providers,
         false,
         None,
+        None,
     )
 }
 
@@ -2986,6 +3018,36 @@ pub fn rebuild_from_raw_runtime_with_rule_strict(
     provider_dns_cell: &meow_dns::DnsOutboundCell,
     rule_admission_override: Option<RuleAdmissionOverride>,
 ) -> Result<RebuildResult, anyhow::Error> {
+    rebuild_from_raw_runtime_with_reuse(
+        raw,
+        resolver,
+        providers,
+        cache_dir,
+        provider_dialer_registry,
+        selection,
+        provider_dns_cell,
+        rule_admission_override,
+        None,
+    )
+}
+
+/// Runtime rebuild variant that additionally reuses unchanged, already-parsed
+/// `RuleProvider` instances (and their compiled `RuleSet`s) across reloads.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runtime rebuild wires several independent live-owner slots"
+)]
+pub fn rebuild_from_raw_runtime_with_reuse(
+    raw: &raw::RawConfig,
+    resolver: Option<&meow_dns::ResolverSlot>,
+    providers: &HashMap<String, Arc<ProxyProvider>>,
+    cache_dir: Option<&Path>,
+    provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    selection: &meow_proxy::SelectionBacking,
+    provider_dns_cell: &meow_dns::DnsOutboundCell,
+    rule_admission_override: Option<RuleAdmissionOverride>,
+    reusable_rule_providers: Option<&HashMap<String, Arc<rule_provider::RuleProvider>>>,
+) -> Result<RebuildResult, anyhow::Error> {
     // This lane always runs on a blocking thread (spawn_blocking in the
     // API/subscription callers), so the lazy store open is safe inline.
     let store_selected = resolve_profile(raw).store_selected;
@@ -3006,6 +3068,264 @@ pub fn rebuild_from_raw_runtime_with_rule_strict(
         None,
         true,
         rule_admission_override,
+        reusable_rule_providers,
+    )
+}
+
+/// Offline candidate rebuild for `POST /configs/validate` — reuses live
+/// `RuleProvider` sets and process-local Geo caches without fetching remote
+/// data or touching `SelectionBacking` on disk. Call inside
+/// [`enter_thread_offline_validate`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the live runtime rebuild without mutating persisted state"
+)]
+pub fn rebuild_from_raw_validate_with_reuse(
+    raw: &raw::RawConfig,
+    resolver: Option<&meow_dns::ResolverSlot>,
+    providers: &HashMap<String, Arc<ProxyProvider>>,
+    cache_dir: Option<&Path>,
+    provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    provider_dns_cell: &meow_dns::DnsOutboundCell,
+    reusable_rule_providers: Option<&HashMap<String, Arc<rule_provider::RuleProvider>>>,
+) -> Result<RebuildResult, anyhow::Error> {
+    let effective = profile_modules::effective_config(raw)?;
+    rebuild_from_raw_impl(
+        &effective,
+        cache_dir,
+        resolver,
+        providers,
+        None,
+        None,
+        None,
+        &meow_proxy::dialer::ProxyRegistry::default(),
+        provider_dialer_registry,
+        provider_dns_cell,
+        None,
+        false,
+        None,
+        reusable_rule_providers,
+    )
+}
+
+/// Parsed rule tables produced by [`parse_rules_for_reload`].
+pub struct RulesReloadResult {
+    pub rules: Vec<Box<dyn Rule>>,
+    pub sub_rules: sub_rules_parser::SubRuleBlocks,
+    pub local_application_rules: Vec<Box<dyn Rule>>,
+}
+
+/// Fast-path parse for `local-application-rules`-only reloads against the live proxy map.
+pub fn parse_local_application_rules_for_reload(
+    raw: &raw::RawConfig,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
+    let effective = profile_modules::effective_config(raw)?;
+    let raw = effective.as_ref();
+    validation::validate_and_warn(raw);
+    let had_global = raw
+        .proxy_groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|g| g.name == "GLOBAL");
+    let global_auto_created = !had_global && proxies.contains_key("GLOBAL");
+    let mut local_application_rules = rule_parser::parse_rules(
+        raw.local_application_rules.as_deref().unwrap_or_default(),
+        &meow_rules::ParserContext::empty(),
+        true,
+    )
+    .map_err(|error| rule_admission_err(&anyhow::anyhow!("local-application-rules: {error}")))?;
+    if global_auto_created {
+        // A synthetic GLOBAL cannot stand in for a declared application target.
+        local_application_rules.retain(|rule| rule.adapter() != "GLOBAL");
+    }
+    Ok(local_application_rules)
+}
+
+/// Fast-path parse for rules-only reloads reusing live `proxies` and `rule_providers`.
+pub fn parse_rules_for_reload(
+    raw: &raw::RawConfig,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    proxy_providers: &HashMap<String, Arc<ProxyProvider>>,
+    rule_providers: &HashMap<String, Arc<rule_provider::RuleProvider>>,
+) -> Result<RulesReloadResult, anyhow::Error> {
+    let effective = profile_modules::effective_config(raw)?;
+    let raw = effective.as_ref();
+    validation::validate_and_warn(raw);
+    let ctx = build_parser_context_for_rules_reload(raw, rule_providers)?;
+    let had_global = raw
+        .proxy_groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|g| g.name == "GLOBAL");
+    let global_auto_created = !had_global && proxies.contains_key("GLOBAL");
+    let rule_strict = effective_rule_strict(raw.strict);
+    let strict_key_present = raw.strict.is_some();
+    parse_all_rules_section(
+        raw,
+        proxies,
+        proxy_providers,
+        rule_providers,
+        &ctx,
+        global_auto_created,
+        rule_strict,
+        strict_key_present,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_all_rules_section(
+    raw: &raw::RawConfig,
+    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
+    candidate_providers: &HashMap<String, Arc<ProxyProvider>>,
+    rule_providers: &HashMap<String, Arc<rule_provider::RuleProvider>>,
+    ctx: &meow_rules::ParserContext,
+    global_auto_created: bool,
+    rule_strict: bool,
+    strict_key_present: bool,
+) -> Result<RulesReloadResult, anyhow::Error> {
+    require_rule_provider_payloads(raw, rule_providers)?;
+    let ruleset_map = rule_provider::live_ruleset_map(rule_providers);
+
+    let dead_domain_strict = rule_strict && strict_key_present;
+
+    let sub_rules = match raw.sub_rules.as_ref() {
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(
+            map,
+            &ruleset_map,
+            ctx,
+            rule_strict,
+            dead_domain_strict,
+        )
+        .map_err(|e| rule_admission_err(&e))?,
+        _ => HashMap::new(),
+    };
+    let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
+    let rules = rule_parser::parse_profile_rules(
+        raw,
+        &ruleset_map,
+        ctx,
+        &sub_rules,
+        rule_strict,
+        dead_domain_strict,
+        &subscription_lenient_items,
+        |name| proxies.contains_key(name),
+    )
+    .map_err(|e| rule_admission_err(&e))?;
+
+    let mut local_application_rules = rule_parser::parse_rules(
+        raw.local_application_rules.as_deref().unwrap_or_default(),
+        &meow_rules::ParserContext::empty(),
+        true,
+    )
+    .map_err(|error| rule_admission_err(&anyhow::anyhow!("local-application-rules: {error}")))?;
+    if global_auto_created {
+        // A synthetic GLOBAL cannot stand in for a declared application target.
+        local_application_rules.retain(|rule| rule.adapter() != "GLOBAL");
+    }
+
+    // Validate: any `SUB-RULE` reference in top-level rules must point at a
+    // defined block — plain, conditional or fallback form alike (issue
+    // #974).
+    if let Some(raw_rules) = raw.rules.as_deref() {
+        for (index, line) in raw_rules.iter().enumerate() {
+            if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
+                if !sub_rules.contains_key(&reference.name) {
+                    return Err(rule_admission_err(&anyhow::anyhow!(
+                        rule_parser::rule_item_error(
+                            "rules",
+                            index,
+                            line.trim(),
+                            &format!(
+                                "SUB-RULE,{} references undefined sub-rule block",
+                                rule_parser::input_excerpt(&reference.name)
+                            ),
+                        )
+                    )));
+                }
+            }
+        }
+    }
+    check_declared_rule_targets(
+        raw,
+        proxies,
+        candidate_providers,
+        &ruleset_map,
+        ctx,
+        &sub_rules,
+    )?;
+
+    // A rematch node's `target-sub-rule` names a block by reference only —
+    // warn once here rather than failing (issue #974).
+    if let Some(raw_proxies) = raw.proxies.as_deref() {
+        for node in raw_proxies {
+            if node.get("type").and_then(|v| v.as_str()) != Some("rematch") {
+                continue;
+            }
+            let Some(block) = node.get("target-sub-rule").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !block.is_empty() && !sub_rules.contains_key(block) {
+                let reject_missing = node
+                    .get("reject-missing")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if reject_missing {
+                    warn!(
+                        "rematch '{}': target-sub-rule '{block}' is not a declared \
+                         sub-rules block — flows selecting it will be rejected (reject-missing: true)",
+                        node.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unnamed>")
+                    );
+                } else {
+                    warn!(
+                        "rematch '{}': target-sub-rule '{block}' is not a declared \
+                         sub-rules block — flows selecting it fall back to the main rules",
+                        node.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unnamed>")
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(RulesReloadResult {
+        rules,
+        sub_rules,
+        local_application_rules,
+    })
+}
+
+/// Build a `ParserContext` for a rules-only hot reload using `raw` plus any
+/// cached geo scan lines from `reused_providers`.
+pub fn build_parser_context_for_rules_reload(
+    raw: &raw::RawConfig,
+    reused_providers: &HashMap<String, Arc<rule_provider::RuleProvider>>,
+) -> Result<meow_rules::ParserContext, anyhow::Error> {
+    let effective = profile_modules::effective_config(raw)?;
+    let raw = effective.as_ref();
+    let geo = geodata::parse_geodata(raw)?;
+    let mut lines = collect_geo_scan_lines(raw, &rule_provider::PrefetchedPayloads::default());
+    if let Some(declared) = raw.rule_providers.as_ref() {
+        for (name, provider) in reused_providers {
+            if declared.contains_key(name) {
+                lines.extend(provider.geo_scan_lines_snapshot());
+            }
+        }
+    }
+    let geoip_path = geo.mmdb_path.clone().unwrap_or_else(default_geoip_path);
+    let asn_path = geo.asn_path.clone().unwrap_or_else(default_asn_path);
+    build_parser_context_at_lines(
+        raw,
+        &geoip_path,
+        &asn_path,
+        &meow_rules::geosite::default_geosite_candidates(),
+        geo.geosite_path.as_deref(),
+        &lines,
     )
 }
 
@@ -3037,6 +3357,7 @@ pub fn rebuild_from_raw_with_cache_dir(
         &dns_cell,
         None,
         false,
+        None,
         None,
     )
 }
@@ -5175,6 +5496,9 @@ fn rebuild_from_raw_impl(
     // cannot launder invalid routing policy into a persisted document
     // (issue #1062).
     rule_admission_override: Option<RuleAdmissionOverride>,
+    // Optional live rule-provider snapshot whose unchanged sets can be shared
+    // without re-reading disk caches or re-parsing payloads.
+    reusable_rule_providers: Option<&HashMap<String, Arc<rule_provider::RuleProvider>>>,
 ) -> Result<RebuildResult, anyhow::Error> {
     // `global-ua` gate first: an invalid UA is a Class A rejection for
     // every candidate — validate only; the live process-global is
@@ -5323,180 +5647,212 @@ fn rebuild_from_raw_impl(
         proxy_provider::validate_paths(map, cache_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
+    let geo = geodata::parse_geodata(raw)?;
+    let mut geo_fp = (raw.rule_providers.as_ref().is_some_and(|m| !m.is_empty())
+        && shared_providers.is_none())
+    .then(|| geodata_file_fingerprint(&geo));
+
+    type ReusedRuleProviderEntry = (
+        String,
+        raw::RawRuleProvider,
+        Arc<rule_provider::RuleProvider>,
+        Option<Arc<dyn Proxy>>,
+    );
+    let mut reused_entries: Vec<ReusedRuleProviderEntry> = Vec::new();
+    let mut uncached_providers: HashMap<String, raw::RawRuleProvider> = HashMap::new();
+
+    if let (Some(map), None) = (raw.rule_providers.as_ref(), &shared_providers) {
+        if prefetched_payloads.is_none() {
+            if let Some(live) = reusable_rule_providers {
+                for (name, cfg) in map {
+                    let reusable_hit = live
+                        .get(name)
+                        .filter(|old| {
+                            old.can_reuse_ruleset(
+                                cfg,
+                                cache_dir,
+                                strict,
+                                rule_strict,
+                                geo_fp.as_ref(),
+                            )
+                        })
+                        .and_then(|old| {
+                            rule_provider::effective_download_proxy_for_reuse(
+                                cfg,
+                                download_proxy.as_ref(),
+                                &proxy_lookup,
+                            )
+                            .ok()
+                            .map(|d_proxy| (old, d_proxy))
+                        });
+                    if let Some((old, d_proxy)) = reusable_hit {
+                        reused_entries.push((name.clone(), cfg.clone(), Arc::clone(old), d_proxy));
+                    } else {
+                        uncached_providers.insert(name.clone(), cfg.clone());
+                    }
+                }
+            } else {
+                uncached_providers = map.clone();
+            }
+        } else {
+            uncached_providers = map.clone();
+        }
+    }
+
     // Fetch/read rule-provider payload bytes once — the parser-context build
     // scans them for geo keys (issue #277) and the provider load below parses
     // the same bytes, so nothing is fetched twice. The `Arc` is returned on
     // `RebuildResult` so the same commit's DNS rebuild can share it (issue
     // #543).
-    let payloads: Arc<rule_provider::PrefetchedPayloads> = match prefetched_payloads {
+    let mut payloads: Arc<rule_provider::PrefetchedPayloads> = match prefetched_payloads {
         Some(p) => p,
         // `shared_providers` rebuilds bind the live provider objects — their
         // payloads are never re-parsed, so prefetching would only re-fetch
         // every http provider per geodata tick for bytes nothing reads.
         None if shared_providers.is_some() => Arc::default(),
-        None => Arc::new(match raw.rule_providers.as_ref() {
-            Some(map) if !map.is_empty() => rule_provider::prefetch_payloads(
-                map,
-                cache_dir,
-                download_proxy.as_ref(),
-                &proxy_lookup,
-                Some(candidate_ua),
-            ),
-            _ => rule_provider::PrefetchedPayloads::default(),
-        }),
+        None if uncached_providers.is_empty() => Arc::default(),
+        None => Arc::new(rule_provider::prefetch_payloads(
+            &uncached_providers,
+            cache_dir,
+            download_proxy.as_ref(),
+            &proxy_lookup,
+            Some(candidate_ua),
+        )),
     };
+
+    let mut scan_lines = Vec::new();
+    if shared_ctx.is_none() || (fetch_geodata && shared_ctx.is_none()) {
+        scan_lines = collect_geo_scan_lines(raw, &payloads);
+        for (_, _, old, _) in &reused_entries {
+            scan_lines.extend(old.geo_scan_lines_snapshot());
+        }
+    }
+
+    if shared_ctx.is_none() && fetch_geodata {
+        let missing_before = missing_geodata_downloads(&geo, geo_references(raw, &scan_lines));
+        if !missing_before.is_empty() {
+            ensure_geodata_blocking(
+                raw,
+                &geo,
+                &scan_lines,
+                &proxies,
+                &chained_provider_names(&candidate_providers),
+            );
+            let new_fp = geodata_file_fingerprint(&geo);
+            if geo_fp.as_ref() != Some(&new_fp) {
+                let mut demoted = HashMap::new();
+                let mut kept = Vec::with_capacity(reused_entries.len());
+                for item in reused_entries {
+                    if item.2.can_reuse_ruleset(
+                        &item.1,
+                        cache_dir,
+                        strict,
+                        rule_strict,
+                        Some(&new_fp),
+                    ) {
+                        kept.push(item);
+                    } else {
+                        demoted.insert(item.0.clone(), item.1.clone());
+                    }
+                }
+                reused_entries = kept;
+                geo_fp = Some(new_fp);
+                if !demoted.is_empty() {
+                    let extra = rule_provider::prefetch_payloads(
+                        &demoted,
+                        cache_dir,
+                        download_proxy.as_ref(),
+                        &proxy_lookup,
+                        Some(candidate_ua),
+                    );
+                    let extra_scan = collect_geo_scan_lines(raw, &extra);
+                    scan_lines.extend(extra_scan);
+                    if let Some(merged) = Arc::get_mut(&mut payloads) {
+                        for (name, bytes) in extra.iter() {
+                            merged.insert(name.to_string(), bytes.to_vec());
+                        }
+                    } else {
+                        let mut merged = rule_provider::PrefetchedPayloads::default();
+                        for (name, bytes) in payloads.iter() {
+                            merged.insert(name.to_string(), bytes.to_vec());
+                        }
+                        for (name, bytes) in extra.iter() {
+                            merged.insert(name.to_string(), bytes.to_vec());
+                        }
+                        payloads = Arc::new(merged);
+                    }
+                    uncached_providers.extend(demoted);
+                }
+            }
+        }
+    }
 
     let owned_ctx;
     let ctx = match shared_ctx {
         Some(c) => c,
         None => {
-            let geo = geodata::parse_geodata(raw)?;
-            if fetch_geodata {
-                ensure_geodata_blocking(
-                    raw,
-                    &geo,
-                    &collect_geo_scan_lines(raw, &payloads),
-                    &proxies,
-                    &chained_provider_names(&candidate_providers),
-                );
-            }
-            owned_ctx = build_parser_context_with_geo(raw, &geo, &payloads)?;
+            let geoip_path = geo.mmdb_path.clone().unwrap_or_else(default_geoip_path);
+            let asn_path = geo.asn_path.clone().unwrap_or_else(default_asn_path);
+            owned_ctx = build_parser_context_at_lines(
+                raw,
+                &geoip_path,
+                &asn_path,
+                &meow_rules::geosite::default_geosite_candidates(),
+                geo.geosite_path.as_deref(),
+                &scan_lines,
+            )?;
             &owned_ctx
         }
     };
 
-    let rule_providers = match shared_providers {
+    let mut rule_providers = match shared_providers {
         Some(shared) => shared,
-        None => match raw.rule_providers.as_ref() {
-            Some(map) if !map.is_empty() => rule_provider::load_providers_prefetched_split(
-                map,
-                cache_dir,
-                ctx,
-                download_proxy.as_ref(),
-                &proxy_lookup,
-                &payloads,
-                Some(registry),
-                strict,
-                rule_strict,
-                &mut dropped,
-            )?,
-            _ => HashMap::new(),
+        None => match uncached_providers.is_empty() {
+            false => {
+                let loaded = rule_provider::load_providers_prefetched_split(
+                    &uncached_providers,
+                    cache_dir,
+                    ctx,
+                    download_proxy.as_ref(),
+                    &proxy_lookup,
+                    &payloads,
+                    Some(registry),
+                    strict,
+                    rule_strict,
+                    &mut dropped,
+                )?;
+                for (name, cfg) in &uncached_providers {
+                    if let Some(p) = loaded.get(name) {
+                        p.set_rebuild_reuse_metadata(cfg, rule_strict, geo_fp.clone());
+                    }
+                }
+                loaded
+            }
+            true => HashMap::new(),
         },
     };
-    require_rule_provider_payloads(raw, &rule_providers)?;
-    let ruleset_map = rule_provider::live_ruleset_map(&rule_providers);
-
+    for (name, cfg, old, d_proxy) in reused_entries {
+        rule_providers.insert(
+            name,
+            Arc::new(old.clone_for_rebuild(&cfg, d_proxy.as_ref(), Some(registry), ctx.clone())),
+        );
+    }
     let strict_key_present =
         rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
-    let dead_domain_strict = rule_strict && strict_key_present;
-
-    let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(
-            map,
-            &ruleset_map,
-            ctx,
-            rule_strict,
-            dead_domain_strict,
-        )
-        .map_err(|e| rule_admission_err(&e))?,
-        _ => HashMap::new(),
-    };
-    let strict_key_present =
-        rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
-    let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
-    let rules = rule_parser::parse_profile_rules(
-        raw,
-        &ruleset_map,
-        ctx,
-        &sub_rules,
-        rule_strict,
-        dead_domain_strict,
-        &subscription_lenient_items,
-        |name| proxies.contains_key(name),
-    )
-    .map_err(|e| rule_admission_err(&e))?;
-
-    let mut local_application_rules = rule_parser::parse_rules(
-        raw.local_application_rules.as_deref().unwrap_or_default(),
-        &meow_rules::ParserContext::empty(),
-        true,
-    )
-    .map_err(|error| rule_admission_err(&anyhow::anyhow!("local-application-rules: {error}")))?;
-    if global_auto_created {
-        // A synthetic GLOBAL cannot stand in for a declared application target.
-        local_application_rules.retain(|rule| rule.adapter() != "GLOBAL");
-    }
-
-    // Validate: any `SUB-RULE` reference in top-level rules must point at a
-    // defined block — plain, conditional or fallback form alike (issue
-    // #974). `parse_rules_full` warns on unknown blocks; promote
-    // undefined-block to a hard error here (Class A per ADR-0002). Only a
-    // well-formed reference head counts: a malformed one fails at the
-    // parse stage, so skipping it here leaves exactly one error channel.
-    if let Some(raw_rules) = raw.rules.as_deref() {
-        for (index, line) in raw_rules.iter().enumerate() {
-            if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
-                if !sub_rules.contains_key(&reference.name) {
-                    return Err(rule_admission_err(&anyhow::anyhow!(
-                        rule_parser::rule_item_error(
-                            "rules",
-                            index,
-                            line.trim(),
-                            &format!(
-                                "SUB-RULE,{} references undefined sub-rule block",
-                                rule_parser::input_excerpt(&reference.name)
-                            ),
-                        )
-                    )));
-                }
-            }
-        }
-    }
-    check_declared_rule_targets(
+    let RulesReloadResult {
+        rules,
+        sub_rules,
+        local_application_rules,
+    } = parse_all_rules_section(
         raw,
         &proxies,
         &candidate_providers,
-        &ruleset_map,
+        &rule_providers,
         ctx,
-        &sub_rules,
+        global_auto_created,
+        rule_strict,
+        strict_key_present,
     )?;
-
-    // A rematch node's `target-sub-rule` names a block by reference only —
-    // like `SUB-RULE` references, a miss falls back to the main rule list
-    // at match time, so warn once here rather than failing (issue #974).
-    if let Some(raw_proxies) = raw.proxies.as_deref() {
-        for node in raw_proxies {
-            if node.get("type").and_then(|v| v.as_str()) != Some("rematch") {
-                continue;
-            }
-            let Some(block) = node.get("target-sub-rule").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !block.is_empty() && !sub_rules.contains_key(block) {
-                let reject_missing = node
-                    .get("reject-missing")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                if reject_missing {
-                    warn!(
-                        "rematch '{}': target-sub-rule '{block}' is not a declared \
-                         sub-rules block — flows selecting it will be rejected (reject-missing: true)",
-                        node.get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("<unnamed>")
-                    );
-                } else {
-                    warn!(
-                        "rematch '{}': target-sub-rule '{block}' is not a declared \
-                         sub-rules block — flows selecting it fall back to the main rules",
-                        node.get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("<unnamed>")
-                    );
-                }
-            }
-        }
-    }
 
     // `listeners[].proxy` forced targets resolve against this same map —
     // validating here makes `-t`, startup and every rebuild-driven
@@ -5628,6 +5984,7 @@ async fn rebuild_from_raw_impl_async(
             &provider_dns_cell,
             None,
             false,
+            None,
             None,
         )
     })
@@ -6267,7 +6624,18 @@ fn configured_mode(raw: &raw::RawConfig) -> TunnelMode {
 /// their fetches run before any proxy layer exists, and their `proxy:`
 /// field resolves later against the published `provider_dialer_registry`
 /// at fetch time (issue #625) — not through this prefetch layer.
-fn prefetch_proxy_layer_needed(raw: &raw::RawConfig, geo: &GeoDataConfig) -> bool {
+/// Wait: check `http_provider_needs_download` rather than forcing the
+/// duplicate proxy layer for cached http or local file providers; `proxy:`
+/// names still trigger a build when an uncached http download or missing
+/// geodata download actually exists.
+fn prefetch_proxy_layer_needed(
+    raw: &raw::RawConfig,
+    geo: &GeoDataConfig,
+    cache_dir: Option<&Path>,
+) -> bool {
+    if is_offline_validate() {
+        return false;
+    }
     // Neither `proxies:` nor `proxy-groups:` → the layer can never
     // exist; skip the spawn_blocking hop to a deterministic `Ok(None)`.
     // Groups without `proxies:` still count — a provider-fed group can
@@ -6277,10 +6645,10 @@ fn prefetch_proxy_layer_needed(raw: &raw::RawConfig, geo: &GeoDataConfig) -> boo
     {
         return false;
     }
-    let has_fetchable_provider = raw
-        .rule_providers
-        .as_ref()
-        .is_some_and(|m| m.values().any(|c| c.provider_type != "inline"));
+    let has_fetchable_provider = raw.rule_providers.as_ref().is_some_and(|m| {
+        m.iter()
+            .any(|(name, cfg)| rule_provider::http_provider_needs_download(name, cfg, cache_dir))
+    });
     if has_fetchable_provider {
         return true;
     }
@@ -6439,6 +6807,77 @@ fn build_parser_context_with_geo(
 /// builds a `ParserContext` carrying the readers. Fail-fast — the error names
 /// the offending rule and the path tried — when the scan matches but the load
 /// fails.
+const GEO_INDEX_CACHE_CAP: usize = 4;
+
+struct BoundedGeoCache<K, V> {
+    entries: parking_lot::Mutex<Vec<(K, Arc<V>)>>,
+}
+
+impl<K: Eq, V> BoundedGeoCache<K, V> {
+    const fn new() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<Arc<V>> {
+        self.entries
+            .lock()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    fn insert(&self, key: K, value: Arc<V>) {
+        let mut guard = self.entries.lock();
+        if let Some((_, existing)) = guard.iter_mut().find(|(k, _)| *k == key) {
+            *existing = value;
+            return;
+        }
+        if guard.len() >= GEO_INDEX_CACHE_CAP {
+            guard.remove(0);
+        }
+        guard.push((key, value));
+    }
+}
+
+type GeoStrCacheKey = (PathBuf, rule_provider::FileStamp, Vec<String>);
+type GeoAsnCacheKey = (PathBuf, rule_provider::FileStamp, Vec<u32>);
+
+static GEOIP_INDEX_CACHE: BoundedGeoCache<GeoStrCacheKey, meow_rules::country_index::CountryIndex> =
+    BoundedGeoCache::new();
+static ASN_INDEX_CACHE: BoundedGeoCache<GeoAsnCacheKey, meow_rules::asn_index::AsnIndex> =
+    BoundedGeoCache::new();
+static GEOSITE_DB_CACHE: BoundedGeoCache<GeoStrCacheKey, meow_rules::geosite::GeositeDB> =
+    BoundedGeoCache::new();
+
+fn resolve_existing_geosite_path(
+    explicit: Option<&Path>,
+    candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.exists().then(|| p.to_path_buf());
+    }
+    candidates.iter().find(|p| p.exists()).cloned()
+}
+
+fn geodata_file_fingerprint(geo: &GeoDataConfig) -> rule_provider::GeoDataFileFingerprint {
+    let geoip_path = geo.mmdb_path.clone().unwrap_or_else(default_geoip_path);
+    let asn_path = geo.asn_path.clone().unwrap_or_else(default_asn_path);
+    let geosite_path = resolve_existing_geosite_path(
+        geo.geosite_path.as_deref(),
+        &meow_rules::geosite::default_geosite_candidates(),
+    );
+    rule_provider::GeoDataFileFingerprint {
+        geoip: Some((geoip_path.clone(), rule_provider::file_stamp(&geoip_path))),
+        asn: Some((asn_path.clone(), rule_provider::file_stamp(&asn_path))),
+        geosite: geosite_path.map(|p| {
+            let stamp = rule_provider::file_stamp(&p);
+            (p, stamp)
+        }),
+    }
+}
+
 fn build_parser_context_at(
     raw: &raw::RawConfig,
     geoip_path: &Path,
@@ -6451,45 +6890,132 @@ fn build_parser_context_at(
     // blocks, and rule-provider payloads — so a GEOIP/IP-ASN/GEOSITE key used
     // only outside `rules:` still gets binned into the indexes (issue #277).
     let lines = collect_geo_scan_lines(raw, provider_payloads);
+    build_parser_context_at_lines(
+        raw,
+        geoip_path,
+        asn_path,
+        geosite_candidates,
+        geosite_explicit,
+        &lines,
+    )
+}
 
-    let geoip_trigger = lines.iter().find(|l| line_references_geoip(l));
-    let geoip = match geoip_trigger {
-        Some(_) if is_offline_validate() && !geoip_path.exists() => {
-            Some(Arc::new(meow_rules::country_index::CountryIndex::default()))
-        }
+fn build_parser_context_at_lines(
+    raw: &raw::RawConfig,
+    geoip_path: &Path,
+    asn_path: &Path,
+    geosite_candidates: &[PathBuf],
+    geosite_explicit: Option<&Path>,
+    lines: &[String],
+) -> Result<meow_rules::ParserContext, anyhow::Error> {
+    let geoip_plan = match lines.iter().find(|l| line_references_geoip(l)) {
+        Some(_) if is_offline_validate() && !geoip_path.exists() => (
+            Some(Arc::new(meow_rules::country_index::CountryIndex::default())),
+            None,
+        ),
         Some(trigger) => {
-            let reader = load_mmdb_mmap(geoip_path, "GeoIP", trigger)?;
-            let allowed = collect_geoip_countries(&lines);
-            let index = meow_rules::country_index::CountryIndex::build(&reader, &allowed)
-                .map_err(|e| anyhow::anyhow!("failed to build GeoIP country index: {e}"))?;
-            // reader is mmap-backed — pages are returned to the OS on drop.
-            drop(reader);
-            Some(Arc::new(index))
+            let allowed = collect_geoip_countries(lines);
+            let mut sorted_allowed: Vec<String> = allowed.iter().cloned().collect();
+            sorted_allowed.sort();
+            let stamp = rule_provider::file_stamp(geoip_path);
+            let cached = stamp.and_then(|s| {
+                GEOIP_INDEX_CACHE.get(&(geoip_path.to_path_buf(), s, sorted_allowed.clone()))
+            });
+            match cached {
+                Some(hit) => (Some(hit), None),
+                None => (None, Some((trigger, allowed, sorted_allowed, stamp))),
+            }
         }
-        None => None,
+        None => (None, None),
     };
 
-    let asn_trigger = lines.iter().find(|l| line_references_asn(l));
-    let asn = match asn_trigger {
-        Some(_) if is_offline_validate() && !asn_path.exists() => {
-            Some(Arc::new(meow_rules::asn_index::AsnIndex::default()))
-        }
+    let asn_plan = match lines.iter().find(|l| line_references_asn(l)) {
+        Some(_) if is_offline_validate() && !asn_path.exists() => (
+            Some(Arc::new(meow_rules::asn_index::AsnIndex::default())),
+            None,
+        ),
         Some(trigger) => {
-            let reader = load_mmdb_mmap(asn_path, "GeoLite2-ASN", trigger)?;
-            let allowed = collect_asn_numbers(&lines);
-            let index = meow_rules::asn_index::AsnIndex::build(&reader, &allowed)
-                .map_err(|e| anyhow::anyhow!("failed to build ASN index: {e}"))?;
-            drop(reader);
-            Some(Arc::new(index))
+            let allowed = collect_asn_numbers(lines);
+            let mut sorted_allowed: Vec<u32> = allowed.iter().copied().collect();
+            sorted_allowed.sort_unstable();
+            let stamp = rule_provider::file_stamp(asn_path);
+            let cached = stamp.and_then(|s| {
+                ASN_INDEX_CACHE.get(&(asn_path.to_path_buf(), s, sorted_allowed.clone()))
+            });
+            match cached {
+                Some(hit) => (Some(hit), None),
+                None => (None, Some((trigger, allowed, sorted_allowed, stamp))),
+            }
         }
-        None => None,
+        None => (None, None),
     };
 
     let geosite_trigger =
         lines.iter().any(|l| line_references_geosite(l)) || dns_policy_uses_geosite(raw);
-    let geosite = if geosite_trigger {
-        let mut allowed = collect_geosite_categories(&lines);
+    let geosite_plan = if geosite_trigger {
+        let mut allowed = collect_geosite_categories(lines);
         allowed.extend(collect_dns_policy_geosite_categories(raw));
+        let mut sorted_allowed: Vec<String> = allowed.iter().cloned().collect();
+        sorted_allowed.sort();
+        let resolved_path = resolve_existing_geosite_path(geosite_explicit, geosite_candidates);
+        let stamp = resolved_path.as_deref().and_then(rule_provider::file_stamp);
+        let cached = resolved_path
+            .as_ref()
+            .zip(stamp)
+            .and_then(|(path, s)| GEOSITE_DB_CACHE.get(&(path.clone(), s, sorted_allowed.clone())));
+        match cached {
+            Some(hit) => (Some(hit), None),
+            None => (None, Some((allowed, sorted_allowed, resolved_path, stamp))),
+        }
+    } else {
+        (None, None)
+    };
+
+    let (mut geoip, geoip_miss) = geoip_plan;
+    let (mut asn, asn_miss) = asn_plan;
+    let (mut geosite, geosite_miss) = geosite_plan;
+
+    let build_geoip = |trigger: &str,
+                       allowed: &std::collections::HashSet<String>,
+                       sorted_allowed: Vec<String>,
+                       stamp: Option<rule_provider::FileStamp>|
+     -> Result<Arc<meow_rules::country_index::CountryIndex>, anyhow::Error> {
+        let reader = load_mmdb_mmap(geoip_path, "GeoIP", trigger)?;
+        let index = meow_rules::country_index::CountryIndex::build(&reader, allowed)
+            .map_err(|e| anyhow::anyhow!("failed to build GeoIP country index: {e}"))?;
+        // reader is mmap-backed — pages are returned to the OS on drop.
+        drop(reader);
+        let arc = Arc::new(index);
+        if let Some(s) = stamp {
+            GEOIP_INDEX_CACHE.insert(
+                (geoip_path.to_path_buf(), s, sorted_allowed),
+                Arc::clone(&arc),
+            );
+        }
+        Ok(arc)
+    };
+    let build_asn = |trigger: &str,
+                     allowed: &std::collections::HashSet<u32>,
+                     sorted_allowed: Vec<u32>,
+                     stamp: Option<rule_provider::FileStamp>|
+     -> Result<Arc<meow_rules::asn_index::AsnIndex>, anyhow::Error> {
+        let reader = load_mmdb_mmap(asn_path, "GeoLite2-ASN", trigger)?;
+        let index = meow_rules::asn_index::AsnIndex::build(&reader, allowed)
+            .map_err(|e| anyhow::anyhow!("failed to build ASN index: {e}"))?;
+        drop(reader);
+        let arc = Arc::new(index);
+        if let Some(s) = stamp {
+            ASN_INDEX_CACHE.insert(
+                (asn_path.to_path_buf(), s, sorted_allowed),
+                Arc::clone(&arc),
+            );
+        }
+        Ok(arc)
+    };
+    let build_geosite = |allowed: &std::collections::HashSet<String>,
+                         sorted_allowed: Vec<String>,
+                         resolved_path: Option<PathBuf>,
+                         stamp: Option<rule_provider::FileStamp>| {
         info!(
             "Loading geosite database for {} referenced categories",
             allowed.len()
@@ -6497,15 +7023,81 @@ fn build_parser_context_at(
         let loaded = meow_rules::geosite::discover_and_load_at(
             geosite_explicit,
             geosite_candidates,
-            Some(&allowed),
+            Some(allowed),
         );
-        if loaded.is_some() {
+        if let Some(ref db) = loaded {
             info!("Loaded geosite database");
+            if let Some((path, s)) = resolved_path.zip(stamp) {
+                GEOSITE_DB_CACHE.insert((path, s, sorted_allowed), Arc::clone(db));
+            }
         }
         loaded
-    } else {
-        None
     };
+
+    let miss_count = usize::from(geoip_miss.is_some())
+        + usize::from(asn_miss.is_some())
+        + usize::from(geosite_miss.is_some());
+    if miss_count >= 2 {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let (geoip_res, asn_res, geosite_res) = std::thread::scope(|s| {
+            let g_handle = geoip_miss.map(|(trigger, allowed, sorted, stamp)| {
+                let d = dispatch.clone();
+                s.spawn(move || {
+                    tracing::dispatcher::with_default(&d, || {
+                        build_geoip(trigger, &allowed, sorted, stamp)
+                    })
+                })
+            });
+            let a_handle = asn_miss.map(|(trigger, allowed, sorted, stamp)| {
+                let d = dispatch.clone();
+                s.spawn(move || {
+                    tracing::dispatcher::with_default(&d, || {
+                        build_asn(trigger, &allowed, sorted, stamp)
+                    })
+                })
+            });
+            let s_handle = geosite_miss.map(|(allowed, sorted, path, stamp)| {
+                let d = dispatch.clone();
+                s.spawn(move || {
+                    tracing::dispatcher::with_default(&d, || {
+                        build_geosite(&allowed, sorted, path, stamp)
+                    })
+                })
+            });
+            let g = g_handle.map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("GeoIP index thread panicked"))?
+            });
+            let a = a_handle.map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("ASN index thread panicked"))?
+            });
+            let gs = s_handle.map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("geosite loader thread panicked"))
+            });
+            (g, a, gs)
+        });
+        if let Some(g) = geoip_res {
+            geoip = Some(g?);
+        }
+        if let Some(a) = asn_res {
+            asn = Some(a?);
+        }
+        if let Some(gs) = geosite_res {
+            geosite = gs?;
+        }
+    } else {
+        if let Some((trigger, allowed, sorted, stamp)) = geoip_miss {
+            geoip = Some(build_geoip(trigger, &allowed, sorted, stamp)?);
+        }
+        if let Some((trigger, allowed, sorted, stamp)) = asn_miss {
+            asn = Some(build_asn(trigger, &allowed, sorted, stamp)?);
+        }
+        if let Some((allowed, sorted, path, stamp)) = geosite_miss {
+            geosite = build_geosite(&allowed, sorted, path, stamp);
+        }
+    }
 
     Ok(meow_rules::ParserContext {
         geoip,
@@ -6817,6 +7409,10 @@ fn line_references_geosite(line: &str) -> bool {
             .conds
             .iter()
             .any(|c| c.leaves().iter().any(|l| l.ty == "GEOSITE"))
+}
+
+pub(crate) fn line_references_any_geo(line: &str) -> bool {
+    line_references_geoip(line) || line_references_geosite(line) || line_references_asn(line)
 }
 
 /// True iff `line` references the GeoLite2-ASN database anywhere — `IP-ASN,`
@@ -10929,7 +11525,7 @@ async fn build_config_inner(
     // can ride a proxy (rule-provider prefetch + geodata download). Built
     // only when at least one of them could need it — a full layer costs an
     // adapter construction per `proxies:` entry (issue #533).
-    let prefetch_proxies = if prefetch_proxy_layer_needed(&raw, &geodata) {
+    let prefetch_proxies = if prefetch_proxy_layer_needed(&raw, &geodata, cache_dir) {
         prefetch_proxy_layer_async(
             &raw,
             &proxy_providers,

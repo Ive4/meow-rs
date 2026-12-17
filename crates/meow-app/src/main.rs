@@ -443,6 +443,7 @@ fn run_application(
 ) -> Result<()> {
     if args.managed_desktop {
         meow_config::enable_managed_desktop();
+        meow_config::set_provider_fetch_deadline(Some(std::time::Duration::from_secs(3)));
     }
     let logging = init_logging(log_target)?;
     let log_tx = logging.tx.clone();

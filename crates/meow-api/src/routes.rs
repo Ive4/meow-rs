@@ -703,6 +703,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(get_configs).put(put_configs).patch(update_configs),
         )
         .route("/configs/geo", post(update_geodata))
+        .route("/configs/validate", post(validate_config_candidate))
         .route("/configs/modules/preview", post(preview_profile_modules))
         .route("/metrics", get(get_metrics))
         .route(
@@ -2876,6 +2877,7 @@ async fn apply_raw_to_tunnel(
         .iter()
         .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
         .collect();
+    let reusable_rule_providers = state.rule_providers.read().clone();
     // Same provider-cache directory the daemon loaded its startup config
     // with — this is a trusted rebuild of the daemon's own running config,
     // not an untrusted candidate, so relative rule-provider paths must keep
@@ -2898,6 +2900,7 @@ async fn apply_raw_to_tunnel(
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
         None,
+        reusable_rule_providers,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -3731,12 +3734,28 @@ pub async fn reconcile_dns_config(
                         .unwrap_or(true)
             })
         };
-        // The MMDB can change at the same path without changing raw DNS inputs.
+        // When both sides capture GeoIP, skip the DNS rebuild only if the
+        // MMDB path and file stamp match the live resolver's snapshot.
+        let geoip_unchanged = match (captures_geoip(&old), captures_geoip(&next)) {
+            (false, false) => true,
+            (true, true) => {
+                let expected_path = meow_config::geodata::parse_geodata(&next)
+                    .ok()
+                    .and_then(|geo| geo.mmdb_path)
+                    .unwrap_or_else(meow_config::default_geoip_path);
+                let current_stamp =
+                    meow_config::rule_provider::file_stamp(&expected_path).map(|s| s.as_tuple());
+                prior_resolver
+                    .as_deref()
+                    .and_then(meow_dns::Resolver::geoip_mmdb_stamp)
+                    .is_some_and(|(p, s)| *p == expected_path && *s == current_stamp)
+            }
+            _ => false,
+        };
         resolved_dns_inputs_equal(&old, &next)
             && !dns_uses_runtime_refs(&old)
             && !dns_uses_runtime_refs(&next)
-            && !captures_geoip(&old)
-            && !captures_geoip(&next)
+            && geoip_unchanged
     };
     if unchanged {
         return Ok(None);
@@ -4017,6 +4036,7 @@ async fn rebuild_from_raw_runtime_async(
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
     rule_admission_override: Option<meow_config::RuleAdmissionOverride>,
+    reusable_rule_providers: HashMap<String, Arc<RuleProvider>>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
     // the built-map `ntp.dialer-proxy` rejection — a verdict the forced
@@ -4028,7 +4048,7 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meow_config::rebuild_from_raw_runtime_with_rule_strict(
+            meow_config::rebuild_from_raw_runtime_with_reuse(
                 &raw,
                 Some(&resolver_slot),
                 &providers,
@@ -4037,6 +4057,7 @@ async fn rebuild_from_raw_runtime_async(
                 &selection,
                 &provider_dns_cell,
                 rule_admission_override,
+                Some(&reusable_rule_providers),
             )
         })
     })

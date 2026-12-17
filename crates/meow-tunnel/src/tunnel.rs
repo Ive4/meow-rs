@@ -2533,6 +2533,31 @@ impl Tunnel {
         *self.inner.mode.read()
     }
 
+    /// Replace only `local-application-rules` without cancelling tracked TCP
+    /// flows or flushing UDP sessions.
+    pub fn update_local_application_rules(&self, local_application_rules: Vec<Box<dyn Rule>>) {
+        let compiled = (!local_application_rules.is_empty()).then(|| {
+            Arc::new(SubRuleRoute {
+                compiled: CompiledRuleSet::build(&local_application_rules),
+                rules: Arc::new(local_application_rules),
+            })
+        });
+        let old = {
+            let mut route = self.inner.route.write();
+            let active = compiled.is_some();
+            let new_route = RouteTable {
+                local_application_rules: compiled,
+                ..route.inherit()
+            };
+            self.inner
+                .local_application_rules_active
+                .store(active, Ordering::Release);
+            std::mem::replace(&mut *route, Arc::new(new_route))
+        };
+        drop(old);
+        info!("Local application rules updated");
+    }
+
     pub fn update_rules(&self, rules: Vec<Box<dyn Rule>>) {
         self.update_rules_inner(rules, None, None);
     }
@@ -2795,6 +2820,49 @@ impl Tunnel {
             dialer_registry,
             Vec::new(),
         )
+    }
+
+    /// Reload `rules`, `sub-rules`, `local-application-rules`, and `mode`
+    /// while preserving existing proxies and dialer registries. Cancels tracked
+    /// TCP flows and closes UDP sessions so active flows re-evaluate updated rules.
+    pub fn reload_rules_with_local_applications(
+        &self,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        mode: Option<TunnelMode>,
+        local_application_rules: Vec<Box<dyn Rule>>,
+    ) -> usize {
+        let prior = self.route_snapshot();
+        let dns_leaves: std::collections::HashSet<SmolStr> = prior
+            .proxies
+            .iter()
+            .filter(|(_, adapter)| adapter.adapter_type() == meow_common::AdapterType::Dns)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let rule_stats =
+            crate::rule_stats::RuleStats::carried(&prior.rules, &prior.rule_stats, &rules);
+        let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
+        let sub_rules = compile_sub_rule_routes(sub_rules);
+        let local_application_rules = (!local_application_rules.is_empty()).then(|| {
+            Arc::new(SubRuleRoute {
+                compiled: CompiledRuleSet::build(&local_application_rules),
+                rules: Arc::new(local_application_rules),
+            })
+        });
+        let route = Arc::new(RouteTable {
+            rule_stats: Arc::new(rule_stats),
+            rules: Arc::new(rules),
+            compiled_rules: Arc::new(compiled_rules),
+            local_application_rules,
+            sub_rules: Arc::new(sub_rules),
+            ..prior.inherit()
+        });
+        drop(prior);
+        let (old, closed) = self.install_routing(route, Some(&dns_leaves), mode);
+        drop(old);
+        self.close_all_udp_sessions();
+        info!("Rules configuration reloaded");
+        closed
     }
 
     /// Cold-reload the complete routing snapshot, including the local application table.
@@ -7300,5 +7368,70 @@ rules:
                 .pre_handle_metadata_with_provenance(&mut md_unmapped),
             PreHandleOutcome::Drop
         );
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    #[tokio::test]
+    async fn partial_rule_updates_preserve_proxies_and_update_local_application_rules() {
+        let tunnel = test_tunnel();
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        let config = meow_config::load_config_from_str("rules:\n  - MATCH,DIRECT\n")
+            .await
+            .unwrap();
+        tunnel.reload_routing_with_local_applications(
+            config.proxies,
+            config.rules,
+            config.sub_rules,
+            None,
+            config.dialer_registry,
+            config.local_application_rules,
+        );
+        assert!(!tunnel.inner().local_application_lookup_enabled());
+
+        let app_cfg = meow_config::load_config_from_str(
+            "local-application-rules:\n  - 'AND,((IN-TYPE,TUN),(PROCESS-PATH-REGEX,(?-i:\\A/usr/bin/stub\\-owner\\z))),REJECT'\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .await
+        .unwrap();
+        tunnel.update_local_application_rules(app_cfg.local_application_rules);
+        assert!(tunnel.inner().local_application_lookup_enabled());
+        let mut flow = flow_meta();
+        let target = resolve_managed_tun_fixture(&tunnel, &mut flow).await;
+        assert_eq!(target.adapter.name(), "REJECT");
+
+        let rules_cfg = meow_config::load_config_from_str(
+            "rules:\n  - DOMAIN,blocked.test,REJECT\n  - MATCH,DIRECT\n",
+        )
+        .await
+        .unwrap();
+        tunnel.reload_rules_with_local_applications(
+            rules_cfg.rules,
+            rules_cfg.sub_rules,
+            Some(TunnelMode::Rule),
+            Vec::new(),
+        );
+        assert!(!tunnel.inner().local_application_lookup_enabled());
+        let mut domain_flow = Metadata {
+            host: "blocked.test".into(),
+            ..Default::default()
+        };
+        let resolved = tunnel.inner().resolve_proxy(&domain_flow).await.unwrap();
+        assert_eq!(resolved.adapter.name(), "REJECT");
+        let mut fallback_flow = Metadata {
+            host: "allowed.test".into(),
+            ..Default::default()
+        };
+        let allowed = tunnel.inner().resolve_proxy(&fallback_flow).await.unwrap();
+        assert_eq!(allowed.adapter.name(), "DIRECT");
+        let _ = &mut domain_flow;
+        let _ = &mut fallback_flow;
     }
 }
