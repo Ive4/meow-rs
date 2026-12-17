@@ -949,10 +949,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{
-        canonical_endpoint, owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo,
-        SocketAddr,
-    };
+    use super::{owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo, SocketAddr};
     use libproc::libproc::bsd_info::BSDInfo;
     use libproc::libproc::file_info::{pidfdinfo, ListFDs, ProcFDType};
     use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind};

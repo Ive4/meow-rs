@@ -102,7 +102,7 @@ impl ProxyProviderRefreshSupervisor {
         let wanted: HashMap<String, u64> = raws
             .into_iter()
             .flatten()
-            .filter(|(name, _)| registry.contains_key(*name))
+            .filter(|(name, raw)| raw.provider_type != "inline" && registry.contains_key(*name))
             .filter_map(|(name, raw)| {
                 let interval = raw.interval.unwrap_or(0);
                 if interval == 0 {

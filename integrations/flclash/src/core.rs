@@ -604,16 +604,19 @@ impl Core {
                 });
             }
         };
-        let result = match std::panic::AssertUnwindSafe(self.dispatch(&call, sequence, h1_stop))
-            .catch_unwind()
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(MethodError::new(
-                "internal_error",
-                format!("Internal panic in {}", call.method),
-            )),
-        };
+        // Box `dispatch` so repeated `Core::invoke` awaits in debug builds do
+        // not stack multiple full-engine futures onto a 2 MiB thread stack.
+        let result =
+            match std::panic::AssertUnwindSafe(Box::pin(self.dispatch(&call, sequence, h1_stop)))
+                .catch_unwind()
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(MethodError::new(
+                    "internal_error",
+                    format!("Internal panic in {}", call.method),
+                )),
+            };
         let (result, error) = match result {
             Ok(value) => (value, None),
             Err(error)

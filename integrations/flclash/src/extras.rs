@@ -179,7 +179,6 @@ pub fn validate(document: &Value) -> protocol::Result<()> {
     let raw = meow_config::parse_raw_yaml(
         &serde_saphyr::to_string(&effective).map_err(anyhow::Error::from)?,
     )?;
-    let schema = serde_json::to_value(raw::RawConfig::default()).map_err(anyhow::Error::from)?;
     let mut unsupported_options = UnsupportedOptions::default();
     for (key, value) in document.as_object().unwrap() {
         let wrapper_owned = matches!(
@@ -192,7 +191,7 @@ pub fn validate(document: &Value) -> protocol::Result<()> {
                 | "ntp"
                 | "geodata-mode"
         );
-        if (schema.get(key).is_some() && !wrapper_owned)
+        if (raw::RawConfig::FIELD_NAMES.contains(&key.as_str()) && !wrapper_owned)
             || key.starts_with("x-")
             || key.ends_with("-anchor")
             || inert(value)
@@ -222,10 +221,8 @@ pub fn validate(document: &Value) -> protocol::Result<()> {
         }
     }
     if let Some(dns) = document["dns"].as_object() {
-        let empty: raw::RawDns = serde_json::from_value(json!({})).map_err(anyhow::Error::from)?;
-        let supported = serde_json::to_value(empty).map_err(anyhow::Error::from)?;
         for (key, value) in dns {
-            if (supported.get(key).is_some() && key != "respect-rules")
+            if (raw::RawDns::FIELD_NAMES.contains(&key.as_str()) && key != "respect-rules")
                 || crate::direct_dns::supported_field(key)
                 || inert(value)
             {
@@ -255,9 +252,8 @@ pub fn validate(document: &Value) -> protocol::Result<()> {
     }
     if let Some(tun) = document["tun"].as_object() {
         crate::tun_routes::validate(document)?;
-        let schema = serde_json::to_value(raw::RawTun::default()).map_err(anyhow::Error::from)?;
         for (key, value) in tun {
-            if schema.get(key).is_none()
+            if !raw::RawTun::FIELD_NAMES.contains(&key.as_str())
                 && !inert(value)
                 && !crate::legacy_defaults::accepts(document, &format!("tun.{key}"), value)
             {

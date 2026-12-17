@@ -71,6 +71,8 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `proxies:` — ShadowsocksR | ✓ | Legacy stream ciphers, SSR protocol and obfs options, and TCP/UDP relay via the `ssr` feature in the `full` build. |
 | `proxies:` — AnyTLS | ✓ | TCP + UDP (udp-over-tcp v2, opt in with `udp: true`). In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. |
 | `proxies:` — WireGuard | ✓ | Userspace WG client (vendored boringtun + smoltcp): standard WG + Cloudflare WARP `reserved`. In the `full` bundle, and therefore in the release binaries; excluded from `minimal`. Phase-1: `dns` is ignored and `amnezia-wg-option` is a hard error; `dialer-proxy` is supported (UDP-capable fronts only — a TCP-only front fails the bind at dial time) — see [wireguard.md](wireguard.md). |
+| `proxies:` — MASQUE | ✓ | Cloudflare WARP `type: masque` outbound (HTTP/3 `cf-connect-ip`, QUIC DATAGRAM over smoltcp, P-256 client key + server SPKI pin, TCP + optional UDP). In `full`, excluded from `minimal` — see [masque.md](masque.md). |
+| `proxies:` — TrustTunnel | ~ | Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`, `quic: true`) client outbound; excluded from `full` and `minimal` by default — see [specs/proxy-trusttunnel.md](specs/proxy-trusttunnel.md). |
 | `proxies:` — TUIC | Partial | TCP and UDP with TUIC v4 and v5 via the `tuic` feature in the `full` build. See the [outbound guide](../website/guide/proxies.md#tuic--tuic). |
 | `proxies:` — SSH | Partial | TCP forwarding with password or private-key authentication via the `ssh` feature in the `full` build. Supports pinned OpenSSH host keys and algorithm selection. See the [outbound guide](../website/guide/proxies.md#ssh--ssh). |
 | `proxies:` — Mieru | Partial | TCP and UDP carrier support via the `mieru` feature in the `full` build. Supports proxied TCP and opt-in proxied UDP, port ranges, multiplexing, and both handshake modes. See the [outbound guide](../website/guide/proxies.md#mieru--mieru). |
@@ -114,7 +116,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `routing-mark` | ✓ | Linux only. `SO_MARK` on every outbound socket; the deployer's rules exempt meow's own traffic. |
 | `global-client-fingerprint` | ✓ | Default uTLS ClientHello profile (`chrome`/`firefox`/`safari`/`ios`/`android`/`edge`/`random`, etc.) for `proxies:`/`proxy-providers:` nodes omitting `client-fingerprint`. Node value wins, an omitted or `""` value inherits the global, and an explicit `none` opts out (under VLESS+REALITY the literal `none` passes through to the warn-and-Chrome fallback, as upstream), an unsupported name warns and degrades to backend defaults. Baked at parse — changes ride a full config load, not a `PATCH`. Unversioned `chrome`, `firefox`, `safari`, `ios` and `edge` offer `X25519MLKEM768` ahead of the classical groups; `chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical group lists. `android` stays classical. shadow-tls v2 removes the hybrid group after shaping. |
 | `global-ua` | ✓ | `User-Agent` override on internal HTTP fetches (providers, subscriptions, geodata, external-ui) and latency probes; `""`/unset = `clash.meta/<version>`. A request-supplied `User-Agent` still wins; values with CR/LF/NUL/control bytes are rejected at admission. `PATCH /configs` applies it live. |
-| `proxy-providers:` | ✓ | http/file sources, provider filters, health checks, and group `use:`. |
+| `proxy-providers:` | ✓ | `http`, `file`, and `inline` sources, provider filters, health checks, and group `use:`. |
 | `geodata:` | ✓ | Path overrides, auto-update, interval, and download URL overrides. |
 | `geo-auto-update`, `geo-update-interval` (flat) | ✓ | Aliases of `geodata.auto-update` / `geodata.auto-update-interval`; the nested keys win when both are set. The schedule is a startup snapshot — a committed `PUT /configs` change warns that a restart applies it. `geodata-mode`, `geodata-loader`, `geosite-matcher` are accepted and warned on (unsupported selectors), even under `strict: true`. |
 | `find-process-mode` | ✓ | `always` looks up every eligible new inbound flow's owner before mode dispatch (and shows it in `/connections`); `strict` (the default) runs the lookup once, only when the first reached rule predicate needs it; `off` never looks up — process rules still evaluate whatever identity the inbound supplied. `PATCH /configs` flips it live; `GET` reports the running mode. |
@@ -475,8 +477,11 @@ proxies:
 
 ### SOCKS5 outbound
 
-Supported. SOCKS5 TCP tunnel (CMD `0x01` CONNECT) with optional username/password
-auth. Optional TLS-over-SOCKS5.
+Supported. SOCKS5 TCP tunnel (CMD `0x01` CONNECT) and UDP relay (CMD `0x03`
+UDP ASSOCIATE when `udp: true`) with optional username/password auth and
+optional TLS-over-SOCKS5. Under `dialer-proxy`, UDP ASSOCIATE datagrams ride
+the front proxy's own UDP association (a UDP-less front fails closed at dial
+time).
 
 ```yaml
 proxies:
@@ -488,14 +493,13 @@ proxies:
     password: hunter2
     tls: false                  # SOCKS5-over-TLS (uncommon)
     skip-cert-verify: false
-    udp: false                  # accepted and ignored in M1; warn-once
+    udp: true                   # enables UDP ASSOCIATE (default false)
 ```
 
 **Divergences from Go mihomo:**
 
 | Behaviour | Go mihomo | meow-rs |
 |-----------|-----------|-------------|
-| `udp: true` | UDP ASSOCIATE supported | Accepted; warn-once at parse time. `dial_udp()` returns `UdpNotSupported`. UDP ASSOCIATE deferred to M1.x. |
 | Only `username` set (no `password`) | Undefined | Hard parse error (ADR-0002 Class A). |
 | Server selects no-auth despite credentials offered | Accepted | Proceeds without sub-negotiation — credentials not sent. This matches upstream behaviour. |
 
@@ -784,6 +788,9 @@ dns:
   (`example.com` matches only `example.com` — same as upstream DomainSet
   semantics); use `+.example.com` for apex + any-depth subdomains, `*.` for
   exactly one label, `.` for any-depth subdomains excluding the apex.
+  `rule-set:` / `geosite:` entries import domain sets (comma-separated names,
+  e.g. `rule-set:ads,private,cn`; `rule-set` providers must be `domain` or
+  `classical`). `fake-ip-filter-mode: rule` is not implemented yet.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in
@@ -1094,8 +1101,9 @@ Most common format from public providers. Typical issues:
 
 ### Type 4: Proxy provider subscription (`proxy-providers:`)
 
-1. **`proxy-providers:`** — supported in M1.H-1 (http + file sources, health-check,
-   `include-all` shorthand).
+1. **`proxy-providers:`** — supported (`http`, `file`, and `inline` sources,
+   health-check, `include-all` shorthand). `inline` providers require
+   `payload:` and reject non-zero `interval:` (matching `rule-providers`).
 2. **`interval:` refresh** — scheduled for both `http` and `file` proxy
    providers (`http` refetches and rewrites the `path:` cache, `file`
    re-reads). `0`/absent disables the timer; manual
@@ -1147,10 +1155,11 @@ The following are unsupported or intentionally rejected:
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.
 - **`vless` with `flow: xtls-rprx-direct`** — hard error; use `xtls-rprx-vision`.
-- **External dashboard auto-download** (`external-ui-url`) — opt-in behind the
-  `external-ui-download` Cargo feature (off by default in both `minimal` and
-  `full`). Without the feature, `external-ui` / `external-ui-name` still serve
-  a pre-extracted directory at `/ui` in place of the built-in dashboard.
+- **External dashboard auto-download** (`external-ui-url`) — included in the
+  `full` bundle and release binaries (`external-ui-download` Cargo feature,
+  excluded from `minimal` per ADR-0007 size caps and disabled on iOS/Android).
+  Without the feature, `external-ui` / `external-ui-name` still serve a
+  pre-extracted directory at `/ui/` in place of the built-in dashboard.
 - **`dialer-proxy`** — supported for TCP via an injected `TcpDialer`, so the
   outbound's own TLS/Reality/protocol handshake runs on the tunneled stream
   (mihomo's `proxyDialer` model). Chains through any proxy or group and nests,

@@ -552,11 +552,15 @@ impl ProxyAdapter for UrlTestGroup {
                 candidates.push(b);
             }
             if candidates.len() > 1 {
+                super::note_dial_pick(&self.name, &proxy);
                 let res =
                     dial_tcp_with_resilience(&candidates, metadata, &self.quality, self.resilience)
                         .await;
                 return match res {
                     Ok((winner, conn)) => {
+                        if winner.name() != proxy.name() && winner.members().is_none() {
+                            super::note_dial_pick(&self.name, &winner);
+                        }
                         self.dial_failures.on_success();
                         if winner.name() != proxy.name() {
                             *self.fastest.write() = Some(SmolStr::from(winner.name()));

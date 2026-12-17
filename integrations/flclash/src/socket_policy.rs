@@ -86,8 +86,8 @@ impl TcpKeepalivePolicy {
     pub fn read_socket(socket: &Socket) -> io::Result<Self> {
         Ok(Self {
             enabled: socket.keepalive()?,
-            idle: socket.keepalive_time()?,
-            interval: socket.keepalive_interval()?,
+            idle: socket.tcp_keepalive_time()?,
+            interval: socket.tcp_keepalive_interval()?,
         })
     }
 

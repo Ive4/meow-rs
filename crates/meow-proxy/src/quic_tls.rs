@@ -3,6 +3,7 @@ use boring::x509::{X509StoreContextRef, X509};
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 
+#[cfg(any(feature = "hysteria", feature = "tuic"))]
 pub(crate) fn client_context(
     insecure: bool,
     pin: Option<[u8; 32]>,

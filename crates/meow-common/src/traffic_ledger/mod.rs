@@ -507,11 +507,12 @@ pub fn apps() -> bool {
 
 /// Fallback subscription identity for leaf proxies without explicit `source-id`.
 pub fn default_source() -> Arc<str> {
+    static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
     DEFAULT_SOURCE
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
-        .unwrap_or_else(|| Arc::from(""))
+        .unwrap_or_else(|| Arc::clone(EMPTY.get_or_init(|| Arc::from(""))))
 }
 
 fn set_default_source(source: &str) {

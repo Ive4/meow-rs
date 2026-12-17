@@ -58,6 +58,14 @@ impl Drop for ProcessBridge {
     }
 }
 
+impl std::fmt::Debug for ProcessBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessBridge")
+            .field("abort", &self.abort)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(super) async fn prepare<S>(
     control: &mut S,
     denied: fn() -> io::Error,

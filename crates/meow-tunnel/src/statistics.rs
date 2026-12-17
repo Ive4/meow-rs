@@ -1002,15 +1002,14 @@ impl Statistics {
         notes: Option<ConnNotes>,
         via: impl FnOnce() -> Option<Arc<dyn Proxy>>,
     ) -> (Uuid, Arc<ConnCounters>) {
-        let fallback_source =
-            self.default_source_for_policy(chains.first().map(|name| name.as_ref()));
+        let policy = chains.first().cloned();
         self.track_connection_with_source(
             metadata,
             rule,
             rule_payload,
             chains,
             notes,
-            move || fallback_source,
+            move || self.default_source_for_policy(policy.as_deref()),
             via,
         )
     }

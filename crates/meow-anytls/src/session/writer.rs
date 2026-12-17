@@ -3,7 +3,7 @@
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
 use crate::session::stream::{FlushCommitToken, LocalFinCommitToken, WriteCompletion};
 use crate::util::{AnyTlsError, Result};
-use bytes::Bytes;
+use bytes::BytesMut;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -22,9 +22,19 @@ pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024 - HEADER_OVERHEAD_SIZE;
 // above is the batching sweet spot beneath it — a relay-sized fill +
 // header fits 64 KiB exactly.
 const _: () = assert!(MAX_FRAME_PAYLOAD <= u16::MAX as usize);
-// At most 64 data/control frames (about 4 MiB of payload) per session.
+// At most 16 data/control frames (about 1 MiB of payload) per session.
 // FIN and flush markers bypass the budget so Drop never needs to spawn a task.
-pub(crate) const QUEUED_FRAMES: usize = 64;
+// Keeping the in-flight queue bounded to 16 frames matches WRITE_BUF_POOL_CAP
+// so every bulk 64 KiB slab recycles through the session pool instead of
+// spilling cross-thread large frees into mimalloc.
+pub(crate) const QUEUED_FRAMES: usize = 16;
+
+/// Minimum capacity of a recycled write slab (one full bulk AnyTLS frame).
+pub(crate) const WIRE_SLAB_MIN_CAP: usize = MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE;
+/// Upper bound on retained slab capacity so oversized buffers are never pinned.
+pub(crate) const WIRE_SLAB_MAX_CAP: usize = 2 * WIRE_SLAB_MIN_CAP;
+/// Maximum recycled 64 KiB slabs retained per active session.
+pub(crate) const WRITE_BUF_POOL_CAP: usize = QUEUED_FRAMES;
 
 /// Payload cap per command kind: data frames use the batching bound so
 /// a relay-sized fill + header fits 64 KiB; control frames ride the
@@ -46,12 +56,13 @@ pub(crate) type WriteBudget = Arc<WriteBudgetInner>;
 
 pub(crate) struct WriteBudgetInner {
     semaphore: Arc<Semaphore>,
+    epoch: AtomicUsize,
+    observer_count: AtomicUsize,
     state: Mutex<WriteBudgetState>,
 }
 
 #[derive(Default)]
 struct WriteBudgetState {
-    epoch: usize,
     next_observer: u64,
     observers: BTreeMap<u64, WriteBudgetObserver>,
 }
@@ -66,8 +77,9 @@ impl WriteBudgetInner {
     fn new(permits: usize) -> WriteBudget {
         Arc::new(Self {
             semaphore: Arc::new(Semaphore::new(permits)),
+            epoch: AtomicUsize::new(0),
+            observer_count: AtomicUsize::new(0),
             state: Mutex::new(WriteBudgetState {
-                epoch: 0,
                 next_observer: 1,
                 observers: BTreeMap::new(),
             }),
@@ -94,7 +106,7 @@ impl WriteBudgetInner {
     }
 
     pub(crate) fn epoch(&self) -> usize {
-        self.state.lock().unwrap().epoch
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_acquire_many_owned(
@@ -124,9 +136,15 @@ impl WriteBudgetInner {
     /// full request can currently be satisfied are detached; wakeup happens
     /// after the registry lock has been released.
     pub(crate) fn publish_change(&self) {
+        // SeqCst pairing with `register_observer`'s observer_count store then
+        // epoch load guarantees a concurrent registration either observes the
+        // bumped epoch (and retries) or is visible to this load.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.observer_count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
         let waiters = {
             let mut state = self.state.lock().unwrap();
-            state.epoch = state.epoch.wrapping_add(1);
             let available = self.semaphore.available_permits();
             let closed = self.semaphore.is_closed();
             let keys = state
@@ -135,29 +153,30 @@ impl WriteBudgetInner {
                 .filter(|(_, observer)| closed || observer.needed as usize <= available)
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|id| {
-                    state
-                        .observers
-                        .remove(&id)
-                        .map(|observer| (id, observer.waker))
-                })
-                .collect::<Vec<_>>()
+            let waiters = keys
+                .into_iter()
+                .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
+                .collect::<Vec<_>>();
+            self.observer_count
+                .store(state.observers.len(), Ordering::Release);
+            waiters
         };
-        for (_, waker) in waiters {
+        for waker in waiters {
             waker.wake();
         }
     }
 
     fn close(&self) {
         self.semaphore.close();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let waiters = {
             let mut state = self.state.lock().unwrap();
-            state.epoch = state.epoch.wrapping_add(1);
-            std::mem::take(&mut state.observers)
+            let waiters = std::mem::take(&mut state.observers)
                 .into_values()
                 .map(|observer| observer.waker)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            self.observer_count.store(0, Ordering::Release);
+            waiters
         };
         for waker in waiters {
             waker.wake();
@@ -181,8 +200,6 @@ impl WriteBudgetInner {
             let mut state = self.state.lock().unwrap();
             if self.semaphore.is_closed() {
                 WriteObserverRegister::Closed
-            } else if state.epoch != epoch {
-                WriteObserverRegister::EpochChanged
             } else {
                 let id = if let Some(existing) = registration.as_ref() {
                     existing.id
@@ -191,7 +208,7 @@ impl WriteBudgetInner {
                     state.next_observer = state.next_observer.wrapping_add(1);
                     id
                 };
-                replaced = state.observers.insert(
+                let prev = state.observers.insert(
                     id,
                     WriteBudgetObserver {
                         needed,
@@ -199,7 +216,24 @@ impl WriteBudgetInner {
                         waker,
                     },
                 );
-                WriteObserverRegister::Registered(id)
+                // Publish non-zero observer_count BEFORE re-checking epoch so
+                // `publish_change`'s lock-free fast path cannot miss us.
+                self.observer_count
+                    .store(state.observers.len(), Ordering::SeqCst);
+                if self.epoch.load(Ordering::SeqCst) != epoch {
+                    let evicted = if let Some(prev) = prev {
+                        state.observers.insert(id, prev)
+                    } else {
+                        state.observers.remove(&id)
+                    };
+                    self.observer_count
+                        .store(state.observers.len(), Ordering::Release);
+                    replaced = evicted;
+                    WriteObserverRegister::EpochChanged
+                } else {
+                    replaced = prev;
+                    WriteObserverRegister::Registered(id)
+                }
             }
         };
         drop(replaced);
@@ -215,7 +249,13 @@ impl WriteBudgetInner {
     }
 
     fn unregister_observer(&self, id: u64) {
-        let removed = self.state.lock().unwrap().observers.remove(&id);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let removed = state.observers.remove(&id);
+            self.observer_count
+                .store(state.observers.len(), Ordering::Release);
+            removed
+        };
         drop(removed);
     }
 
@@ -223,18 +263,20 @@ impl WriteBudgetInner {
     /// stream. Their handles still exist, so this is a wakeup rather than a
     /// budget-epoch publication.
     pub(crate) fn remove_owner_observers(&self, owner: usize) -> Vec<Waker> {
-        {
-            let mut state = self.state.lock().unwrap();
-            let keys = state
-                .observers
-                .iter()
-                .filter(|(_, observer)| observer.owner == owner)
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
-                .collect::<Vec<_>>()
-        }
+        let mut state = self.state.lock().unwrap();
+        let keys = state
+            .observers
+            .iter()
+            .filter(|(_, observer)| observer.owner == owner)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let waiters = keys
+            .into_iter()
+            .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
+            .collect::<Vec<_>>();
+        self.observer_count
+            .store(state.observers.len(), Ordering::Release);
+        waiters
     }
 }
 
@@ -375,12 +417,12 @@ pub(crate) enum WriteRequest {
         fin_commit: Option<LocalFinCommitToken>,
     },
     /// A pre-encoded contiguous wire image — `[header | payload]` in ONE
-    /// `Bytes` — produced by `Stream::poll_write_bytes_data` when the
-    /// caller's slot carried the frame's headroom prefix. Skips the
-    /// session's per-frame header+payload reassembly entirely: the batch
-    /// writer moves it to the wire untouched.
+    /// `BytesMut` — produced by `Stream::poll_write_bytes_data` when the
+    /// caller's slot carried the frame's headroom prefix. Keeping `BytesMut`
+    /// lets the session writer reclaim and recycle the 64 KiB slab back to
+    /// producers after writing instead of dropping it cross-thread.
     Wire {
-        wire: Bytes,
+        wire: BytesMut,
         _permit: Option<WritePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
     },
@@ -412,6 +454,19 @@ struct QueueState {
     requests: VecDeque<WriteRequest>,
     ingress_seq: u64,
     flush_barrier: Option<FlushBarrier>,
+    write_buf_pool: Vec<BytesMut>,
+}
+
+pub(crate) struct CloseCleanup {
+    requests: VecDeque<WriteRequest>,
+    pooled_bufs: Vec<BytesMut>,
+}
+
+#[cfg(test)]
+impl CloseCleanup {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
 }
 
 pub(crate) struct FlushBarrier {
@@ -508,19 +563,71 @@ impl StreamWriter {
         (writer, receiver)
     }
 
-    pub(crate) fn prepare_close(&self) -> Option<VecDeque<WriteRequest>> {
+    pub(crate) fn prepare_close(&self) -> Option<CloseCleanup> {
         let mut state = self.queue.state.lock().unwrap();
         if state.closed {
             return None;
         }
         state.closed = true;
-        Some(std::mem::take(&mut state.requests))
+        Some(CloseCleanup {
+            requests: std::mem::take(&mut state.requests),
+            pooled_bufs: std::mem::take(&mut state.write_buf_pool),
+        })
     }
 
-    pub(crate) fn dispatch_close(&self, requests: VecDeque<WriteRequest>) {
+    pub(crate) fn dispatch_close(&self, cleanup: CloseCleanup) {
         self.budget.close();
         self.queue.ready.notify_one();
-        drop(requests);
+        drop(cleanup.requests);
+        drop(cleanup.pooled_bufs);
+    }
+
+    pub(crate) fn take_write_buf(&self, min_cap: usize) -> Option<BytesMut> {
+        let mut state = self.queue.state.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        // Scan from the tail (LIFO cache-hot slab) without discarding smaller
+        // pooled slabs when a caller requests >64 KiB (e.g. an initial SS batch
+        // with salt + address header).
+        let idx = state
+            .write_buf_pool
+            .iter()
+            .rposition(|buf| buf.capacity() >= min_cap)?;
+        Some(state.write_buf_pool.swap_remove(idx))
+    }
+
+    /// Return reclaimed write slabs to the session pool, dropping any excess
+    /// outside the queue lock. Returns `true` when at least one slab was stored.
+    pub(crate) fn recycle_write_bufs(&self, bufs: &mut Vec<BytesMut>) -> bool {
+        let mut stored = false;
+        {
+            let mut state = self.queue.state.lock().unwrap();
+            if !state.closed {
+                while state.write_buf_pool.len() < WRITE_BUF_POOL_CAP {
+                    let Some(buf) = bufs.pop() else {
+                        break;
+                    };
+                    state.write_buf_pool.push(buf);
+                    stored = true;
+                }
+            }
+        }
+        bufs.clear();
+        stored
+    }
+
+    pub(crate) fn clear_write_buf_pool(&self) {
+        let pooled = {
+            let mut state = self.queue.state.lock().unwrap();
+            std::mem::take(&mut state.write_buf_pool)
+        };
+        drop(pooled);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_write_buf_count(&self) -> usize {
+        self.queue.state.lock().unwrap().write_buf_pool.len()
     }
 
     pub(crate) fn has_pending_controls(&self) -> bool {
@@ -631,6 +738,7 @@ impl StreamWriter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_flush_marker(&self) -> Result<()> {
         self.enqueue(WriteRequest::Flush(None))
     }
@@ -677,6 +785,97 @@ impl StreamWriter {
         rx.await.map_err(|_| AnyTlsError::SessionClosed)?
     }
 
+    /// Enqueue a stream's opening `[SYN, addr, (Flush), (payload)]` sequence
+    /// under one semaphore acquire, one queue lock, and one writer wakeup so
+    /// reused sessions coalesce SYN + destination into a single TLS record.
+    pub(crate) async fn enqueue_open_frames(
+        &self,
+        syn: Frame,
+        addr: Frame,
+        payload: Option<Frame>,
+        flush_after_addr: bool,
+    ) -> Result<()> {
+        if addr.data.len() > frame_payload_cap(addr.cmd) {
+            return Err(AnyTlsError::Protocol(
+                "frame payload exceeds u16 length".into(),
+            ));
+        }
+        if let Some(ref p) = payload
+            && p.data.len() > frame_payload_cap(p.cmd)
+        {
+            return Err(AnyTlsError::Protocol(
+                "frame payload exceeds u16 length".into(),
+            ));
+        }
+        let permit_count = 2 + u32::from(payload.is_some());
+        let mut permits = match self.budget.try_acquire_many_owned(permit_count) {
+            Ok(permits) => permits,
+            Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
+            Err(TryAcquireError::NoPermits) => self
+                .budget
+                .acquire_many_owned(permit_count)
+                .await
+                .map_err(|_| AnyTlsError::SessionClosed)?,
+        };
+        let syn_permit = permits.split(1).expect("syn permit");
+        let (addr_permit, payload_permit) = if payload.is_some() {
+            let addr_permit = permits.split(1).expect("addr permit");
+            (addr_permit, Some(permits))
+        } else {
+            (permits, None)
+        };
+
+        let closed = {
+            let mut state = self.queue.state.lock().unwrap();
+            if state.closed {
+                true
+            } else {
+                self.pending_controls.fetch_add(1, Ordering::AcqRel);
+                state.requests.push_back(WriteRequest::Frame {
+                    frame: syn,
+                    _permit: Some(syn_permit),
+                    _control: Some(ControlTicket {
+                        counter: Arc::clone(&self.pending_controls),
+                    }),
+                    completion: None,
+                    owner: None,
+                    abandoned: None,
+                    fin_commit: None,
+                });
+                state.requests.push_back(WriteRequest::Frame {
+                    frame: addr,
+                    _permit: Some(addr_permit),
+                    _control: None,
+                    completion: None,
+                    owner: None,
+                    abandoned: None,
+                    fin_commit: None,
+                });
+                if flush_after_addr {
+                    state.requests.push_back(WriteRequest::Flush(None));
+                }
+                if let Some(p) = payload {
+                    state.requests.push_back(WriteRequest::Frame {
+                        frame: p,
+                        _permit: payload_permit,
+                        _control: None,
+                        completion: None,
+                        owner: None,
+                        abandoned: None,
+                        fin_commit: None,
+                    });
+                }
+                state.ingress_seq = state.ingress_seq.wrapping_add(u64::from(permit_count));
+                false
+            }
+        };
+        if closed {
+            return Err(AnyTlsError::SessionClosed);
+        }
+        self.dispatch(WakeBits { control: true });
+        Ok(())
+    }
+
     /// Fire-and-forget admission: the identical budget permit + FIFO
     /// queueing as [`write_frame`](Self::write_frame), but resolves once
     /// the frame is queued — the single writer task completes the
@@ -685,16 +884,71 @@ impl StreamWriter {
     /// matching anytls-go's enqueue semantics). A closed session still
     /// fails fast through the budget check.
     pub(crate) async fn enqueue_frame(&self, frame: Frame) -> Result<()> {
+        self.enqueue_frame_owned(frame, None).await
+    }
+
+    /// Non-blocking fire-and-forget admission with an owner token. Returns
+    /// `Ok(Some(frame))` when the writer budget is full so the caller can fall
+    /// back to the bounded async path without paying a timer registration on
+    /// the common uncontended case.
+    pub(crate) fn try_enqueue_frame_owned(
+        &self,
+        frame: Frame,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+    ) -> Result<Option<Frame>> {
         if frame.data.len() > frame_payload_cap(frame.cmd) {
             return Err(AnyTlsError::Protocol(
                 "frame payload exceeds u16 length".into(),
             ));
         }
-        let permit = self
-            .budget
-            .acquire_owned()
-            .await
-            .map_err(|_| AnyTlsError::SessionClosed)?;
-        self.enqueue(WriteRequest::frame(frame, Some(permit), None, None))
+        let permit = match self.budget.try_acquire_many_owned(1) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
+            Err(TryAcquireError::NoPermits) => return Ok(Some(frame)),
+        };
+        self.enqueue(WriteRequest::Frame {
+            frame,
+            _permit: Some(permit),
+            _control: None,
+            completion: None,
+            owner,
+            abandoned: None,
+            fin_commit: None,
+        })?;
+        Ok(None)
+    }
+
+    /// Fire-and-forget admission with an owner token — see
+    /// [`WriteRequest::Frame::owner`] (used for server `SynAck` so it stays
+    /// strictly ordered ahead of subsequent `Push`/`Fin` frames without
+    /// blocking upstream dialing on a wire flush).
+    pub(crate) async fn enqueue_frame_owned(
+        &self,
+        frame: Frame,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+    ) -> Result<()> {
+        if frame.data.len() > frame_payload_cap(frame.cmd) {
+            return Err(AnyTlsError::Protocol(
+                "frame payload exceeds u16 length".into(),
+            ));
+        }
+        let permit = match self.budget.try_acquire_many_owned(1) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
+            Err(TryAcquireError::NoPermits) => self
+                .budget
+                .acquire_owned()
+                .await
+                .map_err(|_| AnyTlsError::SessionClosed)?,
+        };
+        self.enqueue(WriteRequest::Frame {
+            frame,
+            _permit: Some(permit),
+            _control: None,
+            completion: None,
+            owner,
+            abandoned: None,
+            fin_commit: None,
+        })
     }
 }

@@ -45,8 +45,8 @@ pub struct BenchMeta {
     pub duration_secs: u64,
 }
 
-/// One server-inbound pair measurement: exactly one `64 MB x 1` bulk
-/// sample and the 200-iteration latency series. Serialized under the
+/// One server-inbound leg measurement: the cross-round median `64 MB x 1`
+/// bulk sample and the pooled latency series. Serialized under the
 /// flattened `rust_server_*`/`go_server_*` keys with the existing field
 /// names — no synthetic RSS, conn-rate, binary-size or DNS fields.
 #[derive(Debug, serde::Serialize)]
@@ -112,6 +112,7 @@ fn fmt_meta_line(meta: &BenchMeta) -> String {
 
 fn render_leg(r: &BenchmarkResults, heading: &str) -> String {
     // `None` when a `--only` run skipped throughput entirely.
+    let tp_1mb = r.throughput.iter().find(|t| t.label.starts_with("1 MB"));
     let headline_tp = r
         .throughput
         .iter()
@@ -122,8 +123,12 @@ fn render_leg(r: &BenchmarkResults, heading: &str) -> String {
     let us = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |v| format!("{v:.0} us"));
     let num = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}"));
     let lat_p50 = r.latency.as_ref().map(|l| l.p50_us);
+    let lat_p95 = r.latency.as_ref().map(|l| l.p95_us);
     let lat_p99 = r.latency.as_ref().map(|l| l.p99_us);
     let cr = r.conn_rate.as_ref().map(|c| c.connections_per_sec);
+    let tp_1mb_row = tp_1mb.map_or_else(String::new, |t| {
+        format!("| TCP throughput (1 MB x 10) | {:.2} Gbps |\n", t.gbps)
+    });
 
     format!(
         r#"{heading}
@@ -133,16 +138,19 @@ fn render_leg(r: &BenchmarkResults, heading: &str) -> String {
 | Binary size (stripped) | {} |
 | RSS idle | {} |
 | RSS under load | {} |
-| TCP throughput (64 MB) | {} |
+{}| TCP throughput (64 MB) | {} |
 | Latency p50 | {} |
+| Latency p95 | {} |
 | Latency p99 | {} |
 | Connections/sec | {} |
 {}"#,
         fmt_bytes(r.binary_size_bytes),
         fmt_bytes(r.rss_idle_bytes),
         fmt_bytes(r.rss_load_bytes),
+        tp_1mb_row,
         rust_tp_str,
         us(lat_p50),
+        us(lat_p95),
         us(lat_p99),
         num(cr),
         fmt_dns_rows(r.dns.as_ref()),
@@ -238,7 +246,6 @@ mod tests {
                 "unexpected server-inbound key {key} in an unrequested report"
             );
         }
-        // The direct/proxied legs stay present-but-null.
         for key in ["rust", "rust_proxied", "go", "go_proxied"] {
             assert_eq!(json.get(key), Some(&serde_json::Value::Null));
         }
@@ -252,7 +259,6 @@ mod tests {
             .insert("rust_server_anytls".to_string(), sample_result());
         let json = serde_json::to_value(report).expect("report serializes");
 
-        // Flattened: the key sits at the top level of the report object.
         let leg = json
             .get("rust_server_anytls")
             .expect("flattened rust_server_anytls key");
@@ -282,7 +288,6 @@ mod tests {
         }
         assert_eq!(latency.get("iterations"), Some(&serde_json::json!(200)));
 
-        // No synthetic fields on the leg.
         for absent in ["rss_idle_bytes", "conn_rate", "binary_size_bytes", "dns"] {
             assert!(leg.get(absent).is_none(), "leg must not carry {absent}");
         }
@@ -326,5 +331,63 @@ mod tests {
                 last_pos = pos;
             }
         }
+    }
+
+    #[test]
+    fn render_leg_includes_1mb_throughput_and_p95_latency() {
+        let make_leg = |target: &str, gbps_1mb: Option<f64>, gbps_64mb: f64, p95: f64| {
+            let mut throughput = Vec::new();
+            if let Some(g) = gbps_1mb {
+                throughput.push(ThroughputResult {
+                    label: "1 MB x 10".to_string(),
+                    total_bytes: 20_971_520,
+                    elapsed_secs: 0.1,
+                    gbps: g,
+                });
+            }
+            throughput.push(ThroughputResult {
+                label: "64 MB x 1".to_string(),
+                total_bytes: 134_217_728,
+                elapsed_secs: 0.5,
+                gbps: gbps_64mb,
+            });
+            BenchmarkResults {
+                target: target.to_string(),
+                binary_size_bytes: 20 * 1024 * 1024,
+                rss_idle_bytes: 18 * 1024 * 1024,
+                rss_load_bytes: 40 * 1024 * 1024,
+                throughput,
+                latency: Some(LatencyResult {
+                    iterations: 200,
+                    p50_us: 100.0,
+                    p95_us: p95,
+                    p99_us: 200.0,
+                    min_us: 90.0,
+                    max_us: 300.0,
+                }),
+                conn_rate: None,
+                dns: None,
+            }
+        };
+
+        let mut rust_only = empty_report();
+        rust_only.rust = Some(make_leg("rust", Some(6.25), 7.52, 180.0));
+        let md_only = render_markdown(&rust_only);
+        assert!(
+            md_only.contains("| TCP throughput (1 MB x 10) | 6.25 Gbps |"),
+            "missing 1 MB x 10 rust-only row:\n{md_only}"
+        );
+        assert!(
+            md_only.contains("| Latency p95 | 180 us |"),
+            "missing Latency p95 rust-only row:\n{md_only}"
+        );
+
+        let mut without_1mb = empty_report();
+        without_1mb.rust = Some(make_leg("rust", None, 9.0, 140.0));
+        let md_no_1mb = render_markdown(&without_1mb);
+        assert!(
+            !md_no_1mb.contains("1 MB x 10"),
+            "1 MB x 10 row should be omitted when absent:\n{md_no_1mb}"
+        );
     }
 }

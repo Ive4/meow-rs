@@ -358,11 +358,15 @@ impl ProxyAdapter for FallbackGroup {
                 }
             }
             if candidates.len() > 1 {
+                super::note_dial_pick(&self.name, &proxy);
                 let res =
                     dial_tcp_with_resilience(&candidates, metadata, &self.quality, self.resilience)
                         .await;
                 return match res {
-                    Ok((_winner, conn)) => {
+                    Ok((winner, conn)) => {
+                        if winner.name() != proxy.name() && winner.members().is_none() {
+                            super::note_dial_pick(&self.name, &winner);
+                        }
                         self.dial_failures.on_success();
                         Ok(conn)
                     }

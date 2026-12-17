@@ -96,6 +96,7 @@ async fn real_client_auth_payload_meets_mihomo_version_and_server_identity_contr
         short_id: [0x34; 8],
         support_x25519_mlkem768: false,
         protocol_clock: None,
+        mldsa65_verify: None,
     });
     let layer = TlsLayer::new(&config).unwrap();
     let connection = TcpStream::connect(address).await.unwrap();

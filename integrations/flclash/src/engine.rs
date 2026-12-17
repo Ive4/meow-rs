@@ -280,6 +280,7 @@ impl Engine {
             config_path: (!ephemeral_rewrite)
                 .then(|| home.join("config.yaml").to_string_lossy().into()),
             raw_config: Arc::new(RwLock::new(config.raw)),
+            disk_baseline: Default::default(),
             log_tx: logs,
             ntp_reconcile: None,
             proxy_providers,
@@ -287,7 +288,18 @@ impl Engine {
             rule_provider_refresh: rule_refresh,
             proxy_provider_refresh: proxy_refresh,
             listeners: config.listeners.named,
-            external_ui: config.api.external_ui,
+            external_ui: config
+                .api
+                .external_ui
+                .filter(|dir| dir.is_dir())
+                .map(|root| meow_api::ExternalUiConfig {
+                    root,
+                    default_subdir: config
+                        .api
+                        .external_ui_name
+                        .filter(|s| !s.is_empty())
+                        .filter(|s| meow_config::validate_external_ui_name(Some(s)).is_ok()),
+                }),
             traffic_feed: Default::default(),
             dns_server: Arc::new(RwLock::new(None)),
             provider_dialer_registry: config.provider_dialer_registry,
@@ -366,7 +378,11 @@ impl Engine {
         let mut routing = document.clone();
         routing["tun"] = json!({"enable": false});
         let yaml = engine_yaml(routing, home)?;
-        if self.state.config_path.is_none() {
+        let same_process_home = meow_common::home_dir::meow_home_dir()
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .zip(std::fs::canonicalize(home).ok())
+            .is_some_and(|(root, cur)| root == cur);
+        if self.state.config_path.is_none() || !same_process_home {
             let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
             self.api("PUT", "/configs", json!({"payload":payload}))
                 .await?;
@@ -474,6 +490,7 @@ impl Engine {
                         state.config_path.clone()
                     },
                     raw_config: Arc::clone(&state.raw_config),
+                    disk_baseline: Arc::clone(&state.disk_baseline),
                     log_tx: state.log_tx.clone(),
                     proxy_providers: Arc::clone(&state.proxy_providers),
                     rule_providers: Arc::clone(&state.rule_providers),

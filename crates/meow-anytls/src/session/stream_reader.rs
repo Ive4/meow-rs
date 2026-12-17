@@ -255,71 +255,86 @@ impl ClientRecvSlot {
     }
 
     pub(crate) fn read_slice(&self, dst: &mut [u8]) -> ClientSlotRead {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.retired {
-            return ClientSlotRead::Retired;
-        }
-        let Some(item) = inner.queue.front_mut() else {
-            return ClientSlotRead::NoData;
-        };
-        if !item.reading {
-            return ClientSlotRead::NoData;
-        }
-        let n = (item.bytes.len() - item.offset).min(dst.len());
-        dst[..n].copy_from_slice(&item.bytes[item.offset..item.offset + n]);
-        item.offset += n;
-        if item.offset != item.bytes.len() {
-            return ClientSlotRead::Copied {
-                len: n,
-                completion: None,
+        let (bytes, seq, offset, n) = {
+            let inner = self.inner.lock().unwrap();
+            if inner.retired {
+                return ClientSlotRead::Retired;
+            }
+            let Some(item) = inner.queue.front() else {
+                return ClientSlotRead::NoData;
             };
-        }
-        let item = inner.queue.pop_front().expect("front item exists");
-        inner.completed_through = item.seq;
-        self.meter.remove(item.bytes.len());
-        drop(item);
-        ClientSlotRead::Copied {
-            len: n,
-            completion: Some(ClientReadCompletion {
-                notify: Arc::clone(&self.notify),
-            }),
-        }
+            if !item.reading {
+                return ClientSlotRead::NoData;
+            }
+            let n = (item.bytes.len() - item.offset).min(dst.len());
+            (item.bytes.clone(), item.seq, item.offset, n)
+        };
+        dst[..n].copy_from_slice(&bytes[offset..offset + n]);
+        drop(bytes);
+        self.finish_read(seq, n)
     }
 
     pub(crate) fn read_readbuf(&self, buf: &mut tokio::io::ReadBuf<'_>) -> ClientSlotRead {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.retired {
-            return ClientSlotRead::Retired;
-        }
-        let Some(item) = inner.queue.front_mut() else {
-            return ClientSlotRead::NoData;
+        let (bytes, seq, offset, n) = {
+            let inner = self.inner.lock().unwrap();
+            if inner.retired {
+                return ClientSlotRead::Retired;
+            }
+            let Some(item) = inner.queue.front() else {
+                return ClientSlotRead::NoData;
+            };
+            if !item.reading {
+                return ClientSlotRead::NoData;
+            }
+            let n = (item.bytes.len() - item.offset).min(buf.remaining());
+            (item.bytes.clone(), item.seq, item.offset, n)
         };
-        if !item.reading {
-            return ClientSlotRead::NoData;
-        }
-        let n = (item.bytes.len() - item.offset).min(buf.remaining());
         let dst = buf.initialize_unfilled_to(n);
-        dst.copy_from_slice(&item.bytes[item.offset..item.offset + n]);
+        dst.copy_from_slice(&bytes[offset..offset + n]);
         // ReadBuf progress is the consumer-visible commit point; only
         // after it may the slot release the frame.
         buf.advance(n);
-        item.offset += n;
-        if item.offset != item.bytes.len() {
-            return ClientSlotRead::Copied {
-                len: n,
-                completion: None,
+        drop(bytes);
+        self.finish_read(seq, n)
+    }
+
+    fn finish_read(&self, seq: u64, n: usize) -> ClientSlotRead {
+        let (popped, completion) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.retired {
+                return ClientSlotRead::Copied {
+                    len: n,
+                    completion: None,
+                };
+            }
+            let Some(item) = inner.queue.front_mut() else {
+                return ClientSlotRead::Copied {
+                    len: n,
+                    completion: None,
+                };
             };
-        }
-        let item = inner.queue.pop_front().expect("front item exists");
-        inner.completed_through = item.seq;
-        self.meter.remove(item.bytes.len());
-        drop(item);
-        ClientSlotRead::Copied {
-            len: n,
-            completion: Some(ClientReadCompletion {
-                notify: Arc::clone(&self.notify),
-            }),
-        }
+            debug_assert_eq!(item.seq, seq);
+            item.offset += n;
+            if item.offset != item.bytes.len() {
+                return ClientSlotRead::Copied {
+                    len: n,
+                    completion: None,
+                };
+            }
+            let item = inner.queue.pop_front().expect("front item exists");
+            inner.completed_through = item.seq;
+            self.meter.remove(item.bytes.len());
+            (
+                item,
+                Some(ClientReadCompletion {
+                    notify: Arc::clone(&self.notify),
+                }),
+            )
+        };
+        // Drop the `Bytes` payload outside the slot mutex so slab reclamation
+        // or deallocation never stalls `recv_loop`.
+        drop(popped);
+        ClientSlotRead::Copied { len: n, completion }
     }
 
     pub(crate) fn unread_len(&self) -> usize {
@@ -512,6 +527,39 @@ impl StreamReader {
             self.reader_buffer = None;
         }
         n
+    }
+
+    /// Synchronously parse a complete SOCKS5 destination address from the
+    /// already-queued server frame without entering the async `read_exact`
+    /// loop. Leaves buffered bytes untouched on `Ok(None)` so the caller can
+    /// fall back to `uot::read_socks_addr`.
+    pub(crate) fn try_read_server_socks_addr(
+        &mut self,
+    ) -> crate::util::Result<Option<crate::uot::UotAddr>> {
+        let ReaderBackend::Server { rx } = &mut self.backend else {
+            return Ok(None);
+        };
+        if self.reader_buffer.is_none() && !self.eof {
+            match rx.try_recv() {
+                Ok(data) => self.reader_buffer = Some((data, 0)),
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some((b, off)) = self.reader_buffer.as_mut() else {
+            return Ok(None);
+        };
+        let Some((addr, consumed)) = crate::uot::parse_socks_addr_prefix(&b[*off..])? else {
+            return Ok(None);
+        };
+        *off += consumed;
+        if *off == b.len() {
+            self.reader_buffer = None;
+        }
+        Ok(Some(addr))
     }
 
     async fn read_server(&mut self, buf: &mut [u8]) -> io::Result<usize> {

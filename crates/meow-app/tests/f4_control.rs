@@ -654,6 +654,64 @@ rules: ['MATCH,PICK']
 }
 
 #[tokio::test]
+async fn managed_core_skips_external_ui_download() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    timeout(loopback::DEADLINE, async {
+        let home = tempfile::tempdir().unwrap();
+        let ui_dir = home.path().join("ext-ui");
+        let ui_server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ui_port = ui_server.local_addr().unwrap().port();
+        let requested = Arc::new(AtomicBool::new(false));
+        let requested_task = Arc::clone(&requested);
+        let ui_accept = tokio::spawn(async move {
+            if let Ok((_stream, _)) = ui_server.accept().await {
+                requested_task.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let controller = loopback::tcp_port();
+        let yaml = format!(
+            "external-controller: 127.0.0.1:{controller}
+external-ui: {}
+external-ui-url: http://127.0.0.1:{ui_port}/ui.zip
+rules: ['MATCH,DIRECT']
+",
+            serde_json::to_string(&ui_dir).unwrap()
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meow"));
+        command
+            .arg("--managed-desktop")
+            .arg("-d")
+            .arg(home.path())
+            .arg("--config-string")
+            .arg(BASE64_STANDARD.encode(&yaml))
+            .env("MEOW_RUNTIME_DIR", home.path().join("runtime"))
+            .kill_on_drop(true);
+        let mut meow = loopback::spawn_command(command, home.path(), controller).await;
+
+        let (status, _) = api(controller, "GET", "/version", "").await;
+        assert_eq!(status, 200);
+        assert!(
+            !requested.load(Ordering::SeqCst),
+            "managed desktop must never contact external-ui-url"
+        );
+        assert!(
+            !ui_dir.exists(),
+            "managed desktop must not create external-ui dir"
+        );
+
+        ui_accept.abort();
+        meow.kill().await.unwrap();
+    })
+    .await
+    .expect("managed external-ui download guard timed out");
+}
+
+#[tokio::test]
 async fn put_configs_accepts_yaml_and_base64() {
     use std::io::Write as _;
 
@@ -1316,14 +1374,16 @@ async fn managed_external_plugin_cannot_spawn() {
             .as_object_mut()
             .unwrap()
             .remove("allow-external-plugin");
-        for candidate in [&external, &provider, &default_provider_policy] {
+        for (candidate, expected) in [
+            (&external, "not allowed via PUT /configs"),
+            (&provider, "not allowed via PUT /configs"),
+            (&default_provider_policy, "external plugins are disabled"),
+        ] {
             let payload = serde_json::json!({"payload": candidate.to_string()});
             let (status, error) = api(controller, "PUT", "/configs", &payload.to_string()).await;
             assert_eq!(status, 400, "{error}");
-            assert!(error["message"]
-                .as_str()
-                .unwrap()
-                .contains("external plugins are disabled"));
+            let msg = error["message"].as_str().unwrap();
+            assert!(msg.contains(expected), "expected {expected:?} in {msg:?}");
         }
         let (status, after) = api(controller, "GET", "/proxies/SIP003", "").await;
         assert_eq!(status, 200, "{after}");

@@ -19,6 +19,7 @@ pub mod external_ui;
 pub mod geodata;
 mod http_actions;
 pub mod internal_http;
+pub mod persist;
 mod private_file;
 pub mod profile_modules;
 pub use http_actions::resolve_http_actions;
@@ -57,6 +58,10 @@ mod yaml_tree;
 
 pub use dropped_providers::DroppedProviders;
 pub use geodata::{GeoDataConfig, GeodataEgress};
+pub use persist::{
+    load_raw_config_with_hash, merge_raw_config, persist_raw_config_async, raw_config_exact_eq,
+    sha256_bytes, DiskConfigBaseline,
+};
 
 use meow_common::AuthConfig;
 use meow_common::{AdapterType, Proxy, Rule, SnifferConfig, TunnelMode};
@@ -1404,6 +1409,46 @@ pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error
     Ok(())
 }
 
+/// Normalize a validated `external-ui-name` to `/`-separated normal segments
+/// (trimming trailing slashes) so URLs and filesystem joins stay consistent.
+fn normalize_external_ui_name(name: Option<&str>) -> Option<String> {
+    let name = name.filter(|s| !s.is_empty())?;
+    let parts: Vec<&str> = std::path::Path::new(name)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Resolve `external-ui` against `cache_dir` (which prefers `-d`, then the
+/// config file's directory, then XDG home) rather than the process CWD.
+fn resolve_external_ui_dir(base: &str, cache_dir: Option<&Path>) -> PathBuf {
+    let path = PathBuf::from(base);
+    if path.is_absolute() {
+        return path;
+    }
+    let primary = match cache_dir {
+        Some(dir) => dir.join(&path),
+        None => meow_common::resolved_home_dir().join(&path),
+    };
+    // Backwards-compatibility fallback when `-d` was not specified and the user
+    // launched from a working directory containing a pre-extracted `external-ui`
+    // while `primary` does not exist yet. Auto-download still targets `primary`
+    // when neither exists on disk.
+    if meow_common::meow_home_dir().is_none() && !primary.is_dir() && path.is_dir() {
+        path
+    } else {
+        primary
+    }
+}
+
 /// Validate a TUN section against the candidate DNS configuration before
 /// committing a reload or stopping the current listener.
 pub fn parse_tun_config_with_dns(
@@ -1644,8 +1689,12 @@ fn parse_tun_route_lists(
         exclude: parse_tun_route_cidrs(&format!("{section}.route-exclude-address"), exclude)?,
     };
     anyhow::ensure!(
-        auto_route || routes.is_empty(),
+        auto_route || routes.include.is_empty(),
         "{section}.auto-route must be enabled when TUN routes are configured"
+    );
+    anyhow::ensure!(
+        auto_route || routes.exclude.is_empty(),
+        "{section}.route-exclude-address requires {section}.auto-route to be enabled"
     );
     anyhow::ensure!(
         ipv6 || routes.include.iter().all(|net| net.addr().is_ipv4()),
@@ -2197,12 +2246,14 @@ pub struct ApiConfig {
     /// `external-controller-cors` resolved for serving.
     pub cors: ApiCorsConfig,
     pub secret: Option<String>,
-    /// Resolved directory of static files for a third-party web UI, served at
-    /// `/ui` in place of the built-in panel. `None` keeps the built-in panel.
-    /// Already joined with `external-ui-name` when that was set (issue #223).
+    /// Resolved root directory of static files for a third-party web UI,
+    /// mounted at `/ui/` in place of the built-in panel. `None` keeps the
+    /// built-in panel.
     pub external_ui: Option<PathBuf>,
-    /// Download URL recorded from `external-ui-url`; auto-download is not
-    /// performed, but it is surfaced in a warning when the directory is absent.
+    /// Validated relative sub-directory under `external_ui` (e.g. `metacubexd`).
+    pub external_ui_name: Option<String>,
+    /// Zip archive URL from `external-ui-url` used to populate the target UI
+    /// directory when absent or empty.
     pub external_ui_url: Option<String>,
 }
 
@@ -2352,10 +2403,7 @@ pub async fn load_config(path: &str) -> Result<Config, anyhow::Error> {
 /// document (the TUN global-route interface binding, issue #695) before
 /// the build's provider / geodata / ECH fetches open their first socket.
 pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to read config file {path}: {e}"))?;
-    parse_raw_config_bytes(&bytes, &format!("config file {path}"))
+    load_raw_config_with_hash(path).await.map(|(raw, _)| raw)
 }
 
 /// Parse the bytes of a plain configuration document.
@@ -2558,11 +2606,6 @@ pub fn config_write_back_protected(path: &Path) -> bool {
 /// *order* is only guaranteed when callers serialize under the
 /// `CONFIG_MUTATION` lane (meow-api) — an unsynchronized pair can still
 /// land an older document's rename last (issue #543).
-///
-/// The output is a full `RawConfig` serialization: serde-saphyr emits
-/// `key: null` for every unset `Option` field that has no
-/// `skip_serializing_if`, so a saved file is noisier than the
-/// hand-edited original (pre-existing shape).
 pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
     private_file::save_config(Path::new(path), &yaml)?;
@@ -4546,7 +4589,15 @@ fn materialize_proxy_providers(
     for (name, def, prefix) in proxy_provider::provider_definitions(raw) {
         let mut inherited = None;
         if let Some(provider) = live.get(name) {
-            if provider.matches_def(def, ipv6, global_fp)
+            // Escalating `strict: false` -> `strict: true` on `PUT /configs`
+            // must not reuse a local (`inline` / `file`) provider that was
+            // only ingested leniently — otherwise malformed nodes warn-skipped
+            // during lenient load would commit under `strict: true` even though
+            // the next boot and `-t` reject them.
+            let strict_reuse_ok =
+                !strict || !provider.is_local_vehicle() || provider.is_strictly_validated();
+            if strict_reuse_ok
+                && provider.matches_def(def, ipv6, global_fp)
                 && provider.can_reuse_with_strictness(strict)
                 && provider.dialer_prefix.as_deref() == prefix
             {
@@ -5853,6 +5904,24 @@ fn rebuild_from_raw_impl(
         rule_strict,
         strict_key_present,
     )?;
+    for (provider_name, provider) in &candidate_providers {
+        if !provider.is_local_vehicle() {
+            continue;
+        }
+        for proxy in provider.proxies() {
+            let Some(block) = proxy.rematch_action().and_then(|a| a.sub_rule) else {
+                continue;
+            };
+            if !block.is_empty() && !sub_rules.contains_key(block) {
+                warn!(
+                    provider = %provider_name,
+                    "rematch '{}': target-sub-rule '{block}' is not a declared \
+                     sub-rules block — flows selecting it fall back to the main rules",
+                    proxy.name()
+                );
+            }
+        }
+    }
 
     // `listeners[].proxy` forced targets resolve against this same map —
     // validating here makes `-t`, startup and every rebuild-driven
@@ -11664,18 +11733,12 @@ async fn build_config_inner(
 
     // API config
     validate_external_ui_name(raw.external_ui_name.as_deref())?;
+    let external_ui_name = normalize_external_ui_name(raw.external_ui_name.as_deref());
     let external_ui = raw
         .external_ui
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|base| {
-            let mut dir = PathBuf::from(base);
-            // mihomo nests the actual files under `external-ui-name` when present.
-            if let Some(name) = raw.external_ui_name.as_deref().filter(|s| !s.is_empty()) {
-                dir.push(name);
-            }
-            dir
-        });
+        .map(|base| resolve_external_ui_dir(base, cache_dir));
     // `external-controller-{tls,unix,pipe}` keep their strings: `-t` must
     // validate shape only, and each is resolved at endpoint bind (like
     // upstream, which never parses them into SockAddrs). `""` disables.
@@ -11731,6 +11794,7 @@ async fn build_config_inner(
         cors: ApiCorsConfig::from_raw(raw.external_controller_cors.as_ref()),
         secret: raw.secret.clone(),
         external_ui,
+        external_ui_name,
         external_ui_url: raw
             .external_ui_url
             .as_deref()

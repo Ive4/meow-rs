@@ -1,6 +1,8 @@
 //! AnyTLS Client implementation
 
-use crate::client::session_pool::{Checkout, CheckoutState, SessionPool, SessionPoolConfig};
+use crate::client::session_pool::{
+    Checkout, CheckoutAttempt, CheckoutState, SessionPool, SessionPoolConfig,
+};
 use crate::padding::{PaddingFactory, SharedPaddingFactory};
 use crate::session::stream::{OwnerEnd, OwnerEndCallback};
 use crate::session::{Session, SessionHeartbeatConfig, Stream};
@@ -242,116 +244,45 @@ impl Client {
         payload: Option<Bytes>,
         owner_end: Option<OwnerEndInstall>,
     ) -> Result<Arc<crate::session::Stream>> {
-        // Open a new stream in the session
-        let (stream, synack_rx) = session.open_stream().await?;
+        let (addr, port) = destination;
+        let mut stack_buf = [0u8; 1 + 1 + 255 + 2];
+        let addr_len = if let Ok(ipv4) = addr.parse::<Ipv4Addr>() {
+            stack_buf[0] = 0x01; // ATYP_IPV4
+            stack_buf[1..5].copy_from_slice(&ipv4.octets());
+            stack_buf[5..7].copy_from_slice(&port.to_be_bytes());
+            7
+        } else if let Ok(ipv6) = addr.parse::<Ipv6Addr>() {
+            stack_buf[0] = 0x04; // ATYP_IPV6
+            stack_buf[1..17].copy_from_slice(&ipv6.octets());
+            stack_buf[17..19].copy_from_slice(&port.to_be_bytes());
+            19
+        } else {
+            let domain_bytes = addr.as_bytes();
+            if domain_bytes.len() > 255 {
+                return Err(AnyTlsError::Protocol("Domain name too long".to_string()));
+            }
+            let len = domain_bytes.len();
+            stack_buf[0] = 0x03; // ATYP_DOMAIN
+            stack_buf[1] = len as u8;
+            stack_buf[2..2 + len].copy_from_slice(domain_bytes);
+            stack_buf[2 + len..4 + len].copy_from_slice(&port.to_be_bytes());
+            4 + len
+        };
+        let addr_bytes = Bytes::copy_from_slice(&stack_buf[..addr_len]);
+
         let _open_window = owner_end
             .as_ref()
             .map(|install| OwnerEndOpenWindow(Arc::clone(&install.gate)));
         let handoff_state = owner_end
             .as_ref()
             .map(|install| install.handoff_state.clone());
-        let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
-        tracing::debug!("[Client] Opened stream {} in session", stream.id());
+        let owner_end_pair = owner_end.map(|install| (install.callback, install.confirm));
 
-        // Write destination address to stream (SOCKS5 format)
-        // Use session's write_data_frame to send data without needing to unwrap Arc<Stream>
-        tracing::debug!(
-            "[Client] Writing destination address to stream {}: {}:{}",
-            stream.id(),
-            destination.0,
-            destination.1
-        );
-
-        // Prepare the SOCKS5 address bytes
-        let (addr, port) = destination;
-        let mut addr_bytes = Vec::new();
-
-        if let Ok(ipv4) = addr.parse::<Ipv4Addr>() {
-            // IPv4
-            tracing::trace!("[Client] Writing IPv4 address: {:?}", ipv4);
-            addr_bytes.push(0x01); // ATYP_IPV4
-            addr_bytes.extend_from_slice(&ipv4.octets());
-        } else if let Ok(ipv6) = addr.parse::<Ipv6Addr>() {
-            // IPv6
-            tracing::trace!("[Client] Writing IPv6 address: {:?}", ipv6);
-            addr_bytes.push(0x04); // ATYP_IPV6
-            addr_bytes.extend_from_slice(&ipv6.octets());
-        } else {
-            // Domain name
-            tracing::trace!("[Client] Writing domain name: {}", addr);
-            let domain_bytes = addr.as_bytes();
-            if domain_bytes.len() > 255 {
-                return Err(AnyTlsError::Protocol("Domain name too long".to_string()));
-            }
-            addr_bytes.push(0x03); // ATYP_DOMAIN
-            addr_bytes.push(domain_bytes.len() as u8);
-            addr_bytes.extend_from_slice(domain_bytes);
-        }
-
-        // Write port (2 bytes, big-endian)
-        tracing::trace!("[Client] Writing port: {}", port);
-        addr_bytes.extend_from_slice(&port.to_be_bytes());
-
-        // Install before the first post-SYN open frame: the peer cannot
-        // answer the open before the address, so the owner-end callback is
-        // in place before SYNACK/data/FIN can evict the stream. Local input
-        // validation above still discards the checkout without racing a
-        // callback-mediated return.
-        if let Some(install) = owner_end {
-            session
-                .try_install_owner_end(&stream, install.callback, install.confirm)
-                .await
-                .map_err(|_| AnyTlsError::SessionClosed)?;
-        }
-
-        // Queue the address bytes through the session's single FIFO
-        // writer — fire-and-forget like upstream anytls-go (`streamWrite`
-        // never awaited the wire write). The SYN the open just enqueued
-        // precedes it on the wire; awaiting the queue round-trip here was
-        // pure latency on every stream open.
-        let stream_id = stream.id();
-        tracing::debug!(
-            "[Client] Writing destination address ({} bytes) to stream {}",
-            addr_bytes.len(),
-            stream_id
-        );
-
-        // Queue the address bytes while `buffering` still holds, then a
-        // Flush marker immediately behind them in the session FIFO — the
-        // queue-ordered form of upstream's `buffering = false` after the
-        // address write. The marker, not a plain `disable_buffering()`
-        // here, is what pins the atomic image: while the flag holds, the
-        // session writer accumulates [Settings+SYN+addr] without touching
-        // the wire, and the marker's drain clears the flag inside the
-        // batch so the whole image goes out as ONE padded packet —
-        // independent of how drains interleaved. The eager payload
-        // (below) queues behind the marker and rides the same batch.
-        session
-            .enqueue_data_frame(stream_id, Bytes::from(addr_bytes))
+        let stream = session
+            .open_stream_with_initial_frames(addr_bytes, payload, owner_end_pair)
             .await?;
+        let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
 
-        // Fire-and-forget barrier: the marker's own waiter resolves when
-        // the batch is written; the open needs only its FIFO position.
-        session.enqueue_flush_marker()?;
-
-        tracing::debug!(
-            "[Client] Successfully queued destination address for stream {}",
-            stream_id
-        );
-
-        // Eager payload (e.g. the udp-over-tcp request) goes out in its own
-        // frame — same byte order on the wire as the reference client's
-        // lazy first write.
-        if let Some(payload) = payload
-            && !payload.is_empty()
-        {
-            tracing::debug!(
-                "[Client] Writing {} eager payload bytes to stream {}",
-                payload.len(),
-                stream_id
-            );
-            session.enqueue_data_frame(stream_id, payload).await?;
-        }
         #[cfg(test)]
         session.wait_proxy_open_tail_if_armed().await;
         // Validate while owner-end settlement is still gated. Once this
@@ -366,23 +297,10 @@ impl Client {
         }) {
             return Err(AnyTlsError::SessionClosed);
         }
-        // Hand the stream back now rather than after SYNACK, as the
-        // reference clients do (anytls-go / sing-anytls / mihomo
-        // `CreateProxy`: write the address, return the conn). Waiting here
-        // made every stream pay one extra round trip before the caller
-        // could send its first byte. A refused open still closes the
-        // stream: the session's SynAck arm evicts and closes it on an
-        // error payload, so the caller's next read sees EOF and its next
-        // write fails; the `open_stream` watchdog bounds a silent peer
-        // only for v2+ sessions at sid >= 2 — any SynAck disarms it, so a
-        // sid-1 or sibling-disarmed open has no session-level bound
-        // (upstream `synDone` parity).
+        // Hand the stream back without waiting for SYNACK (anytls-go parity).
+        // A refused open closes the stream on the error SynAck so the caller's
+        // next read sees EOF and next write fails.
         guard.disarm();
-        drop(synack_rx);
-        tracing::debug!(
-            "[Client] Stream {} opened, not waiting for SYNACK",
-            stream_id
-        );
         Ok(stream)
     }
 
@@ -393,18 +311,44 @@ impl Client {
     /// Internal: callers must go through [`create_proxy_stream`] so a
     /// `CheckoutGuard` owns the exclusive checkout.
     async fn create_stream(&self) -> Result<Checkout> {
-        match self.session_pool.checkout() {
-            Ok(checkout) => {
+        const CLOSING_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+        let generation = match self.session_pool.checkout_or_claim_closing_wait() {
+            CheckoutAttempt::CheckedOut(checkout) => {
                 tracing::debug!("[Client] Reusing idle session from pool");
-                Ok(checkout)
+                return Ok(checkout);
             }
-            Err(generation) => {
-                tracing::debug!("[Client] No idle session found, creating new session");
-                self.create_new_session(generation)
-                    .await?
-                    .ok_or(AnyTlsError::SessionClosed)
+            CheckoutAttempt::Dial(generation) => generation,
+            CheckoutAttempt::WaitClosing(_wait_guard) => {
+                let deadline = tokio::time::Instant::now() + CLOSING_RETURN_WAIT;
+                loop {
+                    let notified = self.session_pool.return_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    match self.session_pool.poll_closing_checkout() {
+                        Ok(Some(checkout)) => {
+                            tracing::debug!(
+                                "[Client] Reused session returned during closing micro-wait"
+                            );
+                            return Ok(checkout);
+                        }
+                        Err(generation) => break generation,
+                        Ok(None) => {}
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        match self.session_pool.checkout() {
+                            Ok(checkout) => return Ok(checkout),
+                            Err(generation) => break generation,
+                        }
+                    }
+                }
             }
-        }
+        };
+
+        tracing::debug!("[Client] No idle session found, creating new session");
+        self.create_new_session(generation)
+            .await?
+            .ok_or(AnyTlsError::SessionClosed)
     }
 
     fn owner_end_install(state: &Arc<CheckoutState>) -> OwnerEndInstall {
@@ -609,10 +553,7 @@ impl Client {
         // Split TLS stream into reader and writer
         let (reader, mut writer) = tokio::io::split(tls_stream);
         tracing::trace!("[Client] Sending authentication");
-        let padding = {
-            let guard = self.padding.read().await;
-            Arc::clone(&guard)
-        };
+        let padding = self.padding.load();
         send_authentication(&mut writer, &self.password_hash, &padding).await?;
         tracing::debug!("[Client] Authentication sent successfully");
 
@@ -624,7 +565,7 @@ impl Client {
         let session = Arc::new(Session::new_client(
             reader,
             writer,
-            Arc::clone(&self.padding),
+            self.padding.clone(),
             Some(heartbeat_config),
         ));
 
@@ -812,6 +753,7 @@ impl PooledStream {
         if self.state.is_completed() {
             return Poll::Ready(self.shutdown_result());
         }
+        self.state.mark_closing();
         self.stream.close();
         let wait = self
             .close_wait
@@ -839,6 +781,7 @@ impl PooledStream {
     /// Enqueue FIN and keep the checkout guard alive until owner-end.
     /// A later Drop of this handle is then a no-op.
     pub fn start_close(&mut self) {
+        self.state.mark_closing();
         self.stream.close();
         let Some(guard) = self.guard.take() else {
             return;
@@ -878,6 +821,7 @@ impl PooledStream {
     /// when the Drop guard is still armed; after [`start_close`](Self::start_close)
     /// the spawn owns that guard, so cancel only stops waiting.
     pub async fn close(self) {
+        self.state.mark_closing();
         self.stream.close();
         let notified = self.state.done().notified();
         tokio::pin!(notified);
@@ -976,7 +920,7 @@ mod tests {
     /// relay leg underneath) alive indefinitely.
     ///
     /// The open's SYN/address frames are fire-and-forget now, so the last
-    /// mid-open park is the session writer's 64-permit budget. The test
+    /// mid-open park is the session writer's permit budget. The test
     /// saturates it on a wire the peer never drains, then drops the same
     /// composite `create_proxy_stream_on_tls` builds — an armed guard
     /// around the in-flight `open_proxy_stream` future.
@@ -2907,6 +2851,104 @@ mod tests {
         );
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
         second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_checkout_micro_wait_reuses_returning_session() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        first.start_close();
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .expect("open racing start_close");
+        assert_eq!(
+            second.session().id(),
+            first_id,
+            "closing micro-wait must reuse the returning warm session"
+        );
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_checkout_discard_wakes_waiter_to_redial() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        stats.pause_writes.store(true, Ordering::SeqCst);
+        first.start_close();
+        stats.saw_pause.notified().await;
+
+        let waiter_client = Arc::clone(&client);
+        let waiter = tokio::spawn(async move {
+            waiter_client
+                .create_proxy_stream(("example.com".into(), 443))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        stats.pause_writes.store(false, Ordering::SeqCst);
+        let _ = first.session().close().await;
+
+        let second = waiter.await.unwrap().unwrap();
+        assert_ne!(second.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 2);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_opens_beyond_closing_count_bypass_micro_wait() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        stats.pause_writes.store(true, Ordering::SeqCst);
+        first.start_close();
+        tokio::time::timeout(Duration::from_secs(2), stats.saw_pause.notified())
+            .await
+            .unwrap();
+
+        let attempt = client.session_pool().checkout_or_claim_closing_wait();
+        let CheckoutAttempt::WaitClosing(_claimed) = attempt else {
+            panic!("expected WaitClosing slot for the single closing session");
+        };
+        assert!(matches!(
+            client.session_pool().checkout_or_claim_closing_wait(),
+            CheckoutAttempt::Dial(_)
+        ));
+        drop(_claimed);
+
+        stats.pause_writes.store(false, Ordering::SeqCst);
+        if let Some(waker) = stats.pause_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        let reused = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        assert_eq!(reused.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        reused.close().await;
         wait_pool(&client, 1, 1).await;
     }
 }

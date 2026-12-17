@@ -343,6 +343,7 @@ async fn desktop_listener_consumes_the_exact_validated_route_plan_without_starti
         inet4_address: "172.19.0.1/30".parse().unwrap(),
         inet6_address: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
         auto_route: true,
+        route_exclude_address: Vec::new(),
         route_scope: TunRouteScope::Global,
         outbound_interface: None,
         dns_hijack: false,

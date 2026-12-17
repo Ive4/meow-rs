@@ -10,7 +10,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, interval};
 use tracing::{field, info_span};
 
-/// Configuration for session pool
 #[derive(Debug, Clone)]
 pub struct SessionPoolConfig {
     /// Interval for checking idle sessions (default: 30s)
@@ -35,7 +34,7 @@ impl Default for SessionPoolConfig {
 
 enum LiveState {
     Idle,
-    CheckedOut(u64),
+    CheckedOut { checkout_id: u64, closing: bool },
 }
 
 struct LiveEntry {
@@ -52,6 +51,8 @@ struct PoolState {
     live: HashMap<u64, LiveEntry>,
     /// Idle sessions only, ordered by return seq (newest last).
     idle: BTreeMap<u64, u64>,
+    closing_count: usize,
+    closing_waiters: usize,
     next_seq: u64,
     next_checkout: u64,
 }
@@ -64,11 +65,17 @@ impl PoolState {
         if let Some(seq) = seq {
             self.idle.remove(&seq);
         }
-        self.live.remove(&session_id).map(|e| e.session)
+        self.live.remove(&session_id).map(|e| {
+            if matches!(e.state, LiveState::CheckedOut { closing: true, .. }) {
+                self.closing_count = self.closing_count.saturating_sub(1);
+            }
+            e.session
+        })
     }
 
     fn retire_sessions(&mut self) -> Vec<Arc<Session>> {
         self.generation = self.generation.wrapping_add(1);
+        self.closing_count = 0;
         self.idle.clear();
         self.live.drain().map(|(_, entry)| entry.session).collect()
     }
@@ -78,6 +85,24 @@ pub(crate) struct PoolInner {
     state: Mutex<PoolState>,
     config: SessionPoolConfig,
     this: Weak<PoolInner>,
+    return_notify: Notify,
+}
+
+pub(crate) struct ClosingWaitGuard(Weak<PoolInner>);
+
+impl Drop for ClosingWaitGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade() {
+            let mut state = pool.lock_state();
+            state.closing_waiters = state.closing_waiters.saturating_sub(1);
+        }
+    }
+}
+
+pub(crate) enum CheckoutAttempt {
+    CheckedOut(Checkout),
+    WaitClosing(ClosingWaitGuard),
+    Dial(Uint),
 }
 
 /// Identity of one exclusive checkout.
@@ -126,6 +151,7 @@ pub(crate) struct CheckoutState {
     checkout_id: u64,
     session: Arc<Session>,
     taken: AtomicBool,
+    closing_marked: AtomicBool,
     settled: AtomicU8,
     done: Notify,
     /// Test hook: park [`finish_return`](Self::finish_return) after `taken`
@@ -144,6 +170,7 @@ impl CheckoutState {
             checkout_id: checkout.checkout_id,
             session: Arc::clone(&checkout.session),
             taken: AtomicBool::new(false),
+            closing_marked: AtomicBool::new(false),
             settled: AtomicU8::new(CHECKOUT_UNSETTLED),
             done: Notify::new(),
             #[cfg(test)]
@@ -164,6 +191,16 @@ impl CheckoutState {
 
     pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
+    }
+
+    /// Idempotent.
+    pub(crate) fn mark_closing(&self) {
+        if self.taken.load(Ordering::Acquire) || self.closing_marked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.mark_closing(self.generation, self.session_id, self.checkout_id);
+        }
     }
 
     pub(crate) fn done(&self) -> &Notify {
@@ -255,23 +292,24 @@ impl Default for SessionPool {
 }
 
 impl SessionPool {
-    /// Create a new session pool with default configuration
     pub fn new() -> Self {
         Self::with_config(SessionPoolConfig::default())
     }
 
-    /// Create a new session pool with custom configuration
     pub fn with_config(config: SessionPoolConfig) -> Self {
         let inner = Arc::new_cyclic(|weak| PoolInner {
             state: Mutex::new(PoolState {
                 generation: 0,
                 live: HashMap::new(),
                 idle: BTreeMap::new(),
+                closing_count: 0,
+                closing_waiters: 0,
                 next_seq: 1,
                 next_checkout: 1,
             }),
             config,
             this: weak.clone(),
+            return_notify: Notify::new(),
         });
         let cleanup_task = Mutex::new(Some(Self::start_cleanup_task(&inner)));
         Self {
@@ -284,7 +322,6 @@ impl SessionPool {
         &self.inner
     }
 
-    /// Get the next sequence number
     #[cfg(test)]
     pub fn next_seq(&self) -> u64 {
         let mut state = self.inner.lock_state();
@@ -308,7 +345,14 @@ impl SessionPool {
     /// Linearization is the generation bump plus live drain under the pool
     /// lock. Close itself runs outside the lock.
     pub fn reset(&self) {
-        let stale = self.inner.lock_state().retire_sessions();
+        let (stale, had_closing) = {
+            let mut state = self.inner.lock_state();
+            let had_closing = state.closing_count > 0;
+            (state.retire_sessions(), had_closing)
+        };
+        if had_closing {
+            self.inner.return_notify.notify_waiters();
+        }
         tracing::debug!("[SessionPool] Reset: closing {} sessions", stale.len());
         for session in stale {
             spawn_close(session);
@@ -319,6 +363,18 @@ impl SessionPool {
     /// is the dial ticket captured in the same critical section.
     pub fn checkout(&self) -> Result<Checkout, Uint> {
         self.inner.checkout()
+    }
+
+    pub(crate) fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        self.inner.checkout_or_claim_closing_wait()
+    }
+
+    pub(crate) fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        self.inner.poll_closing_checkout()
+    }
+
+    pub(crate) fn return_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.inner.return_notify.notified()
     }
 
     /// Register a newly dialled session as `CheckedOut` only. Returns `None`
@@ -370,13 +426,11 @@ impl SessionPool {
         );
     }
 
-    /// Get current number of idle sessions
     #[cfg(test)]
     pub fn idle_count(&self) -> usize {
         self.inner.idle_count()
     }
 
-    /// Get current number of live (idle + checked-out) sessions
     #[cfg(test)]
     pub fn live_count(&self) -> usize {
         self.inner.live_count()
@@ -390,7 +444,6 @@ impl SessionPool {
         self.inner.live_count()
     }
 
-    /// Clean up expired idle sessions
     #[cfg(test)]
     pub async fn cleanup_expired(&self) {
         self.inner.cleanup_expired().await;
@@ -457,12 +510,54 @@ impl PoolInner {
             };
             // A panic may have interrupted a transition between the two indexes.
             // Retire that generation before checking out or returning any session.
+            let had_closing = state.closing_count > 0;
             let sessions = state.retire_sessions();
             self.state.clear_poison();
             drop(state);
+            if had_closing {
+                self.return_notify.notify_waiters();
+            }
             for session in sessions {
                 spawn_close(session);
             }
+        }
+    }
+
+    fn pop_idle_locked(
+        &self,
+        state: &mut PoolState,
+        stale: &mut Vec<Arc<Session>>,
+    ) -> Option<Checkout> {
+        let generation = state.generation;
+        loop {
+            let (seq, session_id) = state.idle.iter().next_back().map(|(&s, &id)| (s, id))?;
+            state.idle.remove(&seq);
+            let closed_or_stale = match state.live.get(&session_id) {
+                Some(entry) => entry.session.is_closed() || entry.generation != generation,
+                None => continue,
+            };
+            if closed_or_stale {
+                if let Some(entry) = state.live.remove(&session_id) {
+                    stale.push(entry.session);
+                }
+                continue;
+            }
+            let checkout_id = state.next_checkout;
+            state.next_checkout = state.next_checkout.wrapping_add(1);
+            let entry = state.live.get_mut(&session_id).expect("live entry");
+            entry.state = LiveState::CheckedOut {
+                checkout_id,
+                closing: false,
+            };
+            tracing::debug!("[SessionPool] Checking out idle session (id={session_id})");
+            return Some(Checkout {
+                session: Arc::clone(&entry.session),
+                generation,
+                session_id,
+                checkout_id,
+                pool: self.this.clone(),
+                armed: true,
+            });
         }
     }
 
@@ -470,45 +565,48 @@ impl PoolInner {
         let mut stale = Vec::new();
         let result = {
             let mut state = self.lock_state();
-            let generation = state.generation;
-            loop {
-                let Some((seq, session_id)) =
-                    state.idle.iter().next_back().map(|(&s, &id)| (s, id))
-                else {
-                    break Err(generation);
-                };
-                state.idle.remove(&seq);
-                let checkout_id = state.next_checkout;
-                let Some(entry) = state.live.get_mut(&session_id) else {
-                    continue;
-                };
-                if entry.session.is_closed() || entry.generation != generation {
-                    if let Some(entry) = state.live.remove(&session_id) {
-                        stale.push(entry.session);
-                    }
-                    continue;
-                }
-                entry.state = LiveState::CheckedOut(checkout_id);
-                let session = Arc::clone(&entry.session);
-                state.next_checkout = checkout_id.wrapping_add(1);
-                break Ok(Checkout {
-                    session,
-                    generation,
-                    session_id,
-                    checkout_id,
-                    pool: self.this.clone(),
-                    armed: true,
-                });
+            self.pop_idle_locked(&mut state, &mut stale)
+                .ok_or(state.generation)
+        };
+        for session in stale {
+            spawn_close(session);
+        }
+        result
+    }
+
+    fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.lock_state();
+            if let Some(checkout) = self.pop_idle_locked(&mut state, &mut stale) {
+                CheckoutAttempt::CheckedOut(checkout)
+            } else if state.closing_count > state.closing_waiters {
+                state.closing_waiters += 1;
+                CheckoutAttempt::WaitClosing(ClosingWaitGuard(self.this.clone()))
+            } else {
+                CheckoutAttempt::Dial(state.generation)
             }
         };
         for session in stale {
             spawn_close(session);
         }
-        if let Ok(checkout) = &result {
-            tracing::debug!(
-                "[SessionPool] Checking out idle session (id={})",
-                checkout.session_id
-            );
+        result
+    }
+
+    fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.lock_state();
+            if let Some(checkout) = self.pop_idle_locked(&mut state, &mut stale) {
+                Ok(Some(checkout))
+            } else if state.closing_count == 0 {
+                Err(state.generation)
+            } else {
+                Ok(None)
+            }
+        };
+        for session in stale {
+            spawn_close(session);
         }
         result
     }
@@ -531,7 +629,10 @@ impl PoolInner {
                 seq: 0,
                 idle_since: Instant::now(),
                 generation,
-                state: LiveState::CheckedOut(checkout_id),
+                state: LiveState::CheckedOut {
+                    checkout_id,
+                    closing: false,
+                },
             },
         );
         Some(Checkout {
@@ -544,6 +645,24 @@ impl PoolInner {
         })
     }
 
+    fn mark_closing(&self, generation: Uint, session_id: u64, checkout_id: u64) {
+        let mut state = self.lock_state();
+        if generation != state.generation {
+            return;
+        }
+        if let Some(entry) = state.live.get_mut(&session_id)
+            && let LiveState::CheckedOut {
+                checkout_id: id,
+                closing,
+            } = &mut entry.state
+            && *id == checkout_id
+            && !*closing
+        {
+            *closing = true;
+            state.closing_count += 1;
+        }
+    }
+
     fn return_checkout(
         &self,
         generation: Uint,
@@ -551,14 +670,14 @@ impl PoolInner {
         checkout_id: u64,
         session: &Arc<Session>,
     ) {
-        let to_close = {
+        let (to_close, notify) = {
             let mut state = self.lock_state();
             if generation != state.generation {
                 return;
             }
             let matches = match state.live.get(&session_id) {
                 Some(entry) => {
-                    matches!(entry.state, LiveState::CheckedOut(id) if id == checkout_id)
+                    matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
                 }
                 None => false,
             };
@@ -571,53 +690,83 @@ impl PoolInner {
                     .get(&session_id)
                     .is_some_and(|e| e.session.is_closed())
             {
-                state.take_live(session_id)
+                let was_closing = state.live.get(&session_id).is_some_and(|e| {
+                    matches!(e.state, LiveState::CheckedOut { closing: true, .. })
+                });
+                (state.take_live(session_id), was_closing)
             } else {
                 let seq = state.next_seq;
                 state.next_seq = state.next_seq.wrapping_add(1);
+                let mut was_closing = false;
                 if let Some(entry) = state.live.get_mut(&session_id) {
+                    if matches!(entry.state, LiveState::CheckedOut { closing: true, .. }) {
+                        was_closing = true;
+                    }
                     entry.state = LiveState::Idle;
                     entry.idle_since = Instant::now();
                     entry.seq = seq;
+                }
+                if was_closing {
+                    state.closing_count = state.closing_count.saturating_sub(1);
                 }
                 state.idle.insert(seq, session_id);
                 tracing::debug!(
                     "[SessionPool] Returned session to idle (id={session_id}, idle={})",
                     state.idle.len()
                 );
-                None
+                (None, true)
             }
         };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
         if let Some(session) = to_close {
             spawn_close(session);
         }
     }
 
     fn discard_checkout(&self, generation: Uint, session_id: u64, checkout_id: u64) {
-        let to_close = {
+        let (to_close, notify) = {
             let mut state = self.lock_state();
             if generation != state.generation {
                 return;
             }
             let matches = match state.live.get(&session_id) {
                 Some(entry) => {
-                    matches!(entry.state, LiveState::CheckedOut(id) if id == checkout_id)
+                    matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
                 }
                 None => false,
             };
             if !matches {
                 return;
             }
-            state.take_live(session_id)
+            let was_closing = state
+                .live
+                .get(&session_id)
+                .is_some_and(|e| matches!(e.state, LiveState::CheckedOut { closing: true, .. }));
+            (state.take_live(session_id), was_closing)
         };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
         if let Some(session) = to_close {
             spawn_close(session);
         }
     }
 
     fn unregister_session(&self, session_id: u64) {
-        let mut state = self.lock_state();
-        state.take_live(session_id);
+        let notify = {
+            let mut state = self.lock_state();
+            let was_closing = state
+                .live
+                .get(&session_id)
+                .is_some_and(|e| matches!(e.state, LiveState::CheckedOut { closing: true, .. }));
+            state.take_live(session_id);
+            was_closing
+        };
+        if notify {
+            self.return_notify.notify_waiters();
+        }
     }
 
     fn checkout_is_current(&self, generation: Uint, session_id: u64, checkout_id: u64) -> bool {
@@ -628,7 +777,7 @@ impl PoolInner {
         match state.live.get(&session_id) {
             Some(entry) => {
                 !entry.session.is_closed()
-                    && matches!(entry.state, LiveState::CheckedOut(id) if id == checkout_id)
+                    && matches!(entry.state, LiveState::CheckedOut { checkout_id: id, .. } if id == checkout_id)
             }
             None => false,
         }

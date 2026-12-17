@@ -115,6 +115,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         secret: None,
         config_path,
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -158,6 +159,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -208,6 +210,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         secret: Some(secret.to_string()),
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -830,31 +833,23 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
 async fn ui_wildcard_serves_same_html() {
     let state = test_state_default();
     let app = create_router(state);
-    let resp = app
-        .oneshot(
-            Request::get("/ui/some/path")
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_string(resp).await;
-    assert!(body.contains("<!DOCTYPE html>"));
+    for path in ["/ui", "/ui/", "/ui/some/path"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        let body = body_string(resp).await;
+        assert!(body.contains("<!DOCTYPE html>"), "path={path}");
+    }
 }
 
-// issue #223: when `external-ui` is configured, `/ui` serves the static
-// directory instead of the built-in panel.
-#[tokio::test]
-async fn external_ui_serves_static_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("index.html"),
-        "<html><body>third-party dashboard</body></html>",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("app.js"), "console.log('hi')").unwrap();
-
+fn test_state_with_external_ui(
+    root: std::path::PathBuf,
+    default_subdir: Option<&str>,
+    secret: Option<&str>,
+) -> Arc<AppState> {
     let resolver = Arc::new(Resolver::new(
         vec!["8.8.8.8:53".parse().unwrap()],
         vec![],
@@ -873,11 +868,12 @@ async fn external_ui_serves_static_directory() {
     } = meow_config::rebuild_from_raw(&raw).unwrap();
     tunnel.update_proxies(proxies, Default::default());
     tunnel.update_rules_with_sub_rules(rules, sub_rules);
-    let state = Arc::new(AppState {
+    Arc::new(AppState {
         tunnel,
-        secret: None,
+        secret: secret.map(str::to_owned),
         config_path: Some(String::new()),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -886,28 +882,79 @@ async fn external_ui_serves_static_directory() {
         rule_provider_refresh: Default::default(),
         proxy_provider_refresh: Default::default(),
         listeners: vec![],
-        external_ui: Some(dir.path().to_path_buf()),
+        external_ui: Some(meow_api::ExternalUiConfig {
+            root,
+            default_subdir: default_subdir.map(str::to_owned),
+        }),
         traffic_feed: Default::default(),
         dns_server: Default::default(),
         ui_storage: Default::default(),
         listener_gate: None,
         cors: Default::default(),
-    });
-    let app = create_router(state);
+    })
+}
 
-    // `/ui` resolves index.html in the directory.
+// issue #223 / #1185: flat `external-ui` redirects `/ui` -> `/ui/` (so
+// relative `./_nuxt/...` assets resolve under `/ui/`) and serves files cleanly.
+#[tokio::test]
+async fn external_ui_serves_static_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<html><body>third-party dashboard</body></html>",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("_nuxt")).unwrap();
+    std::fs::write(dir.path().join("_nuxt/app.js"), "console.log('hi')").unwrap();
+
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        None,
+        None,
+    ));
+
+    // Bare `/ui` redirects to `/ui/` (preserving query string).
     let resp = app
         .clone()
         .oneshot(Request::get("/ui").body(axum::body::Body::empty()).unwrap())
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/ui/");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui?hostname=127.0.0.1&port=9090")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/?hostname=127.0.0.1&port=9090"
+    );
+
+    // `/ui/` serves index.html directly.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("third-party dashboard"));
 
-    // A nested asset is served from the directory.
+    // Nested assets resolve relative to `/ui/`.
     let resp = app
+        .clone()
         .oneshot(
-            Request::get("/ui/app.js")
+            Request::get("/ui/_nuxt/app.js")
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -915,6 +962,252 @@ async fn external_ui_serves_static_directory() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_string(resp).await.contains("console.log"));
+
+    // Path traversal outside `external-ui` is rejected.
+    let resp = app
+        .oneshot(
+            Request::get("/ui/../../etc/passwd")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::BAD_REQUEST,
+        "unexpected status: {}",
+        resp.status()
+    );
+}
+
+#[tokio::test]
+async fn external_ui_named_subdir_and_multi_panel_with_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sub, label) in [
+        ("metacubexd", "MetaCubeXD"),
+        ("yacd", "YACD"),
+        ("ui", "NestedUiDir"),
+    ] {
+        let sub_dir = dir.path().join(sub);
+        std::fs::create_dir_all(sub_dir.join("_nuxt")).unwrap();
+        std::fs::write(
+            sub_dir.join("index.html"),
+            format!("<html><body>{label}</body></html>"),
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("_nuxt/entry.js"), format!("/* {label} */")).unwrap();
+    }
+
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        Some("metacubexd"),
+        Some("830125"),
+    ));
+
+    // Unauthenticated `/ui` -> `/ui/` -> `/ui/metacubexd/` (query preserved).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui?secret=830125")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/?secret=830125"
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/?secret=830125")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/metacubexd/?secret=830125"
+    );
+
+    // Subdirectory without trailing slash preserves `/ui` mount prefix and query.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/metacubexd?hostname=127.0.0.1")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_redirection(), "status={}", resp.status());
+    assert_eq!(
+        resp.headers().get("location").unwrap(),
+        "/ui/metacubexd/?hostname=127.0.0.1"
+    );
+
+    // A subdirectory literally named `ui` still keeps the outer `/ui` prefix.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp.status().is_redirection(), "status={}", resp.status());
+    assert_eq!(resp.headers().get("location").unwrap(), "/ui/ui/");
+
+    // Named panel and coexisting sibling panel both serve index.html + assets.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/metacubexd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("MetaCubeXD"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/metacubexd/_nuxt/entry.js")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("/* MetaCubeXD */"));
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/yacd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("YACD"));
+
+    // HEAD works on redirects and index without returning a body.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::head("/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(resp.headers().get("location").unwrap(), "/ui/");
+    assert!(body_string(resp).await.is_empty());
+
+    let resp = app
+        .oneshot(
+            Request::head("/ui/metacubexd/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.is_empty());
+}
+
+#[tokio::test]
+async fn external_ui_root_index_beats_default_subdir_and_lists_dirs_when_absent() {
+    // 1. Flat index.html wins over default_subdir when both exist.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<html>flat-root</html>").unwrap();
+    std::fs::create_dir_all(dir.path().join("metacubexd")).unwrap();
+    std::fs::write(
+        dir.path().join("metacubexd/index.html"),
+        "<html>subdir</html>",
+    )
+    .unwrap();
+
+    let app = create_router(test_state_with_external_ui(
+        dir.path().to_path_buf(),
+        Some("metacubexd"),
+        None,
+    ));
+    let resp = app
+        .oneshot(
+            Request::get("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("flat-root"));
+
+    // 2. Without root index.html or matching default_subdir, `/ui/` renders a
+    //    mihomo-compatible sorted, HTML-escaped directory listing excluding dotfiles.
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir2.path().join("yacd")).unwrap();
+    std::fs::create_dir_all(dir2.path().join("metacubexd")).unwrap();
+    std::fs::create_dir_all(dir2.path().join(".hidden")).unwrap();
+    std::fs::create_dir_all(dir2.path().join("a&b 'c")).unwrap();
+
+    let app2 = create_router(test_state_with_external_ui(
+        dir2.path().to_path_buf(),
+        None,
+        None,
+    ));
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::get("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("content-type").unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("<a href=\"metacubexd/\">metacubexd/</a>"),
+        "{body}"
+    );
+    assert!(body.contains("<a href=\"yacd/\">yacd/</a>"), "{body}");
+    assert!(
+        body.contains("<a href=\"a%26b%20%27c/\">a&amp;b &#39;c/</a>"),
+        "{body}"
+    );
+    assert!(!body.contains(".hidden"), "{body}");
+    assert!(
+        body.find("metacubexd/").unwrap() < body.find("yacd/").unwrap(),
+        "directory index should be sorted: {body}"
+    );
+
+    // HEAD on the directory listing returns 200 with empty body.
+    let resp = app2
+        .oneshot(
+            Request::head("/ui/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.is_empty());
 }
 
 // ── Existing endpoint tests ──────────────────────────────────────
@@ -5931,6 +6224,7 @@ mod delay_support {
             secret: None,
             config_path: Some(config_path),
             raw_config: Arc::new(RwLock::new(test_raw_config())),
+            disk_baseline: Default::default(),
             log_tx: tokio::sync::broadcast::channel(16).0,
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
@@ -5993,6 +6287,7 @@ mod delay_support {
             secret: Some(secret.to_string()),
             config_path: Some(config_path),
             raw_config: Arc::new(RwLock::new(test_raw_config())),
+            disk_baseline: Default::default(),
             log_tx: tokio::sync::broadcast::channel(16).0,
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
@@ -8276,6 +8571,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -8446,6 +8742,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -8554,6 +8851,7 @@ async fn get_dns_query_a_upstream_error_returns_500() {
         secret: None,
         config_path: None,
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -16818,4 +17116,367 @@ async fn post_configs_validate_accepts_valid_and_rejects_invalid_without_mutatin
         state.raw_config.read().rules.as_deref(),
         test_raw_config().rules.as_deref()
     );
+}
+
+#[tokio::test]
+async fn save_config_preserves_out_of_band_listeners_added_on_disk() {
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yaml");
+    let cfg_path_str = cfg_path.to_str().unwrap().to_string();
+
+    let boot_yaml = "\
+external-controller: 127.0.0.1:9090
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, boot_yaml).unwrap();
+    let (boot_raw, boot_hash) = meow_config::load_raw_config_with_hash(&cfg_path_str)
+        .await
+        .unwrap();
+
+    let state = test_state_with_backing(boot_raw.clone(), Some(cfg_path_str.clone()));
+    state.disk_baseline.reset_from_disk(boot_raw, boot_hash);
+
+    let edited_on_disk = "\
+external-controller: 127.0.0.1:9090
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+  - name: ss
+    type: shadowsocks
+    port: 11080
+    listen: '::'
+    password: test
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, edited_on_disk).unwrap();
+
+    let resp = patch_configs(&state, serde_json::json!({"mode": "global"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    for _ in 0..2 {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/save")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved.contains("null"), "{saved}");
+    let parsed = meow_config::parse_raw_yaml(&saved).unwrap();
+    assert_eq!(parsed.mode.as_deref(), Some("global"));
+    let listeners = parsed.listeners.unwrap();
+    assert_eq!(listeners.len(), 2);
+    assert_eq!(listeners[0].name, "tproxy-lan");
+    assert_eq!(listeners[1].name, "ss");
+    assert_eq!(listeners[1].port, Some(11080));
+    assert_eq!(listeners[1].password.as_deref(), Some("test"));
+
+    std::fs::write(&cfg_path, "listeners: [\n").unwrap();
+    let broken_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(broken_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "listeners: [\n"
+    );
+}
+
+#[tokio::test]
+async fn put_configs_same_path_resets_baseline_while_payload_replaces_disk_on_save() {
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yaml");
+    let cfg_path_str = cfg_path.to_str().unwrap().to_string();
+
+    let boot_yaml = "mode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&cfg_path, boot_yaml).unwrap();
+    let (boot_raw, boot_hash) = meow_config::load_raw_config_with_hash(&cfg_path_str)
+        .await
+        .unwrap();
+    let state = test_state_with_backing(boot_raw.clone(), Some(cfg_path_str.clone()));
+    state.disk_baseline.reset_from_disk(boot_raw, boot_hash);
+
+    let reloaded_disk = "\
+mode: rule
+listeners:
+  - name: mixed-in
+    type: mixed
+    port: 17890
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, reloaded_disk).unwrap();
+    let put_path_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"path": cfg_path_str}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_path_resp.status(), StatusCode::NO_CONTENT);
+
+    let disk_with_second_listener = "\
+mode: rule
+listeners:
+  - name: mixed-in
+    type: mixed
+    port: 17890
+  - name: socks-in
+    type: socks
+    port: 17891
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, disk_with_second_listener).unwrap();
+    let patch_resp = patch_configs(&state, serde_json::json!({"mode": "direct"})).await;
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+
+    let save_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let after_path_save = meow_config::load_raw_config(&cfg_path_str).await.unwrap();
+    assert_eq!(after_path_save.mode.as_deref(), Some("direct"));
+    assert_eq!(after_path_save.listeners.as_ref().unwrap().len(), 2);
+
+    let replacement = "mode: global\nrules:\n  - MATCH,DIRECT\n";
+    let put_payload_resp = put_configs_payload(&state, replacement, "").await;
+    assert_eq!(put_payload_resp.status(), StatusCode::NO_CONTENT);
+
+    let save_replaced_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_replaced_resp.status(), StatusCode::OK);
+    let after_payload_save = meow_config::load_raw_config(&cfg_path_str).await.unwrap();
+    assert_eq!(after_payload_save.mode.as_deref(), Some("global"));
+    assert!(after_payload_save.listeners.is_none());
+}
+
+#[tokio::test]
+async fn inline_proxy_provider_api_and_put_configs_reload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+
+    let yaml_v1 = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: n1
+        type: http
+        server: 127.0.0.1
+        port: 8080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_v1, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // GET /providers/proxies/inline-nodes reports Inline vehicle and loaded node.
+    let resp = api_call(&state, "GET", "/providers/proxies/inline-nodes").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info = body_json(resp).await;
+    assert_eq!(info["vehicleType"], "Inline");
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["n1"]);
+
+    // PUT /providers/proxies/inline-nodes is a clean 204 no-op.
+    let resp = api_call(&state, "PUT", "/providers/proxies/inline-nodes").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // PUT /configs with updated inline payload replaces the live provider's members.
+    let yaml_v2 = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: n2
+        type: socks5
+        server: 127.0.0.1
+        port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_v2, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let info = body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["n2"]);
+
+    // PUT /configs adding interval > 0 to a live inline provider under strict fails 400.
+    let yaml_bad = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    interval: 60
+    payload:
+      - name: n2
+        type: socks5
+        server: 127.0.0.1
+        port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_bad, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // PUT /configs with scalar items in inline payload fails 400 even under default lenient mode.
+    let yaml_scalar_payload = r#"
+mode: rule
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#n1"
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_scalar_payload, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn inline_proxy_provider_strict_escalation_rejects_leniently_degraded_payload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+
+    let inline_block = r#"
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: good-node
+        type: http
+        server: 127.0.0.1
+        port: 8080
+      - name: bad-node
+        type: unknown-proto-xyz
+        server: 127.0.0.1
+        port: 8081
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+
+    // 1. Lenient load (default strict: false) warn-skips the malformed node and serves good-node.
+    let yaml_lenient = format!("mode: rule\nstrict: false\n{inline_block}");
+    let resp = put_configs_payload(&state, &yaml_lenient, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let info = body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["good-node"]);
+
+    // 2. Flipping strict: true with the exact same inline definition must NOT reuse the
+    // leniently-degraded provider — it must rebuild, run initial_load_blocking(true), and
+    // reject the malformed node with 400 while leaving the live provider intact.
+    let yaml_strict = format!("mode: rule\nstrict: true\n{inline_block}");
+    let resp = put_configs_payload(&state, &yaml_strict, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let info_after =
+        body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names_after: Vec<&str> = info_after["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names_after, vec!["good-node"]);
 }

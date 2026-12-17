@@ -1194,20 +1194,42 @@ fn listener_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
     )
 }
 
+fn update_disk_baseline(state: &AppState, disk_source: Option<(RawConfig, [u8; 32])>) {
+    if let Some((base, sha256)) = disk_source {
+        state.disk_baseline.reset_from_disk(base, sha256);
+    } else {
+        state.disk_baseline.mark_full_replace();
+    }
+}
+
 fn local_application_rules_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
-    raw_equal_ignoring_keys(
-        old,
-        candidate,
-        &[
-            "local-application-rules",
-            "find-process-mode",
-            "log-level",
-            "mode",
-        ],
-    )
+    old.local_application_rules != candidate.local_application_rules
+        && raw_equal_ignoring_keys(
+            old,
+            candidate,
+            &[
+                "local-application-rules",
+                "find-process-mode",
+                "log-level",
+                "mode",
+            ],
+        )
 }
 
 fn rules_only_change(old: &RawConfig, candidate: &RawConfig) -> bool {
+    // At least one rule/policy key must differ; an identical RawConfig reload
+    // (such as reloading after editing a `file:` provider or side-loading a
+    // provider into `state.proxy_providers`) must take the full rebuild path.
+    let rule_section_changed = old.rules != candidate.rules
+        || old.sub_rules != candidate.sub_rules
+        || old.local_application_rules != candidate.local_application_rules
+        || old.mode != candidate.mode
+        || old.find_process_mode != candidate.find_process_mode
+        || old.log_level != candidate.log_level
+        || old.connection_notes != candidate.connection_notes;
+    if !rule_section_changed {
+        return false;
+    }
     // `#name`/`rule-set:` DNS entries capture generation-bound adapters/providers
     // that expect a full resolver rebuild on route commits (#533).
     if !old.subscriptions.as_deref().is_none_or(<[_]>::is_empty)
@@ -1568,8 +1590,15 @@ pub(super) async fn put_configs(
                         "encrypted configuration must be decrypted before reload".to_string()
                     );
                 }
-                meow_config::parse_raw_config_bytes(&document, "config file")
-                    .map_err(|e| format!("config parse error: {e}"))
+                let sha256 = meow_config::sha256_bytes(&document);
+                let same_backing = current_config_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|cur| std::fs::canonicalize(cur).ok())
+                    .is_some_and(|canon_cur| canon_cur == resolved);
+                let raw = meow_config::parse_raw_config_bytes(&document, "config file")
+                    .map_err(|e| format!("config parse error: {e}"))?;
+                Ok((raw, same_backing.then_some(sha256)))
             })
             .await
         }
@@ -1581,8 +1610,9 @@ pub(super) async fn put_configs(
                         "encrypted configuration must be decrypted before reload".to_string()
                     );
                 }
-                meow_config::parse_raw_config_bytes(&document, "config payload")
-                    .map_err(|e| format!("config parse error: {e}"))
+                let raw = meow_config::parse_raw_config_bytes(&document, "config payload")
+                    .map_err(|e| format!("config parse error: {e}"))?;
+                Ok((raw, None))
             })
             .await
         }
@@ -1597,7 +1627,7 @@ pub(super) async fn put_configs(
     // YAML syntax check — always 400 even with force=true (per spec).
     // `parse_raw_config_bytes` applies the nesting-depth guard and merge-key
     // expansion the file-load path gets (issue #648 review).
-    let mut raw_config: RawConfig = match parsed {
+    let (mut raw_config, source_disk_sha256): (RawConfig, Option<[u8; 32]>) = match parsed {
         Ok(Ok(c)) => c,
         Ok(Err(msg)) => return reload_rejected(StatusCode::BAD_REQUEST, &msg),
         Err(join) => {
@@ -1775,6 +1805,7 @@ pub(super) async fn put_configs(
     } else {
         None
     };
+    let mut disk_parsed_base = source_disk_sha256.map(|_| raw_config.clone());
     #[cfg(feature = "listener-mixed")]
     if let Some(update) =
         tcp_listeners.take_if(|_| listener_only_change(&state.raw_config.read(), &raw_config))
@@ -1803,6 +1834,7 @@ pub(super) async fn put_configs(
             update.publish();
         })
         .await;
+        update_disk_baseline(&state, disk_parsed_base.zip(source_disk_sha256));
         config_change("Replaced TCP listeners".into()).record();
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -1867,6 +1899,7 @@ pub(super) async fn put_configs(
                 *guard = raw_config;
             })
             .await;
+            update_disk_baseline(&state, disk_parsed_base.zip(source_disk_sha256));
             apply_put_log_level(new_log_level);
             reload_succeeded(reload_counts, &[], 0).record();
             return StatusCode::NO_CONTENT.into_response();
@@ -1933,6 +1966,7 @@ pub(super) async fn put_configs(
                 dropped
             })
             .await;
+            update_disk_baseline(&state, disk_parsed_base.zip(source_disk_sha256));
             apply_put_log_level(new_log_level);
             reload_succeeded(reload_counts, &[], dropped).record();
             return StatusCode::NO_CONTENT.into_response();
@@ -2102,6 +2136,9 @@ pub(super) async fn put_configs(
             tracing::warn!("config reload: {e}; retrying ECH preresolve leniently under force");
             forced.push(e.to_string());
             let _ = meow_config::ech_dns::preresolve_ech(ps, false).await;
+        }
+        if let Some(base) = disk_parsed_base.as_mut() {
+            base.proxies = Some(ps.clone());
         }
     }
 
@@ -2691,6 +2728,7 @@ pub(super) async fn put_configs(
         if let Err((status, msg)) = receipt {
             return reload_rejected(status, &msg);
         }
+        update_disk_baseline(&state, disk_parsed_base.zip(source_disk_sha256));
         logbook::event(
             logbook::kind::CONFIG_RELOAD,
             Level::Error,
@@ -2953,6 +2991,7 @@ pub(super) async fn put_configs(
         Ok(receipt) => receipt,
         Err((status, msg)) => return reload_rejected(status, &msg),
     };
+    update_disk_baseline(&state, disk_parsed_base.zip(source_disk_sha256));
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 

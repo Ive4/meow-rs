@@ -198,6 +198,7 @@ impl ProxyPacketConn for CountedPacketConn {
 
     fn close(&self) -> meow_common::Result<()> {
         self.counters.close();
+        self.stats.end_udp_flow(self.id, &self.counters);
         self.conn.close()
     }
 

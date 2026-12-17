@@ -54,8 +54,8 @@ mod unix_tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let socket = socket2::SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
-        assert_eq!(socket.keepalive_time().unwrap().as_secs(), 11);
-        assert_eq!(socket.keepalive_interval().unwrap().as_secs(), 37);
+        assert_eq!(socket.tcp_keepalive_time().unwrap().as_secs(), 11);
+        assert_eq!(socket.tcp_keepalive_interval().unwrap().as_secs(), 37);
     }
 
     /// Records every fd handed to it; never fails.

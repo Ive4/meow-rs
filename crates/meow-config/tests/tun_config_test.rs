@@ -727,17 +727,25 @@ async fn route_exclusions_are_validated_and_normalized() {
         vec!["192.0.2.0/24".parse::<ipnet::IpNet>().unwrap()]
     );
     for yaml in [
-        "tun: {auto-route: false, route-exclude-address: [192.0.2.0/24]}",
+        "tun: {enable: true, auto-route: false, route-exclude-address: [192.0.2.0/24]}",
         "tun: {auto-route: fake-ip, route-exclude-address: [invalid]}",
         "tun: {auto-route: fake-ip, inet4-address: 192.0.2.1/30, route-exclude-address: [192.0.2.2/32]}",
         "listeners: [{name: test, type: tun, auto-route: false, route-exclude-address: [192.0.2.0/24]}]",
     ] {
         assert!(expect_load_err(yaml).await.contains("route-exclude-address"), "{yaml}");
     }
-    let global =
-        load_config_from_str("tun: {auto-route: true, route-exclude-address: [192.0.2.0/24]}")
-            .await;
-    assert_eq!(global.is_ok(), cfg!(target_os = "linux"));
+    // Fork (`f7e1ee89`) permits dormant route lists when top-level `tun.enable: false`
+    // and supports `route-exclude-address` in `auto-route: true` (global) via `TunRouteLists`.
+    load_config_from_str(
+        "tun: {enable: false, auto-route: false, route-exclude-address: [192.0.2.0/24]}",
+    )
+    .await
+    .unwrap();
+    let _global = load_config_from_str(
+        "tun: {enable: true, auto-route: true, route-exclude-address: [192.0.2.0/24]}",
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

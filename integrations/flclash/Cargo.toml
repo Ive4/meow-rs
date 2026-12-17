@@ -70,7 +70,7 @@ sysinfo = "0.32"
 zstd = "0.14"
 ipnet = "2"
 maxminddb = "0.27"
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 boring = "=5.2.0"
 quiche = "=0.30.0"

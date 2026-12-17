@@ -69,6 +69,10 @@ struct Args {
     #[arg(long, default_value = "1000")]
     latency_iterations: usize,
 
+    /// Number of measured 64 MB bulk samples for direct/proxied throughput (median reported)
+    #[arg(long, default_value_t = bench_throughput::BULK_MEASURE_ROUNDS)]
+    bulk_samples: usize,
+
     /// Concurrency for connection-rate test
     #[arg(long, default_value = "64")]
     concurrency: usize,
@@ -644,7 +648,13 @@ async fn run_workloads(
     // W1 — Throughput
     eprintln!("[{target_name}] benchmarking throughput...");
     let throughput = if run_all || only == "throughput" {
-        bench_throughput::bench_throughput(proxy_addr, echo_addr).await?
+        bench_throughput::bench_throughput_with_bulk(
+            proxy_addr,
+            echo_addr,
+            bench_throughput::BULK_WARMUP_ROUNDS,
+            args.bulk_samples,
+        )
+        .await?
     } else {
         vec![]
     };
@@ -760,6 +770,7 @@ async fn run_workloads(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    anyhow::ensure!(args.bulk_samples > 0, "--bulk-samples must be at least 1");
     let only = args.only.as_deref();
 
     // Reject unknown/partially-specified legs up front — a typo'd `--only`

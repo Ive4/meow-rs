@@ -67,7 +67,7 @@ routing untouched.
 | `GET /group[/{name}]` | Compatible | Lists and returns groups only. |
 | `GET /group/{name}/delay` | Compatible | Unfixes automatic groups before the batch probe; maps each member that passed within `timeout` to its delay, leaving out the rest, and is 504 only when none passed. |
 | `GET /traffic` | Compatible | HTTP newline-delimited JSON and WebSocket, including current and total counters. |
-| `GET /connections` | Compatible | HTTP snapshots and WebSocket updates include live TCP connections and routed UDP sessions. Each UDP session has one ID and cumulative payload counters. `metadata.dscp` is `0` when the inbound saw none. |
+| `GET /connections` | Compatible | HTTP snapshots and WebSocket updates include live TCP connections and routed UDP sessions (with matched rule, committed proxy chain, sniffed/request host, and cumulative payload counters). `metadata.dscp` is always a number (`0` when the inbound saw none). |
 | `DELETE /connections[/{id}]` | Compatible | Closes one or all tracked TCP and UDP connections. The next datagram for a closed UDP session can open a new one. |
 | `GET /logs` | Compatible | HTTP/WebSocket and plain/structured formats are supported. |
 | `GET /memory` | Compatible | HTTP/WebSocket; each client starts with the mihomo-compatible zero frame. |

@@ -577,6 +577,7 @@ impl ProxyAdapter for AutoGroup {
             && (self.options.resilience.dial_failover || self.options.resilience.hedge_dial);
 
         let (winner, conn) = if use_resilience {
+            super::note_dial_pick(&self.name, &proxy);
             let candidates =
                 self.ranked_candidates(&proxy, self.options.resilience.max_attempts.max(1));
             match dial_tcp_with_resilience(
@@ -588,6 +589,9 @@ impl ProxyAdapter for AutoGroup {
             .await
             {
                 Ok(pair) => {
+                    if pair.0.name() != proxy.name() && pair.0.members().is_none() {
+                        super::note_dial_pick(&self.name, &pair.0);
+                    }
                     self.dial_failures.on_success();
                     pair
                 }

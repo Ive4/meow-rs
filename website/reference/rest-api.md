@@ -63,6 +63,7 @@ static files instead.
 | `GET` | `/proxies` | All proxies and groups (provider nodes are listed under `/providers/proxies`) |
 | `GET` | `/proxies/{name}` | One proxy/group (name, type, alive, history, udp, `provider-name`; groups add `all`, `now`, `hidden`, `icon`); also finds a provider node |
 | `PUT` | `/proxies/{name}` | Select a member in a group — body `{ "name": "member" }` → 204 |
+| `DELETE` | `/proxies/{name}` | Unfix a manually pinned member in a URLTest or Fallback group → 204 |
 | `GET` | `/proxies/{name}/delay` | Probe delay — query `url`, `timeout`, `expected`; also probes a provider node |
 | `GET` | `/group/{name}/delay` | Probe every member of a group — same query; `{ "member": delay }` for the members that passed within `timeout`, 504 when none did |
 | `GET` | `/proxies/{name}/chain-health` | Probe a proxy chained through each member of `dialer` (a group, or one proxy) — query `dialer`, `url`, `timeout`, `expected`; see [Chain health](#chain-health) |
@@ -151,7 +152,8 @@ evicting the least recently written first.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/connections` | HTTP snapshot or WebSocket updates with totals and per-flow metadata, rule, chain and payload counters for TCP and routed UDP. `metadata.dscp` is `0` when the inbound saw none. |
+| `GET` | `/connections` | HTTP snapshot or WebSocket updates with totals and per-flow `metadata`, `chains`, `rule`, and payload counters for TCP and routed UDP. `metadata.dscp` is `0` when the inbound saw none. |
+| `GET` | `/connections/{id}` | Single connection detail including connection notes (when `connection-notes: true`) |
 | `DELETE` | `/connections` | Close all connections → 204 |
 | `DELETE` | `/connections/{id}` | Close one connection by UUID → 204 |
 
@@ -163,8 +165,8 @@ flows when `connection-notes: true` enabled recording for the flow.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/configs` | Current `mode`, `log-level`, ports, controller, `tun`, `sniffing` (resolved — the deprecated `tproxy-sni` alias counts as enabled), `skip-auth-prefixes` |
-| `PATCH` | `/configs` | Update `mode`, `log-level` and/or `tun` → 204 (below) |
+| `GET` | `/configs` | Current `mode`, `log-level`, ports, controller, `tun`, `sniffing` (resolved — the deprecated `tproxy-sni` alias counts as enabled), `skip-auth-prefixes`, `routing-mark`, `interface-name`, `global-ua`, `global-client-fingerprint`, `tcp-concurrent`, `find-process-mode`, `keep-alive-*`, `profile`, `ntp` |
+| `PATCH` | `/configs` | Update live settings (`mode`, `log-level`, `tun`, `routing-mark`, `interface-name`, `global-ua`, `tcp-concurrent`, `find-process-mode`, `keep-alive-idle`, `keep-alive-interval`, `disable-keep-alive`) → 204 |
 | `PUT` | `/configs` | Hot-reload the whole config (below) |
 | `POST` | `/configs/modules/preview` | Preview ordered rules, Hosts, and DNS overlays from a base64 YAML `payload` → 200 |
 | `POST` | `/api/config/save` | Persist the current config to disk (400 when the daemon was started via `--config-string` — there is no backing file) |
@@ -196,11 +198,16 @@ For `subscriptions:` entries kept by name+URL the daemon carries its
 `applied-*` contribution tracking forward — a PUT that omits those
 bookkeeping fields does not orphan the subscription's tracked content.
 
-## Traffic & metrics
+## Traffic, metrics & logbook
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/traffic` | Cumulative `{ up, down }` bytes |
+| `GET` | `/traffic` | Live `{ up, down }` traffic stream (HTTP streaming or WS upgrade) |
+| `GET` | `/statistics` | Cumulative upload/download totals since start, per proxy (including front hops in `dialer-proxy` chains) |
+| `GET` | `/traffic/ledger` | Persistent per-day traffic totals by host, leaf policy, and interface (62-day SQLite retention; `traffic-ledger` feature, in `full`) |
+| `DELETE` | `/traffic/ledger` | Clear persisted traffic ledger entries → 204 |
+| `GET` | `/logbook` | Persistent engine event log (`?level=`, `?kind=`, `?subject=`, `?before=`, `?since=`, `?limit=`; `logbook` feature, in `full`) |
+| `DELETE` | `/logbook` | Clear persisted logbook entries → 204 |
 | `GET` | `/metrics` | Prometheus exposition (traffic, active connections, proxy alive/delay, rule matches, RSS, build info) |
 
 ## DNS & caches
@@ -209,6 +216,7 @@ bookkeeping fields does not orphan the subscription's tracked content.
 | --- | --- | --- |
 | `GET` | `/dns/query` | Resolve `name` (optional `type`, default `A`) → mihomo DNS JSON `{ Status, Question, TC/RD/RA/AD/CD, Answer?, Authority?, Additional? }` — non-A/AAAA types relay the upstream response sections verbatim |
 | `POST` | `/dns/query` | Legacy resolve — body `{ name, type? }` (`type` ignored) → `{ name, answer }` |
+| `GET` | `/dns/results` | Dump cached DNS entries (`?search=`, `?limit=`) |
 | `POST` | `/cache/dns/flush` | Clear the DNS cache → 204 |
 | `POST` | `/cache/fakeip/flush` | Clear FakeIP allocations → 204 |
 

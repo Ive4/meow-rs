@@ -162,15 +162,18 @@ impl AuthorizedApplicationTransport {
     {
         let (metadata, image) = self.admit(flow, Network::Tcp)?;
         let inner = self.tunnel.inner();
-        let result = self
-            .lease
-            .run(private_routing(crate::tcp::route_application_tcp(
-                inner,
-                &mut stream,
-                metadata,
-                image,
-            )))
-            .await;
+        // Box the inner relay future so its debug state machine does not
+        // exhaust Tokio's default 2 MiB worker/test thread stack.
+        let result = Box::pin(
+            self.lease
+                .run(private_routing(crate::tcp::route_application_tcp(
+                    inner,
+                    &mut stream,
+                    metadata,
+                    image,
+                ))),
+        )
+        .await;
         self.finish_flow(Network::Tcp, result)
     }
 
@@ -186,7 +189,7 @@ impl AuthorizedApplicationTransport {
         let (metadata, image) = self.admit(flow, Network::Udp)?;
         let inner = self.tunnel.inner();
         let mut flush = inner.udp_flush_watch();
-        let result = private_routing(async {
+        let result = Box::pin(private_routing(async {
             // Keep ownership beyond the cancellable packet pumps. Once they
             // are gone, close the outbound and settle any writes it accepted.
             let mut relay = UdpRelay::default();
@@ -196,13 +199,13 @@ impl AuthorizedApplicationTransport {
                     tokio::select! {
                         biased;
                         () = flush.flushed() => Err(io::Error::from(ErrorKind::ConnectionAborted)),
-                        result = relay_udp(inner, metadata, image, original_destination, stream, &mut relay) => result,
+                        result = Box::pin(relay_udp(inner, metadata, image, original_destination, stream, &mut relay)) => result,
                     }
                 })
                 .await;
             relay.finish().await;
             result
-        })
+        }))
         .await;
         self.finish_flow(Network::Udp, result)
     }
