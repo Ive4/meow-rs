@@ -181,6 +181,10 @@ async fn handle_http_inner(
 
     let method = request.method;
     let target = request.target;
+    let in_ip = stream
+        .local_addr()
+        .ok()
+        .map(|addr| addr.ip().to_canonical());
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // HTTPS CONNECT
@@ -205,6 +209,7 @@ async fn handle_http_inner(
             in_name: in_name.into(),
             in_port,
             in_user: in_user.as_deref().map(Into::into),
+            in_ip,
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before the
@@ -312,6 +317,7 @@ async fn handle_http_inner(
             in_name: in_name.into(),
             in_port,
             in_user: in_user.as_deref().map(Into::into),
+            in_ip,
             ..Default::default()
         };
         // The named listener's `proxy:`/`rule:` override stamps before the
@@ -338,7 +344,7 @@ async fn handle_http_inner(
 
         let inner = tunnel.inner();
         let admission = inner.tcp_admission();
-        let routing = inner.routing_view();
+        let routing = inner.routing_view_for_inbound_tcp(&metadata).await;
         if !prepare_tcp_route_on(inner, &routing, &mut metadata) {
             write_bad_gateway(&mut stream).await?;
             return Err("unmapped fake-ip destination".into());

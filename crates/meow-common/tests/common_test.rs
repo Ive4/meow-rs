@@ -174,6 +174,7 @@ fn test_metadata_default() {
     assert_eq!(m.src_port, 0);
     assert_eq!(m.dst_port, 0);
     assert!(m.host.is_empty());
+    assert!(m.in_ip.is_none());
     assert_eq!(m.dns_mode, DnsMode::Normal);
 }
 
@@ -305,6 +306,7 @@ fn test_metadata_pure_clears_extra_fields() {
         sniff_decision: sniffer::SniffDecision::OverrideDestination,
         in_name: "mixed-in".into(),
         in_port: 7890,
+        in_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
         special_route: InboundRouteOverride::new(Some("special"), None).map(std::sync::Arc::new),
         internal: true,
         ..Default::default()
@@ -331,6 +333,7 @@ fn test_metadata_pure_clears_extra_fields() {
     assert_eq!(pure.sniff_decision, sniffer::SniffDecision::Default);
     assert!(pure.in_name.is_empty());
     assert_eq!(pure.in_port, 0);
+    assert!(pure.in_ip.is_none());
     assert!(pure.special_route.is_none());
     // Zero-sized JSON compat fields still emit empty arrays for dashboards.
     let json = serde_json::to_value(&pure).unwrap();
@@ -510,6 +513,33 @@ fn test_metadata_internal_never_serializes() {
     assert!(!forged.internal, "forged internal field is ignored");
 }
 
+#[test]
+fn test_metadata_in_ip_never_serializes() {
+    let m = Metadata {
+        in_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(!json.contains("in_ip"), "in_ip must not serialize: {json}");
+    assert!(
+        !json.contains("inboundIp") && !json.contains("127.0.0.1"),
+        "in_ip must not appear in /connections JSON: {json}"
+    );
+
+    let deserialized: Metadata = serde_json::from_str(&json).unwrap();
+    assert!(
+        deserialized.in_ip.is_none(),
+        "absent field defaults to None"
+    );
+
+    let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    v.as_object_mut()
+        .unwrap()
+        .insert("in_ip".to_string(), serde_json::json!("127.0.0.1"));
+    let forged: Metadata = serde_json::from_value(v).unwrap();
+    assert!(forged.in_ip.is_none(), "forged in_ip field is ignored");
+}
+
 // ============================================================
 // MeowError
 // ============================================================
@@ -568,7 +598,12 @@ fn test_error_from_io() {
 /// flow, never written or read in production) replaced with zero-sized
 /// `EmptyGeoIp` JSON compatibility markers (`"sourceGeoIP": []` /
 /// `"destinationGeoIP": []`).
+///
+/// 224 → 240 B: `in_ip: Option<IpAddr>` (17 B) — canonical local IP of the
+/// accepted inbound socket (`None` for TUN/internal flows, `#[serde(skip)]`)
+/// needed so loopback local-application attribution can verify `src_ip` and
+/// `in_ip` are both loopback without guessing listener bind addresses.
 #[test]
-fn metadata_stays_224_bytes() {
-    assert_eq!(std::mem::size_of::<meow_common::Metadata>(), 224);
+fn metadata_stays_240_bytes() {
+    assert_eq!(std::mem::size_of::<meow_common::Metadata>(), 240);
 }

@@ -17,6 +17,7 @@ pub const KERNEL_CAPABILITIES: &[&str] = &[
     "scoped-provider",
     "group-member-health",
     "traffic-ledger-v2",
+    "local-app-loopback-ingress",
 ];
 
 /// Largest `u64` seconds value a config field may carry into

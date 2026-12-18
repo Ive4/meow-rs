@@ -129,6 +129,10 @@ pub async fn handle_socks5(
 
     match outcome {
         HandshakeOutcome::Connect { mut metadata } => {
+            metadata.in_ip = stream
+                .local_addr()
+                .ok()
+                .map(|addr| addr.ip().to_canonical());
             if hbuf.leftover().is_empty() {
                 if let Some(rt) = sniffer {
                     rt.sniff(&stream, &mut metadata).await;

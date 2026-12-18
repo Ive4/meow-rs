@@ -16357,6 +16357,8 @@ async fn version_reports_cross_subscription_lb_capabilities() {
         "lb-dial-failover",
         "scoped-provider",
         "group-member-health",
+        "traffic-ledger-v2",
+        "local-app-loopback-ingress",
     ] {
         assert!(
             caps.contains(&expected),

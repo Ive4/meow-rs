@@ -84,6 +84,7 @@ pub struct RoutingView {
 
 enum ManagedOwner {
     Tun(Arc<ManagedProcess>),
+    Loopback(Arc<ManagedProcess>),
     #[cfg(any(
         target_os = "windows",
         target_os = "macos",
@@ -99,6 +100,12 @@ impl RoutingView {
         self
     }
 
+    /// Attach the current owner observed at local loopback inbound admission.
+    pub fn with_managed_loopback_process(mut self, owner: Option<Arc<ManagedProcess>>) -> Self {
+        self.managed_owner = owner.map(ManagedOwner::Loopback);
+        self
+    }
+
     #[cfg(any(
         target_os = "windows",
         target_os = "macos",
@@ -108,6 +115,30 @@ impl RoutingView {
         self.managed_owner = image.map(ManagedOwner::Application);
         self
     }
+}
+
+fn loopback_owner_endpoints(metadata: &Metadata) -> Option<(SocketAddr, SocketAddr)> {
+    match metadata.conn_type {
+        meow_common::ConnType::Http
+        | meow_common::ConnType::Https
+        | meow_common::ConnType::Socks5 => {}
+        _ => return None,
+    }
+    let (Some(src_ip), Some(in_ip)) = (metadata.src_ip, metadata.in_ip) else {
+        return None;
+    };
+    if metadata.src_port == 0 || metadata.in_port == 0 {
+        return None;
+    }
+    let src = src_ip.to_canonical();
+    let in_ip = in_ip.to_canonical();
+    if !src.is_loopback() || !in_ip.is_loopback() {
+        return None;
+    }
+    Some((
+        SocketAddr::new(src, metadata.src_port),
+        SocketAddr::new(in_ip, metadata.in_port),
+    ))
 }
 
 impl RouteTable {
@@ -419,9 +450,23 @@ impl TunnelInner {
             && *self.mode.read() == TunnelMode::Rule
     }
 
-    pub(crate) async fn capture_tun_tcp_owner(&self, view: &mut RoutingView, metadata: &Metadata) {
+    /// Build a routing snapshot and populate local managed-application owner
+    /// evidence when the inbound metadata qualifies (TUN 4-tuple or loopback
+    /// HTTP/HTTPS/SOCKS5 4-tuple).
+    pub async fn routing_view_for_inbound_tcp(&self, metadata: &Metadata) -> RoutingView {
+        let mut view = self.routing_view();
+        self.capture_managed_tcp_owner(&mut view, metadata).await;
+        view
+    }
+
+    pub(crate) async fn capture_managed_tcp_owner(
+        &self,
+        view: &mut RoutingView,
+        metadata: &Metadata,
+    ) {
         if view.route.local_application_rules.is_none()
-            || metadata.conn_type != meow_common::ConnType::Tun
+            || !meow_common::process_lookup::PROCESS_LOOKUP_SUPPORTED
+            || cfg!(target_env = "ohos")
             || metadata.is_internal()
             || !metadata.special_proxy().is_empty()
             || !metadata.special_rules().is_empty()
@@ -429,16 +474,32 @@ impl TunnelInner {
         {
             return;
         }
-        let (Some(src), Some(dst)) = (metadata.src_ip, metadata.dst_ip) else {
-            return;
-        };
-        view.managed_owner = meow_common::process_lookup::find_managed_process(
-            Network::Tcp,
-            SocketAddr::new(src, metadata.src_port),
-            SocketAddr::new(dst, metadata.dst_port),
-        )
-        .await
-        .map(|owner| ManagedOwner::Tun(Arc::new(owner)));
+        match metadata.conn_type {
+            meow_common::ConnType::Tun => {
+                let (Some(src), Some(dst)) = (metadata.src_ip, metadata.dst_ip) else {
+                    return;
+                };
+                view.managed_owner = meow_common::process_lookup::find_managed_process(
+                    Network::Tcp,
+                    SocketAddr::new(src, metadata.src_port),
+                    SocketAddr::new(dst, metadata.dst_port),
+                )
+                .await
+                .map(|owner| ManagedOwner::Tun(Arc::new(owner)));
+            }
+            meow_common::ConnType::Http
+            | meow_common::ConnType::Https
+            | meow_common::ConnType::Socks5 => {
+                let Some((local, remote)) = loopback_owner_endpoints(metadata) else {
+                    return;
+                };
+                view.managed_owner =
+                    meow_common::process_lookup::find_managed_loopback_tcp_process(local, remote)
+                        .await
+                        .map(|owner| ManagedOwner::Loopback(Arc::new(owner)));
+            }
+            _ => {}
+        }
     }
 
     /// Snapshot the current resolver generation: one short read lock +
@@ -1272,8 +1333,12 @@ impl TunnelInner {
         let mut app = metadata.clone();
         match (metadata.conn_type, owner) {
             (meow_common::ConnType::Tun, ManagedOwner::Tun(owner))
-                if !owner.process.path.is_empty() =>
-            {
+            | (
+                meow_common::ConnType::Http
+                | meow_common::ConnType::Https
+                | meow_common::ConnType::Socks5,
+                ManagedOwner::Loopback(owner),
+            ) if !owner.process.path.is_empty() => {
                 app.process = owner.process.name.as_str().into();
                 app.process_path = owner.process.path.as_str().into();
                 app.uid = owner.process.uid;
@@ -7433,5 +7498,291 @@ rules:
         assert_eq!(allowed.adapter.name(), "DIRECT");
         let _ = &mut domain_flow;
         let _ = &mut fallback_flow;
+    }
+
+    #[test]
+    fn loopback_owner_endpoints_canonicalizes_and_validates() {
+        let base = |conn_type, src_ip: &str, src_port, in_ip: &str, in_port| Metadata {
+            network: Network::Tcp,
+            conn_type,
+            src_ip: Some(src_ip.parse().unwrap()),
+            src_port,
+            in_ip: Some(in_ip.parse().unwrap()),
+            in_port,
+            ..Default::default()
+        };
+
+        for conn_type in [
+            meow_common::ConnType::Http,
+            meow_common::ConnType::Https,
+            meow_common::ConnType::Socks5,
+        ] {
+            assert_eq!(
+                loopback_owner_endpoints(&base(
+                    conn_type,
+                    "::ffff:127.0.0.1",
+                    41000,
+                    "::ffff:127.0.0.1",
+                    7890
+                )),
+                Some((
+                    "127.0.0.1:41000".parse().unwrap(),
+                    "127.0.0.1:7890".parse().unwrap(),
+                )),
+                "IPv4-mapped IPv6 loopback must canonicalize before is_loopback()"
+            );
+            assert_eq!(
+                loopback_owner_endpoints(&base(conn_type, "::1", 41001, "::1", 7890)),
+                Some((
+                    "[::1]:41001".parse().unwrap(),
+                    "[::1]:7890".parse().unwrap(),
+                ))
+            );
+        }
+
+        // Non-loopback client or listener IP, zero ports, and non-loopback ingress reject.
+        assert!(loopback_owner_endpoints(&base(
+            meow_common::ConnType::Http,
+            "192.0.2.10",
+            41000,
+            "127.0.0.1",
+            7890
+        ))
+        .is_none());
+        assert!(loopback_owner_endpoints(&base(
+            meow_common::ConnType::Http,
+            "::ffff:192.0.2.10",
+            41000,
+            "127.0.0.1",
+            7890
+        ))
+        .is_none());
+        assert!(loopback_owner_endpoints(&base(
+            meow_common::ConnType::Socks5,
+            "127.0.0.1",
+            41000,
+            "192.0.2.1",
+            7890
+        ))
+        .is_none());
+        assert!(loopback_owner_endpoints(&base(
+            meow_common::ConnType::Https,
+            "127.0.0.1",
+            0,
+            "127.0.0.1",
+            7890
+        ))
+        .is_none());
+        assert!(loopback_owner_endpoints(&base(
+            meow_common::ConnType::Https,
+            "127.0.0.1",
+            41000,
+            "127.0.0.1",
+            0
+        ))
+        .is_none());
+        assert!(loopback_owner_endpoints(&base(
+            meow_common::ConnType::Tun,
+            "127.0.0.1",
+            41000,
+            "127.0.0.1",
+            7890
+        ))
+        .is_none());
+        let mut missing_in_ip = base(
+            meow_common::ConnType::Http,
+            "127.0.0.1",
+            41000,
+            "127.0.0.1",
+            7890,
+        );
+        missing_in_ip.in_ip = None;
+        assert!(loopback_owner_endpoints(&missing_in_ip).is_none());
+    }
+
+    #[cfg(all(
+        not(target_env = "ohos"),
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    #[tokio::test]
+    async fn loopback_local_application_rules_match_and_stay_private() {
+        let source = r#"
+find-process-mode: off
+local-application-rules:
+  - 'AND,((OR,((IN-TYPE,TUN),(IN-TYPE,HTTP),(IN-TYPE,SOCKS5))),(PROCESS-PATH-REGEX,(?-i:\A/usr/bin/stub\-owner\z))),REJECT'
+rules:
+  - 'PROCESS-PATH-REGEX,other-owner,REJECT'
+  - MATCH,DIRECT
+"#;
+        let config = meow_config::load_config_from_str(source).await.unwrap();
+        let tunnel = test_tunnel();
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.set_process_lookup_mode(ProcessLookupMode::Off);
+        tunnel.update_routing_with_local_applications(
+            config.proxies,
+            config.rules,
+            config.sub_rules,
+            config.dialer_registry,
+            config.local_application_rules,
+        );
+
+        let matching_owner = Arc::new(ManagedProcess {
+            pid: 42,
+            socket: Some(87),
+            process: owner(),
+        });
+        for conn_type in [
+            meow_common::ConnType::Http,
+            meow_common::ConnType::Https,
+            meow_common::ConnType::Socks5,
+        ] {
+            let mut flow = Metadata {
+                conn_type,
+                src_ip: Some("127.0.0.1".parse().unwrap()),
+                src_port: 41000,
+                in_ip: Some("127.0.0.1".parse().unwrap()),
+                in_port: 7890,
+                ..flow_meta()
+            };
+            let view = tunnel
+                .inner()
+                .routing_view()
+                .with_managed_loopback_process(Some(Arc::clone(&matching_owner)));
+            let resolved = tunnel
+                .inner()
+                .resolve_proxy_lazy_on(&view, &mut flow)
+                .await
+                .unwrap();
+            assert_eq!(resolved.adapter.name(), "REJECT", "{conn_type:?}");
+            assert_eq!(resolved.rule_name, "AND");
+            assert!(resolved.rule_payload.is_empty());
+            assert!(
+                flow.process.is_empty() && flow.process_path.is_empty() && flow.uid.is_none(),
+                "local-application match must not leak process fields onto flow metadata"
+            );
+        }
+
+        // Negative regex miss falls back to ordinary rules without leaking owner
+        // identity into `PROCESS-PATH-REGEX` in `rules`.
+        let other_owner = Arc::new(ManagedProcess {
+            pid: 99,
+            socket: Some(88),
+            process: ProcessInfo {
+                name: "other-owner".into(),
+                path: "/usr/bin/other-owner".into(),
+                uid: Some(501),
+            },
+        });
+        let mut unmatched_flow = Metadata {
+            conn_type: meow_common::ConnType::Http,
+            src_ip: Some("127.0.0.1".parse().unwrap()),
+            src_port: 41001,
+            in_ip: Some("127.0.0.1".parse().unwrap()),
+            in_port: 7890,
+            ..flow_meta()
+        };
+        let other_view = tunnel
+            .inner()
+            .routing_view()
+            .with_managed_loopback_process(Some(other_owner));
+        let fallback = tunnel
+            .inner()
+            .resolve_proxy_lazy_on(&other_view, &mut unmatched_flow)
+            .await
+            .unwrap();
+        assert_eq!(fallback.adapter.name(), "DIRECT");
+        assert_eq!(fallback.rule_name, "Match");
+        assert!(unmatched_flow.process.is_empty() && unmatched_flow.process_path.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_managed_tcp_owner_respects_mode_and_route_guards() {
+        let source = r#"
+find-process-mode: off
+local-application-rules:
+  - 'AND,((OR,((IN-TYPE,TUN),(IN-TYPE,HTTP),(IN-TYPE,SOCKS5))),(PROCESS-PATH-REGEX,(?-i:\A/usr/bin/stub\-owner\z))),REJECT'
+rules:
+  - MATCH,DIRECT
+"#;
+        let config = meow_config::load_config_from_str(source).await.unwrap();
+        let tunnel = test_tunnel();
+        tunnel.set_mode(TunnelMode::Rule);
+        tunnel.update_routing_with_local_applications(
+            config.proxies,
+            config.rules,
+            config.sub_rules,
+            config.dialer_registry,
+            config.local_application_rules,
+        );
+
+        let base = || Metadata {
+            network: Network::Tcp,
+            conn_type: meow_common::ConnType::Http,
+            src_ip: Some("127.0.0.1".parse().unwrap()),
+            src_port: 41000,
+            in_ip: Some("127.0.0.1".parse().unwrap()),
+            in_port: 7890,
+            ..flow_meta()
+        };
+
+        let internal_flow = Metadata {
+            internal: true,
+            ..base()
+        };
+        assert!(tunnel
+            .inner()
+            .routing_view_for_inbound_tcp(&internal_flow)
+            .await
+            .managed_owner
+            .is_none());
+
+        let special_proxy_flow = Metadata {
+            special_route: meow_common::InboundRouteOverride::new(Some("DIRECT"), None)
+                .map(Arc::new),
+            ..base()
+        };
+        assert!(tunnel
+            .inner()
+            .routing_view_for_inbound_tcp(&special_proxy_flow)
+            .await
+            .managed_owner
+            .is_none());
+
+        let special_rules_flow = Metadata {
+            special_route: meow_common::InboundRouteOverride::new(None, Some("custom-sub"))
+                .map(Arc::new),
+            ..base()
+        };
+        assert!(tunnel
+            .inner()
+            .routing_view_for_inbound_tcp(&special_rules_flow)
+            .await
+            .managed_owner
+            .is_none());
+
+        // Non-loopback canonicalized client/listener IP never queries process table.
+        let non_loopback = Metadata {
+            src_ip: Some("::ffff:192.0.2.9".parse().unwrap()),
+            ..base()
+        };
+        assert!(tunnel
+            .inner()
+            .routing_view_for_inbound_tcp(&non_loopback)
+            .await
+            .managed_owner
+            .is_none());
+
+        // Global mode skips local-application owner lookup even on loopback.
+        tunnel.set_mode(TunnelMode::Global);
+        assert!(tunnel
+            .inner()
+            .routing_view_for_inbound_tcp(&base())
+            .await
+            .managed_owner
+            .is_none());
     }
 }

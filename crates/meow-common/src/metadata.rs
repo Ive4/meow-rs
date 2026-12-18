@@ -95,6 +95,9 @@ pub struct Metadata {
     /// Authenticated username; `None` when auth was skipped or not configured.
     #[serde(rename = "inboundUser", skip_serializing_if = "Option::is_none")]
     pub in_user: Option<SmolStr>,
+    /// Canonical local IP address of the accepted inbound socket, when known.
+    #[serde(skip)]
+    pub in_ip: Option<std::net::IpAddr>,
     /// `listeners[].proxy` + `listeners[].rule` — a named inbound's
     /// forced-route override (upstream `SpecialProxy`/`SpecialRules`,
     /// set by `WithSpecialProxy`/`WithSpecialRules` in
@@ -342,6 +345,7 @@ impl Default for Metadata {
             in_name: SmolStr::default(),
             in_port: 0,
             in_user: None,
+            in_ip: None,
             special_route: None,
             rematch_name: None,
             internal: false,
@@ -485,6 +489,7 @@ impl Metadata {
             in_name: SmolStr::default(),
             in_port: 0,
             in_user: None,
+            in_ip: None,
             special_route: None,
             // The final rematch marker is part of the flow's API-visible
             // routing story — `/connections` reports it like mihomo.
