@@ -214,6 +214,7 @@ pub(super) struct PendingPublish {
     pub(super) http_actions: Option<Arc<[meow_common::http_action::HttpActionRule]>>,
     #[cfg(feature = "listener-mixed")]
     pub(super) tcp_listeners: Option<TcpListenerUpdate>,
+    pub(super) lan_acl: Option<Arc<meow_common::LanAcl>>,
 }
 
 /// The route-table halves a rebuild produced plus everything that must
@@ -660,6 +661,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
         http_actions,
         #[cfg(feature = "listener-mixed")]
         tcp_listeners,
+        lan_acl,
         ..
     } = publish;
     #[cfg(feature = "listener-mixed")]
@@ -701,6 +703,14 @@ pub(super) async fn swap_config_and_reconcile_tun(
         state
             .tunnel
             .set_process_lookup_mode(final_doc.find_process_mode.unwrap_or_default());
+        state
+            .tunnel
+            .set_allow_inbound_loopback(meow_config::effective_allow_inbound_loopback(
+                final_doc.allow_inbound_loopback,
+            ));
+        if let Some(lan_acl) = lan_acl {
+            *state.lan_acl_slot.write() = lan_acl;
+        }
         if let Some(ka) = keepalive {
             meow_common::set_outbound_tcp_keepalive(ka);
         }
@@ -1733,12 +1743,15 @@ pub(super) async fn put_configs(
     // gates are split below: gates that only decide whether this build can
     // bind right now stay degradable, while anytls/vless are hard-rejected
     // because persisting an unservable entry breaks the next startup.
-    if let Err(e) = meow_config::resolve_lan_acl(&raw_config) {
-        return reload_rejected(
-            StatusCode::BAD_REQUEST,
-            &format!("lan ACL config error: {e}"),
-        );
-    }
+    let resolved_lan_acl = match meow_config::resolve_lan_acl(&raw_config) {
+        Ok(acl) => Arc::new(acl),
+        Err(e) => {
+            return reload_rejected(
+                StatusCode::BAD_REQUEST,
+                &format!("lan ACL config error: {e}"),
+            );
+        }
+    };
     let named_listeners = match meow_config::resolve_named_listeners(&raw_config) {
         Ok(named) => named,
         Err(e) => {
@@ -2216,6 +2229,7 @@ pub(super) async fn put_configs(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        state.tunnel.allow_inbound_loopback_cell(),
         None,
         reusable_rule_providers.clone(),
     )
@@ -2277,6 +2291,7 @@ pub(super) async fn put_configs(
                     state.provider_dialer_registry.clone(),
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
+                    state.tunnel.allow_inbound_loopback_cell(),
                     Some(meow_config::RuleAdmissionOverride {
                         strict: meow_config::effective_rule_strict(raw_config.strict),
                         strict_key_present: raw_config.strict.is_some(),
@@ -2716,6 +2731,7 @@ pub(super) async fn put_configs(
                     http_actions: Some(http_actions),
                     #[cfg(feature = "listener-mixed")]
                     tcp_listeners: None,
+                    lan_acl: Some(resolved_lan_acl),
                 },
                 prior_resolver,
                 preinstalled,
@@ -2969,6 +2985,7 @@ pub(super) async fn put_configs(
         http_actions: Some(http_actions),
         #[cfg(feature = "listener-mixed")]
         tcp_listeners,
+        lan_acl: Some(resolved_lan_acl),
     };
     // `reload_routing` inside the commit section cancels every tracked
     // TCP flow; any admitted since dialled under the binding. A TUN

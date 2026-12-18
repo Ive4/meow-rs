@@ -341,6 +341,7 @@ pub struct TunnelInner {
     /// existed, and providers reused across rebuilds, resolve the
     /// *current* generation through it.
     dns_outbound_cell: std::sync::OnceLock<meow_dns::DnsOutboundCell>,
+    allow_inbound_loopback: Arc<AtomicBool>,
     /// UDP flush signal (issue #695): bumped by
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
@@ -2365,7 +2366,18 @@ impl Tunnel {
     /// to `rebuild_from_raw_*` so the map's `DIRECT` adapter and
     /// `inner.direct` observe `set_resolver` swaps identically.
     pub fn new_with_slot(resolver: meow_dns::ResolverSlot) -> Self {
-        let direct = Arc::new(DirectAdapter::new().with_resolver_slot(Arc::clone(&resolver)));
+        Self::new_with_policy(resolver, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn new_with_policy(
+        resolver: meow_dns::ResolverSlot,
+        allow_inbound_loopback: Arc<AtomicBool>,
+    ) -> Self {
+        let direct = Arc::new(
+            DirectAdapter::new()
+                .with_resolver_slot(Arc::clone(&resolver))
+                .with_allow_inbound_loopback(Arc::clone(&allow_inbound_loopback)),
+        );
         let stats = Arc::new(Statistics::new());
         // One live `find-process-mode` cell for the tunnel and its ledger.
         let process_policy = Arc::new(ProcessLookupPolicy::default());
@@ -2399,6 +2411,7 @@ impl Tunnel {
                 tun_handle: RwLock::new(None),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
+                allow_inbound_loopback,
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
                 tcp_idle_timeout: AtomicU64::new(0),
@@ -2412,6 +2425,20 @@ impl Tunnel {
 
     pub fn set_http_actions(&self, actions: Arc<[HttpActionRule]>) {
         *self.inner.http_actions.write() = actions;
+    }
+
+    pub fn allow_inbound_loopback_cell(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.allow_inbound_loopback)
+    }
+
+    pub fn allow_inbound_loopback(&self) -> bool {
+        self.inner.allow_inbound_loopback.load(Ordering::Relaxed)
+    }
+
+    pub fn set_allow_inbound_loopback(&self, allow: bool) {
+        self.inner
+            .allow_inbound_loopback
+            .store(allow, Ordering::Relaxed);
     }
 
     /// Record per-connection notes from now on: a timestamped account of

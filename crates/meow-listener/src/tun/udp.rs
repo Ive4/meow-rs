@@ -625,6 +625,7 @@ async fn run_udp_with_lookup<F>(
                 last_activity,
                 sniffer: sniffer.clone(),
                 route_override: route_override.clone(),
+                local_origin: is_local_tun_addr(key.0.ip(), tun_net),
             },
             tunnel.inner().udp_diagnostics(),
         ));
@@ -665,6 +666,7 @@ struct FlowSpec {
     /// A named `type: tun` entry's `proxy`/`rule` override — stamped on
     /// the metadata before routing (upstream's `Additions` shape).
     route_override: Option<meow_common::InboundRouteOverride>,
+    local_origin: bool,
 }
 
 /// Count a dropped hijack response and warn on a power-of-two cadence so
@@ -754,6 +756,7 @@ async fn relay_flow(
         last_activity,
         sniffer,
         route_override,
+        local_origin,
     } = spec;
     // The watch belongs to the admission generation even if the flow was
     // scheduled after a flush. Do not sniff, resolve or dial old traffic.
@@ -768,6 +771,7 @@ async fn relay_flow(
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
         in_name: in_name.into(),
+        local_origin,
         ..Default::default()
     };
     // A named entry's `proxy`/`rule` override stamps before sniffing and
@@ -1079,6 +1083,13 @@ pub(super) fn is_looping_dst(dst: std::net::IpAddr, tun_net: TunNets) -> bool {
     match dst {
         IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast() || tun_net.v4.contains(&v4),
         IpAddr::V6(v6) => v6.is_multicast() || tun_net.v6.is_some_and(|n| n.contains(&v6)),
+    }
+}
+
+pub(super) fn is_local_tun_addr(src: std::net::IpAddr, tun_net: TunNets) -> bool {
+    match src.to_canonical() {
+        IpAddr::V4(v4) => v4 == tun_net.v4.addr(),
+        IpAddr::V6(v6) => tun_net.v6.is_some_and(|n| v6 == n.addr()),
     }
 }
 
@@ -1846,6 +1857,7 @@ mod tests {
                     last_activity: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     sniffer: None,
                     route_override: None,
+                    local_origin: false,
                 },
                 tunnel.inner().udp_diagnostics(),
             )
@@ -1868,6 +1880,35 @@ mod tests {
             v6: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
             ..net()
         }
+    }
+
+    #[test]
+    fn is_local_tun_addr_matches_only_device_addresses() {
+        let nets = dual_net();
+        assert!(super::is_local_tun_addr(
+            "198.18.0.1".parse().unwrap(),
+            nets
+        ));
+        assert!(super::is_local_tun_addr(
+            "::ffff:198.18.0.1".parse().unwrap(),
+            nets
+        ));
+        assert!(super::is_local_tun_addr(
+            "fdfe:dcba:9876::1".parse().unwrap(),
+            nets
+        ));
+        assert!(!super::is_local_tun_addr(
+            "198.18.0.2".parse().unwrap(),
+            nets
+        ));
+        assert!(!super::is_local_tun_addr(
+            "192.168.1.50".parse().unwrap(),
+            nets
+        ));
+        assert!(!super::is_local_tun_addr(
+            "fdfe:dcba:9876::2".parse().unwrap(),
+            nets
+        ));
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -2061,6 +2102,7 @@ mod cleanup_tests {
             last_activity: Arc::new(AtomicU64::new(0)),
             sniffer: None,
             route_override: None,
+            local_origin: false,
         };
         (tunnel, spec, tx, probe)
     }

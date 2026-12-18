@@ -143,6 +143,7 @@ pub struct ProxyProvider {
     /// tunnel on every DNS install, so a node parsed on any later refresh
     /// resolves the current slot rather than a captured snapshot.
     dns_cell: meow_dns::DnsOutboundCell,
+    direct_loopback_cell: Option<Arc<AtomicBool>>,
     /// Set when a fetch found `download_proxy` unresolvable — the startup
     /// build loads providers *before* the first route map is published, so
     /// the post-publish kick ([`spawn_deferred_initial_fetches`]) fetches
@@ -861,6 +862,7 @@ impl ProxyProvider {
             dialer_registry,
             download_proxy,
             dns_cell: dns_cell.unwrap_or_else(meow_dns::new_dns_outbound_cell),
+            direct_loopback_cell: None,
             deferred_initial: AtomicBool::new(false),
             background_pending: AtomicBool::new(false),
             fetched_remote: AtomicBool::new(false),
@@ -920,6 +922,11 @@ impl ProxyProvider {
     /// Update the strict flag after a committed config rebuild — providers
     /// reused across a `PUT /configs` must follow the new generation's
     /// strictness (issue #533 review).
+    pub fn with_direct_loopback_cell(mut self, cell: Option<Arc<AtomicBool>>) -> Self {
+        self.direct_loopback_cell = cell;
+        self
+    }
+
     pub fn set_strict(&self, strict: bool) {
         self.strict.store(strict, Ordering::Relaxed);
     }
@@ -1943,6 +1950,7 @@ impl ProxyProvider {
                 dialer,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.direct_loopback_cell.as_ref(),
                 Some(&self.name),
                 effective_dialer,
             )
@@ -2404,6 +2412,7 @@ pub async fn load_proxy_providers_within(
         global_client_fingerprint,
         deadline,
         dns_cell,
+        None,
         dropped,
     )
     .await
@@ -2422,6 +2431,7 @@ pub(crate) async fn load_provider_definitions<'a>(
     global_client_fingerprint: Option<&str>,
     deadline: Option<Duration>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_loopback_cell: Option<&Arc<AtomicBool>>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let mut result = HashMap::new();
@@ -2437,7 +2447,11 @@ pub(crate) async fn load_provider_definitions<'a>(
             global_client_fingerprint,
             dns_cell.cloned(),
         ) {
-            Ok(provider) => Arc::new(provider.with_legacy_dialer_prefix(prefix)),
+            Ok(provider) => Arc::new(
+                provider
+                    .with_legacy_dialer_prefix(prefix)
+                    .with_direct_loopback_cell(direct_loopback_cell.cloned()),
+            ),
             Err(e) if raw.provider_type == "inline" => {
                 return Err(InlineProxyProviderRejection::new(name, e).into());
             }
