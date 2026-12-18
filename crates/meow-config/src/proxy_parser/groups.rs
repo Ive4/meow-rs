@@ -161,9 +161,6 @@ fn parse_proxy_group_inner(
     selector_store: Option<&meow_proxy::SelectorWriter>,
     default_strategy: meow_proxy::SwitchStrategy,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
-    if config.group_type == "app-route" {
-        return parse_app_route(config, existing_proxies, strict);
-    }
     let static_filter = StaticGroupFilter::from_group(config)?;
     let mut expanded = Vec::new();
     if static_filter.expand {
@@ -355,34 +352,12 @@ fn parse_proxy_group_inner(
         ));
     }
 
-    let mut provider_names = Vec::with_capacity(provider_slots.len());
     let mut slots = Vec::with_capacity(provider_slots.len());
     let mut provider_watches = Vec::with_capacity(provider_slots.len());
-    for (name, slot, watch) in provider_slots {
-        provider_names.push(SmolStr::new(name));
+    for (_, slot, watch) in provider_slots {
         slots.push(slot);
         provider_watches.push(watch);
     }
-    let app_route_source_options = AppRouteSourceOptions {
-        name_prefix: config.source_name_prefix.as_deref().map(Into::into),
-        disable_udp: config.disable_udp.unwrap_or(false),
-        providers: if config.group_type == "relay" {
-            Vec::new()
-        } else {
-            provider_names
-        },
-        probe_url: config
-            .url
-            .as_deref()
-            .filter(|url| !url.is_empty())
-            .map(Into::into),
-        expected_status: config
-            .expected_status
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(Into::into),
-        timeout_ms: config.timeout.filter(|&timeout| timeout != 0),
-    };
 
     match config.group_type.as_str() {
         "select" => {
@@ -391,7 +366,6 @@ fn parse_proxy_group_inner(
             // warn on the inert probe fields instead of ignoring silently.
             warn_inert_health_fields("select", &config.name, config);
             let mut group = SelectorGroup::new_with_providers(&config.name, proxies, slots)
-                .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config));
             if let Some(store) = selector_store {
                 group = group.with_store(store.clone());
@@ -418,7 +392,6 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
-                .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config))
                 .with_resilience(resilience)
                 .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
@@ -437,7 +410,6 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
-                .with_app_route_source_options(app_route_source_options)
                 .with_display(group_display(config))
                 .with_resilience(resilience)
                 .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
@@ -472,7 +444,6 @@ fn parse_proxy_group_inner(
                         config.expected_status.clone().unwrap_or_default(),
                         selector_store.cloned(),
                     )
-                    .with_app_route_source_options(app_route_source_options)
                     .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -491,7 +462,6 @@ fn parse_proxy_group_inner(
                     .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
             )
             .with_provider_watches(provider_watches)
-            .with_app_route_source_options(app_route_source_options)
             .with_display(group_display(config));
             if let Some(raw_policy) = &config.health_policy {
                 if let Some(nested) = proxies.iter().find(|p| p.members().is_some()) {
@@ -564,117 +534,10 @@ fn parse_proxy_group_inner(
             // members are dropped here (upstream accepts provider members;
             // `RelayGroup` here is static-only). `parse_relay_group` warns
             // per dropped config field.
-            parse_relay_group(&config.name, proxies, config, app_route_source_options)
+            parse_relay_group(&config.name, proxies, config)
         }
         _ => Err(format!("unsupported group type: {}", config.group_type)),
     }
-}
-
-fn parse_app_route(
-    config: &crate::raw::RawProxyGroup,
-    proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
-    strict: bool,
-) -> std::result::Result<Arc<dyn Proxy>, String> {
-    let names = config.proxies.as_deref().unwrap_or_default();
-    if config
-        .empty_fallback
-        .as_deref()
-        .is_some_and(|name| name != "REJECT")
-    {
-        return Err(format!(
-            "group '{}': app-route empty-fallback must be REJECT",
-            config.name
-        ));
-    }
-    if config.include_all.unwrap_or(false)
-        || config.include_all_proxies.unwrap_or(false)
-        || config.include_all_providers.unwrap_or(false)
-        || config
-            .use_providers
-            .as_ref()
-            .is_some_and(|providers| !providers.is_empty())
-    {
-        return Err(format!(
-            "group '{}': app-route sources must be listed in proxies",
-            config.name
-        ));
-    }
-    let keywords = config.node_name_contains.as_ref();
-    let source_ids = config.app_route_source_ids.as_ref();
-    if let Some(name) = source_ids
-        .into_iter()
-        .flat_map(|ids| ids.keys())
-        .filter(|name| !names.contains(name))
-        .min()
-    {
-        return Err(format!(
-            "group '{}': app-route-source-ids references unknown candidate '{name}'",
-            config.name
-        ));
-    }
-    if let Some(name) = keywords
-        .into_iter()
-        .flat_map(|keywords| keywords.keys())
-        .filter(|name| !names.contains(name))
-        .min()
-    {
-        return Err(format!(
-            "group '{}': node-name-contains references unknown candidate '{name}'",
-            config.name
-        ));
-    }
-    let reject = proxies
-        .get("REJECT")
-        .filter(|proxy| proxy.adapter_type() == AdapterType::Reject)
-        .ok_or_else(|| format!("group '{}': app-route needs REJECT", config.name))?;
-    let mut candidates = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for name in names {
-        if !seen.insert(name) {
-            return Err(format!(
-                "group '{}': duplicate app-route candidate '{name}'",
-                config.name
-            ));
-        }
-        if let Some(proxy) = proxies.get(name.as_str()) {
-            if proxy.adapter_type() != AdapterType::Reject {
-                let keyword = keywords
-                    .and_then(|map| map.get(name))
-                    .map_or("", String::as_str);
-                candidates.push(
-                    AppRouteCandidate::new(Arc::clone(proxy), keyword).with_source_id(
-                        source_ids
-                            .and_then(|ids| ids.get(name))
-                            .map(crate::raw::RawAppRouteSourceId::profile_id),
-                    ),
-                );
-            }
-        } else if strict {
-            return Err(format!(
-                "group '{}' references unknown proxy '{name}'",
-                config.name
-            ));
-        } else {
-            tracing::warn!(
-                "Proxy '{name}' not found for app-route '{}', skipping",
-                config.name
-            );
-        }
-    }
-    Ok(Arc::new(
-        AppRouteGroup::new(
-            &config.name,
-            candidates,
-            Arc::clone(reject),
-            config
-                .url
-                .clone()
-                .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
-            config.expected_status.clone().unwrap_or_default(),
-            group_display(config),
-        )
-        .with_probe_timeout(config.timeout.filter(|&timeout| timeout != 0)),
-    ))
 }
 
 /// Warn-once for each health-check field present on a group type that
@@ -853,7 +716,6 @@ fn parse_relay_group(
     name: &str,
     proxies: Vec<Arc<dyn Proxy>>,
     config: &crate::raw::RawProxyGroup,
-    source_options: AppRouteSourceOptions,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     // Hard-error: empty proxies list. upstream panics. NOT panic. Class A.
     // A `use:`/`include-all`-only relay reaches here on provider slots
@@ -909,9 +771,7 @@ fn parse_relay_group(
     warn_dropped_provider_fields("relay", name, config);
 
     Ok(Arc::new(
-        RelayGroup::new(name, proxies)
-            .with_app_route_source_options(source_options)
-            .with_display(group_display(config)),
+        RelayGroup::new(name, proxies).with_display(group_display(config)),
     ))
 }
 
@@ -1008,11 +868,6 @@ mod wildcard_and_auto_tests {
             include_all: None,
             include_all_proxies: None,
             include_all_providers: None,
-            source_name_prefix: None,
-            disable_udp: None,
-            node_name_contains: None,
-            app_route_source_ids: None,
-            empty_fallback: None,
             hidden: None,
             icon: None,
             health_policy: None,

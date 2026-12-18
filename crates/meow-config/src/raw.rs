@@ -925,12 +925,6 @@ pub struct RawGeoXUrl {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawConfig {
-    #[serde(
-        rename = "x-flclash-require-provider-payloads",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub flclash_require_provider_payloads: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1444,7 +1438,6 @@ impl RawConfig {
         "udp",
         "udp-timeout",
         "unified-delay",
-        "x-flclash-require-provider-payloads",
     ];
 
     pub fn default_delay_timeout(&self) -> u64 {
@@ -2217,24 +2210,6 @@ pub struct RawFallbackFilter {
     pub extra: BTreeMap<String, UnknownYamlValue>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(untagged)]
-pub enum RawAppRouteSourceId {
-    Decimal(String),
-    LegacySigned(i64),
-    LegacyUnsigned(u64),
-}
-
-impl RawAppRouteSourceId {
-    pub(crate) fn profile_id(&self) -> smol_str::SmolStr {
-        match self {
-            Self::Decimal(id) => id.as_str().into(),
-            Self::LegacySigned(id) => id.to_string().into(),
-            Self::LegacyUnsigned(id) => id.to_string().into(),
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct RawLoadBalanceHealthPolicy {
@@ -2298,16 +2273,6 @@ pub struct RawProxyGroup {
     /// (our `include-all` never pulls statics; `include-all-proxies` does).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_all_providers: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_name_prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disable_udp: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_name_contains: Option<HashMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_route_source_ids: Option<HashMap<String, RawAppRouteSourceId>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub empty_fallback: Option<String>,
     /// mihomo `hidden:` — asks GUIs to leave the group out of their group
     /// list. Reported on the group in `GET /proxies`; routing ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2355,7 +2320,7 @@ impl RawProxyGroup {
     pub fn checks_members(&self) -> bool {
         matches!(
             self.group_type.as_str(),
-            "fallback" | "url-test" | "auto" | "load-balance" | "app-route"
+            "fallback" | "url-test" | "auto" | "load-balance"
         )
     }
 }
@@ -2408,9 +2373,6 @@ pub struct RawProxyProvider {
     /// (and is itself overridden by `override.dialer-proxy`) (issue #489).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialer_proxy: Option<String>,
-    /// Fusion's provider-local outbound namespace. An empty string keeps literal names.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_name_prefix: Option<String>,
     /// mihomo `override:` block — provider-level defaults applied to every
     /// node unconditionally (`OverrideSchema.Apply` writes last, so it
     /// outranks node-level fields). Supports dialer and transport options

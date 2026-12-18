@@ -2,10 +2,9 @@ use crate::dropped_providers::DroppedProviders;
 use crate::is_age_payload;
 use crate::provider_file;
 use crate::proxy_parser;
-use crate::raw::{RawConfig, RawHealthCheck, RawProxyProvider};
+use crate::raw::{RawHealthCheck, RawProxyProvider};
 use crate::subscription_userinfo::{self, SubscriptionUserinfo};
 use dashmap::DashMap;
-use meow_common::adapter::flclash_namespace;
 use meow_common::atomic::AtomicU;
 use meow_common::logbook::{self, Level};
 use meow_common::{AdapterType, ProviderSlot, Proxy, ProxyAdapter};
@@ -194,7 +193,6 @@ pub struct ProxyProvider {
     /// defaults plus the name affixes, written into every member's mapping
     /// after filtering and before parsing (`OverrideSchema.Apply`).
     node_override: NodeOverride,
-    pub(crate) dialer_prefix: Option<smol_str::SmolStr>,
     /// Serializes `refresh` so `slot`, `declared_dialers`, and `derived`
     /// can never be populated from different payload generations — the
     /// provider-refresh API endpoint is not serialized by the config
@@ -245,7 +243,6 @@ pub struct GroupFilter {
     exclude_filter: Option<fancy_regex::Regex>,
     exclude_type: Vec<String>,
     wildcard_patterns: Vec<String>,
-    source_name_prefix: String,
 }
 
 /// Glob wildcard matcher supporting `*` (0 or more chars) and `?` (single char).
@@ -316,15 +313,11 @@ impl GroupFilter {
             exclude_filter,
             exclude_type,
             wildcard_patterns,
-            source_name_prefix: raw.source_name_prefix.clone().unwrap_or_default(),
         }))
     }
 
     pub(crate) fn keep(&self, proxy: &dyn Proxy) -> bool {
-        let name = proxy
-            .name()
-            .strip_prefix(&self.source_name_prefix)
-            .unwrap_or(proxy.name());
+        let name = proxy.name();
         if !self.wildcard_patterns.is_empty()
             && !self
                 .wildcard_patterns
@@ -829,18 +822,6 @@ impl ProxyProvider {
             }
         }
 
-        let dialer_prefix = match raw.source_name_prefix.as_deref() {
-            None | Some("") => None,
-            Some(prefix) if flclash_namespace(name).is_some_and(|(_, own)| own == prefix) => {
-                Some(prefix.into())
-            }
-            Some(prefix) => {
-                return Err(format!(
-                    "proxy-provider '{name}': source-name-prefix '{prefix}' does not match its namespace"
-                ));
-            }
-        };
-
         Ok(Self {
             name: name.to_string(),
             slot: Arc::new(RwLock::new(Vec::new())),
@@ -884,7 +865,6 @@ impl ProxyProvider {
             provider_dialer,
             override_dialer,
             node_override,
-            dialer_prefix,
             refresh_lock: tokio::sync::Mutex::new(()),
             derived: RwLock::new(Vec::new()),
             def: Self::def_identity(raw),
@@ -969,13 +949,6 @@ impl ProxyProvider {
     /// review).
     pub fn matches_def_modulo_fingerprint(&self, def: &RawProxyProvider, ipv6: bool) -> bool {
         self.ipv6 == ipv6 && self.def == Self::def_identity(def)
-    }
-
-    pub(crate) fn with_legacy_dialer_prefix(mut self, prefix: Option<&str>) -> Self {
-        if self.def.source_name_prefix.is_none() {
-            self.dialer_prefix = prefix.map(Into::into);
-        }
-        self
     }
 
     /// Bytes of the last committed payload — `None` until one parses
@@ -1601,53 +1574,6 @@ impl ProxyProvider {
         })
     }
 
-    pub async fn load_candidate_payload(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        if self.is_inline_vehicle() {
-            anyhow::bail!(
-                "Proxy provider '{}' takes its payload from configuration",
-                self.name
-            );
-        }
-        self.ingest(
-            FetchedPayload::Bytes(bytes.to_vec()),
-            Source::Cache,
-            EchResolution::Defer,
-            false,
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub(crate) fn require_runtime_cache_blocking(&self) -> anyhow::Result<()> {
-        let bytes = match &self.vehicle {
-            Vehicle::File(path) => provider_file::read_local(path)?,
-            Vehicle::Http {
-                cache_path: Some(path),
-                ..
-            } => provider_file::read_bounded(
-                path,
-                crate::internal_http::MAX_BODY_BYTES as u64,
-                "Proxy provider cache exceeds the payload limit",
-            )?,
-            _ => anyhow::bail!("Proxy provider '{}' has no staged cache", self.name),
-        };
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?
-                        .block_on(self.load_candidate_payload(&bytes))
-                })
-                .join()
-                .map_err(|_| {
-                    anyhow::anyhow!("Proxy provider '{}' load thread panicked", self.name)
-                })?
-        })?;
-        self.background_pending.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
     /// One attempt of the background fetch — `refresh` semantics: no cache
     /// fallback (the task already served the cache), and a failure keeps
     /// whatever the provider holds. Holds `refresh_lock`, so it queues
@@ -1861,24 +1787,7 @@ impl ProxyProvider {
         info!(provider = %self.name, count = proxies.len(), "proxy-provider refreshed");
         // Main slot first, then the derived views — readers can never
         // observe new derived contents against a stale main slot.
-        {
-            let mut slot = self.slot.write();
-            let prior: HashMap<_, _> = slot
-                .iter()
-                .filter_map(|proxy| {
-                    let node = proxy.app_route_node()?;
-                    Some(((proxy.name(), node.digest), node))
-                })
-                .collect();
-            for proxy in &proxies {
-                if let Some(node) = proxy.app_route_node() {
-                    if let Some(before) = prior.get(&(proxy.name(), node.digest)) {
-                        node.retain_incarnation(before);
-                    }
-                }
-            }
-            *slot = proxies;
-        }
+        *self.slot.write() = proxies;
         self.update_derived(&self.slot.read());
         self.set_updated_at(SystemTime::now());
         // Wake the health-check sweep: upstream probes on `setProxies`,
@@ -2055,17 +1964,6 @@ impl ProxyProvider {
             );
             return parse(&direct, None);
         }
-        let local_name = self
-            .dialer_prefix
-            .as_deref()
-            .filter(|_| {
-                !matches!(
-                    dialer_name,
-                    "DIRECT" | "COMPATIBLE" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
-                ) && flclash_namespace(dialer_name).is_none()
-            })
-            .map(|prefix| format!("{prefix}{dialer_name}"));
-        let dialer_name = local_name.as_deref().unwrap_or(dialer_name);
         if dialer_name == raw_name {
             return Err(proxy_parser::StaticProxyError::from(
                 "`dialer-proxy` points to the node itself",
@@ -2282,58 +2180,6 @@ pub(crate) fn validate_paths(
     Ok(())
 }
 
-type ProviderDefinition<'a> = (&'a str, &'a RawProxyProvider, Option<&'a str>);
-
-pub(crate) fn provider_definitions(
-    raw: &RawConfig,
-) -> impl Iterator<Item = ProviderDefinition<'_>> {
-    let groups = raw.proxy_groups.as_deref().unwrap_or_default();
-    let literal_groups: HashSet<_> = groups
-        .iter()
-        .filter(|group| group.source_name_prefix.as_deref() == Some(""))
-        .map(|group| group.name.as_str())
-        .collect();
-    let literal_providers: HashSet<_> = groups
-        .iter()
-        .filter(|group| literal_groups.contains(group.name.as_str()))
-        .flat_map(|group| group.use_providers.iter().flatten().map(String::as_str))
-        .collect();
-    let mut namespaces = HashSet::new();
-    for group in groups {
-        if let Some((_, prefix)) = flclash_namespace(&group.name) {
-            if group.source_name_prefix.as_deref() == Some(prefix) {
-                namespaces.insert(prefix);
-            }
-        }
-        // Legacy fused routes only declare qualification through their candidate names.
-        if group.group_type == "app-route" {
-            namespaces.extend(
-                group
-                    .proxies
-                    .iter()
-                    .flatten()
-                    .filter(|name| !literal_groups.contains(name.as_str()))
-                    .filter_map(|name| flclash_namespace(name).map(|(_, prefix)| prefix)),
-            );
-        }
-    }
-    raw.proxy_providers
-        .iter()
-        .flat_map(|providers| providers.iter())
-        .map(move |(name, def)| {
-            let prefix = def
-                .source_name_prefix
-                .as_deref()
-                .or_else(|| {
-                    let (_, prefix) = flclash_namespace(name)?;
-                    (namespaces.contains(prefix) && !literal_providers.contains(name.as_str()))
-                        .then_some(prefix)
-                })
-                .filter(|prefix| !prefix.is_empty());
-            (name.as_str(), def, prefix)
-        })
-}
-
 /// Build and load every declared proxy-provider for a startup config.
 ///
 /// HTTP providers with a parseable on-disk cache start from it without
@@ -2395,38 +2241,10 @@ pub async fn load_proxy_providers_within(
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
-    load_provider_definitions(
-        raw_map.iter().map(|(name, raw)| (name.as_str(), raw, None)),
-        cache_dir,
-        ipv6,
-        strict,
-        dialer_registry,
-        global_client_fingerprint,
-        deadline,
-        dns_cell,
-        dropped,
-    )
-    .await
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the independent config inputs match load_proxy_providers_within"
-)]
-pub(crate) async fn load_provider_definitions<'a>(
-    definitions: impl Iterator<Item = ProviderDefinition<'a>>,
-    cache_dir: Option<&Path>,
-    ipv6: bool,
-    strict: bool,
-    dialer_registry: &ProxyRegistry,
-    global_client_fingerprint: Option<&str>,
-    deadline: Option<Duration>,
-    dns_cell: Option<&meow_dns::DnsOutboundCell>,
-    dropped: &mut DroppedProviders,
-) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let mut result = HashMap::new();
     let mut fetches = Vec::new();
-    for (name, raw, prefix) in definitions {
+    for (name, raw) in raw_map {
+        let name = name.as_str();
         let provider = match ProxyProvider::new_with_client_fingerprint(
             name,
             raw,
@@ -2437,7 +2255,7 @@ pub(crate) async fn load_provider_definitions<'a>(
             global_client_fingerprint,
             dns_cell.cloned(),
         ) {
-            Ok(provider) => Arc::new(provider.with_legacy_dialer_prefix(prefix)),
+            Ok(provider) => Arc::new(provider),
             Err(e) if raw.provider_type == "inline" => {
                 return Err(InlineProxyProviderRejection::new(name, e).into());
             }
@@ -2940,7 +2758,6 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: None,
-            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -3012,7 +2829,6 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: None,
-            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -3068,7 +2884,6 @@ mod tests {
                 health_check: None,
                 allow_external_plugin: None,
                 header: None,
-                source_name_prefix: None,
                 override_: None,
                 proxy: None,
                 dialer_proxy: None,
@@ -3101,7 +2916,6 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: Some(headers),
-            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -3143,7 +2957,6 @@ mod tests {
             health_check: None,
             allow_external_plugin: None,
             header: Some(headers),
-            source_name_prefix: None,
             override_: None,
             proxy: None,
             dialer_proxy: None,
@@ -5311,7 +5124,6 @@ header:
             health_check: None,
             allow_external_plugin: None,
             header: None,
-            source_name_prefix: None,
             override_: None,
             proxy: proxy.map(str::to_string),
             dialer_proxy: None,

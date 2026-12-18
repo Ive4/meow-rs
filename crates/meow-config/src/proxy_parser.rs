@@ -1,10 +1,10 @@
 use async_trait::async_trait;
-use meow_common::adapter::{AppRouteNode, AppRouteSourceOptions};
+use meow_common::adapter::ProxyNodeIdentity;
 use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
-use meow_proxy::dialer::{DialerTarget, ProxyDialer, TcpDialer};
+use meow_proxy::dialer::{DialerTarget, TcpDialer};
 #[cfg(feature = "masque")]
 use meow_proxy::MasqueAdapter;
 #[cfg(feature = "ss")]
@@ -12,8 +12,8 @@ use meow_proxy::ShadowsocksAdapter;
 #[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 use meow_proxy::TransportChain;
 use meow_proxy::{
-    AppRouteCandidate, AppRouteGroup, DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy,
-    LoadBalanceGroup, RelayGroup, SelectorGroup, Socks5Adapter, UrlTestGroup,
+    DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy, LoadBalanceGroup, RelayGroup,
+    SelectorGroup, Socks5Adapter, UrlTestGroup,
 };
 #[cfg(feature = "trojan")]
 use meow_proxy::{TrojanAdapter, TrojanTransportMode};
@@ -23,7 +23,7 @@ use meow_proxy::{VlessAdapter, VlessFlow};
 use meow_proxy::{WireGuardAdapter, WireGuardConfig};
 use sha2::{Digest, Sha256};
 use smol_str::SmolStr;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Shape-only description of a JSON value for error messages — never the
@@ -86,10 +86,7 @@ fn required_port(
 pub struct WrappedProxy {
     adapter: Box<dyn ProxyAdapter>,
     declared_name: Option<SmolStr>,
-    route_node: Option<AppRouteNode>,
-    route_dialer: Option<DialerTarget>,
-    route_transport: Option<Box<ChainedRouteTransport>>,
-    available: bool,
+    node_identity: Option<ProxyNodeIdentity>,
     /// The `dialer-proxy` the adapter dials its server through.
     hop: Option<DialerHop>,
     /// The `proxies:` entry's per-node dialer fields (issue #974):
@@ -115,19 +112,9 @@ impl WrappedProxy {
         Self {
             adapter,
             declared_name: None,
-            route_node: None,
-            route_dialer: None,
-            route_transport: None,
-            available: true,
+            node_identity: None,
             hop: None,
             node_opts: meow_common::NodeDialerOpts::default(),
-        }
-    }
-
-    pub(crate) fn unavailable(adapter: Box<dyn ProxyAdapter>) -> Self {
-        Self {
-            available: false,
-            ..Self::new(adapter)
         }
     }
 
@@ -136,8 +123,8 @@ impl WrappedProxy {
         source_id: Option<&str>,
         source_label: Option<&str>,
     ) -> Self {
-        if let Some(node) = self.route_node.take() {
-            self.route_node = Some(node.with_source_metadata(source_id, source_label));
+        if let Some(node) = self.node_identity.take() {
+            self.node_identity = Some(node.with_source_metadata(source_id, source_label));
         }
         self
     }
@@ -147,24 +134,14 @@ impl WrappedProxy {
         self
     }
 
-    fn with_app_route_source(
+    fn with_node_identity(
         mut self,
         config: &HashMap<String, serde_json::Value>,
         ipv6: bool,
         provider: Option<&str>,
         dialer: &dyn TcpDialer,
         effective_dialer: Option<&str>,
-        global_client_fingerprint: Option<&str>,
     ) -> Self {
-        let route_dialer = dialer.named_target().cloned();
-        let route_transport = route_dialer.as_ref().map(|_| {
-            Box::new(ChainedRouteTransport {
-                config: config.clone(),
-                ipv6,
-                global_client_fingerprint: global_client_fingerprint.map(str::to_owned),
-                adapters: parking_lot::Mutex::new(VecDeque::new()),
-            })
-        });
         let mut settings = serde_json::Value::Object(
             config
                 .iter()
@@ -179,7 +156,7 @@ impl WrappedProxy {
             settings,
             ipv6,
             effective_dialer,
-            route_dialer.is_some(),
+            dialer.named_target().is_some(),
             self.adapter.client_fingerprint(),
         ))
         .expect("proxy settings are JSON");
@@ -191,12 +168,10 @@ impl WrappedProxy {
             .get("source-label")
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty());
-        self.route_node = Some(
-            AppRouteNode::new(provider, Sha256::digest(canonical).into())
+        self.node_identity = Some(
+            ProxyNodeIdentity::new(provider, Sha256::digest(canonical).into())
                 .with_source_metadata(source_id, source_label),
         );
-        self.route_dialer = route_dialer;
-        self.route_transport = route_transport;
         self
     }
 
@@ -328,7 +303,7 @@ impl ProxyAdapter for WrappedProxy {
     }
 
     fn ledger_source(&self) -> Option<&str> {
-        self.route_node
+        self.node_identity
             .as_ref()
             .and_then(|node| node.source_id.as_deref())
             .filter(|source| !source.is_empty())
@@ -356,11 +331,6 @@ impl ProxyAdapter for WrappedProxy {
     /// this wrapper, so the default no-op here would hide all their pools.
     fn reset_sessions(&self) {
         self.adapter.reset_sessions();
-        if let Some(transport) = &self.route_transport {
-            for (_, adapter) in &*transport.adapters.lock() {
-                adapter.reset_sessions();
-            }
-        }
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -374,34 +344,8 @@ impl ProxyAdapter for WrappedProxy {
 }
 
 impl Proxy for WrappedProxy {
-    fn app_route_node(&self) -> Option<&AppRouteNode> {
-        self.route_node.as_ref()
-    }
-
-    fn app_route_dialer(&self) -> Option<(&str, Option<Arc<dyn Proxy>>)> {
-        self.route_dialer
-            .as_ref()
-            .map(|target| (target.name(), target.resolve()))
-    }
-
-    fn app_route_transport(
-        &self,
-        front: Arc<dyn Proxy>,
-        path: &[usize],
-        probe: bool,
-    ) -> Result<Option<Arc<dyn ProxyAdapter>>> {
-        let Some((transport, dialer)) = self
-            .route_transport
-            .as_deref()
-            .zip(self.route_dialer.as_ref())
-        else {
-            return Ok(None);
-        };
-        transport.get_or_build(front, path, probe, dialer).map(Some)
-    }
-
-    fn app_route_available(&self) -> bool {
-        self.available
+    fn node_identity(&self) -> Option<&ProxyNodeIdentity> {
+        self.node_identity.as_ref()
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -422,60 +366,6 @@ impl Proxy for WrappedProxy {
     }
     fn delay_history(&self) -> Vec<DelayHistory> {
         self.adapter.health().delay_history()
-    }
-}
-
-type RoutedAdapter = (Box<[usize]>, Arc<dyn ProxyAdapter>);
-
-struct ChainedRouteTransport {
-    config: HashMap<String, serde_json::Value>,
-    ipv6: bool,
-    global_client_fingerprint: Option<String>,
-    adapters: parking_lot::Mutex<VecDeque<RoutedAdapter>>,
-}
-
-impl ChainedRouteTransport {
-    fn get_or_build(
-        &self,
-        front: Arc<dyn Proxy>,
-        path: &[usize],
-        probe: bool,
-        target: &DialerTarget,
-    ) -> Result<Arc<dyn ProxyAdapter>> {
-        let find = |adapters: &VecDeque<RoutedAdapter>| {
-            adapters
-                .iter()
-                .find(|(key, _)| key.as_ref() == path)
-                .map(|(_, adapter)| Arc::clone(adapter))
-        };
-        if let Some(adapter) = find(&self.adapters.lock()) {
-            return Ok(adapter);
-        }
-        let traffic = if probe { None } else { target.traffic() };
-        let dialer: Arc<dyn TcpDialer> = Arc::new(ProxyDialer::new(front).counting_into(traffic));
-        let adapter: Arc<dyn ProxyAdapter> = Arc::new(
-            parse_proxy_adapter(
-                &self.config,
-                &dialer,
-                self.ipv6,
-                self.global_client_fingerprint.as_deref(),
-                None,
-            )
-            .map_err(|error| meow_common::MeowError::Proxy(error.into_message()))?,
-        );
-        let mut adapters = self.adapters.lock();
-        if let Some(existing) = find(&adapters) {
-            return Ok(existing);
-        }
-        // Keep a bounded set of partitions for rotating fronts. In-flight
-        // flows own their streams and can outlive the cached adapter.
-        let evicted = (adapters.len() == 8)
-            .then(|| adapters.pop_front())
-            .flatten();
-        adapters.push_back((path.into(), Arc::clone(&adapter)));
-        drop(adapters);
-        drop(evicted);
-        Ok(adapter)
     }
 }
 
@@ -594,25 +484,8 @@ impl ProxyAdapter for ChainedProxy {
 }
 
 impl Proxy for ChainedProxy {
-    fn app_route_node(&self) -> Option<&AppRouteNode> {
-        self.inner.app_route_node()
-    }
-
-    fn app_route_dialer(&self) -> Option<(&str, Option<Arc<dyn Proxy>>)> {
-        self.inner.app_route_dialer()
-    }
-
-    fn app_route_transport(
-        &self,
-        front: Arc<dyn Proxy>,
-        path: &[usize],
-        probe: bool,
-    ) -> Result<Option<Arc<dyn ProxyAdapter>>> {
-        self.inner.app_route_transport(front, path, probe)
-    }
-
-    fn app_route_available(&self) -> bool {
-        self.inner.app_route_available()
+    fn node_identity(&self) -> Option<&ProxyNodeIdentity> {
+        self.inner.node_identity()
     }
 
     fn alive(&self) -> bool {
@@ -1142,13 +1015,12 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
         )));
     }
     let adapter = parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
-    Ok(adapter.with_app_route_source(
+    Ok(adapter.with_node_identity(
         config,
         ipv6,
         provider,
         dialer.as_ref(),
         effective_dialer.or_else(|| dialer.named_target().map(DialerTarget::name)),
-        global_client_fingerprint,
     ))
 }
 
@@ -1209,13 +1081,12 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             .expect("proxy parser validated name");
         adapter = adapter.with_declared_name(name);
     }
-    Ok(Arc::new(adapter.with_app_route_source(
+    Ok(Arc::new(adapter.with_node_identity(
         config,
         ipv6,
         None,
         dialer.as_ref(),
         dialer.named_target().map(DialerTarget::name),
-        global_client_fingerprint,
     )))
 }
 

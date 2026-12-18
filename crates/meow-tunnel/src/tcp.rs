@@ -630,11 +630,7 @@ where
     // (issue #618).
     let admission = inner.tcp_admission();
     let routing = match ingress {
-        RoutingIngress::Ordinary => {
-            let mut routing = inner.routing_view();
-            inner.capture_tun_tcp_owner(&mut routing, &metadata).await;
-            routing
-        }
+        RoutingIngress::Ordinary => inner.routing_view_for_inbound_tcp(&metadata).await,
         #[cfg(any(
             target_os = "windows",
             target_os = "macos",

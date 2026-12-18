@@ -2555,27 +2555,6 @@ fn parse_explicit_format(cfg: &RawRuleProvider) -> Result<Option<RuleSetFormat>>
         .transpose()
 }
 
-pub(crate) fn validate_candidate_payload(
-    cfg: &RawRuleProvider,
-    bytes: &[u8],
-    context: &ParserContext,
-) -> Result<()> {
-    let behavior = cfg
-        .behavior
-        .parse::<RuleSetBehavior>()
-        .map_err(|error| anyhow!("{error}"))?;
-    parse_bytes_to_ruleset_with_format(
-        bytes,
-        behavior,
-        parse_explicit_format(cfg)?,
-        context,
-        true,
-        cfg.provider_type == "file",
-        "rule-provider payload",
-    )?;
-    Ok(())
-}
-
 /// Parse payload bytes into a rule set, returned with the format they
 /// parsed as: MRS when declared or when the bytes carry the MRS magic,
 /// otherwise the declared format (YAML when undeclared). `local` marks

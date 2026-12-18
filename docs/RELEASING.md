@@ -13,16 +13,13 @@ at a single workspace version. This is the checklist for cutting a release.
 
 Fork builds report the official workspace version followed by `-fN`. For
 example, workspace version `0.30.0` and revision `3` give `0.30.0-f3`.
-The meow and meow-cli binaries, the REST API, and the FlClash Core use this
+The meow and meow-cli binaries and the REST API use this
 version by default.
 
 For a maintenance release on the same upstream version, increment
 [fork-revision.txt](../crates/meow-common/fork-revision.txt) and record the
 changes in the changelog. Update the Cargo workspace version and internal
 crate pins when incorporating a new official version.
-
-The [Core build workflow](../.github/workflows/flclash-core.yml) takes the
-matching tag, such as `v0.30.0-f3`.
 
 ## One-time setup
 

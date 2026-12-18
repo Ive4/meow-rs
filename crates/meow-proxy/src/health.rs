@@ -53,10 +53,6 @@ impl UrlTestError {
     }
 }
 
-pub(crate) fn probe_metadata(url: &str) -> Option<Metadata> {
-    ParsedUrl::parse(url).map(|parsed| parsed.metadata())
-}
-
 pub(crate) async fn isolated_url_test(
     adapter: &dyn ProxyAdapter,
     url: &str,

@@ -526,8 +526,6 @@ struct UdpFrontLeaseState {
     /// to the member instance this association must keep replaying. The
     /// chronological dispatch proof is `events`; this map is not a path.
     picks: std::collections::HashMap<usize, Arc<dyn Proxy>>,
-    /// App routes bind an entire path, including any source group picks.
-    app_routes: std::collections::HashMap<usize, Arc<app_route::BoundRoute>>,
     /// Ordered successful-dispatch traversal: dialer roots and group picks,
     /// including transparent nested delegation. Failed or cancelled frames
     /// truncate their events again; the fixed picks table may survive them.
@@ -1391,7 +1389,6 @@ impl ProxyConn for FrontHopConn {
     }
 }
 
-pub mod app_route;
 pub mod auto;
 pub mod dialer_proxy;
 pub mod fallback;

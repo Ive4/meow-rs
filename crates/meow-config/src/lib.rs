@@ -3229,7 +3229,6 @@ fn parse_all_rules_section(
     rule_strict: bool,
     strict_key_present: bool,
 ) -> Result<RulesReloadResult, anyhow::Error> {
-    require_rule_provider_payloads(raw, rule_providers)?;
     let ruleset_map = rule_provider::live_ruleset_map(rule_providers);
 
     let dead_domain_strict = rule_strict && strict_key_present;
@@ -4169,7 +4168,7 @@ pub(crate) fn unavailable_placeholder(
             meow_proxy::UnavailableCause::InvalidConfiguration
         }
     };
-    Arc::new(proxy_parser::WrappedProxy::unavailable(Box::new(
+    Arc::new(proxy_parser::WrappedProxy::new(Box::new(
         meow_proxy::UnavailableAdapter::with_cause(name, reason, declared, cause),
     )))
 }
@@ -4586,7 +4585,8 @@ fn materialize_proxy_providers(
     let ipv6 = effective_ipv6(raw.ipv6);
     let global_fp = raw.global_client_fingerprint.as_deref();
     let mut out = HashMap::with_capacity(raw_map.len());
-    for (name, def, prefix) in proxy_provider::provider_definitions(raw) {
+    for (name, def) in raw_map {
+        let name = name.as_str();
         let mut inherited = None;
         if let Some(provider) = live.get(name) {
             // Escalating `strict: false` -> `strict: true` on `PUT /configs`
@@ -4599,7 +4599,6 @@ fn materialize_proxy_providers(
             if strict_reuse_ok
                 && provider.matches_def(def, ipv6, global_fp)
                 && provider.can_reuse_with_strictness(strict)
-                && provider.dialer_prefix.as_deref() == prefix
             {
                 out.insert(name.to_owned(), Arc::clone(provider));
                 continue;
@@ -4612,10 +4611,7 @@ fn materialize_proxy_providers(
             // otherwise serve until the detached post-commit fetch lands
             // (issue #974 review). `None` when nothing was ever committed:
             // the provider starts empty and retries, same as today.
-            if !provider.is_local_vehicle()
-                && provider.matches_def_modulo_fingerprint(def, ipv6)
-                && provider.dialer_prefix.as_deref() == prefix
-            {
+            if !provider.is_local_vehicle() && provider.matches_def_modulo_fingerprint(def, ipv6) {
                 inherited = provider.retained_payload();
             }
         }
@@ -4630,7 +4626,6 @@ fn materialize_proxy_providers(
             Some(Arc::clone(provider_dns_cell)),
         ) {
             Ok(provider) => {
-                let provider = provider.with_legacy_dialer_prefix(prefix);
                 // The candidate controls a new local provider's payload.
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400
@@ -4642,11 +4637,7 @@ fn materialize_proxy_providers(
                 // the commit's detached acquisition retries the read.
                 // Reused providers above are never reloaded; remote
                 // providers never load on this path.
-                if raw.flclash_require_provider_payloads == Some(true)
-                    && !provider.is_inline_vehicle()
-                {
-                    provider.require_runtime_cache_blocking()?;
-                } else if provider.is_local_vehicle() {
+                if provider.is_local_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 } else if let Some(content) = inherited {
                     // Remote bytes degrade rather than reject — the same
@@ -5114,9 +5105,6 @@ fn build_proxy_layer(
                         let name = SmolStr::from(group.name());
                         proxies.insert(name, group);
                     }
-                    Err(e) if raw_group.group_type == "app-route" => {
-                        return Err(anyhow::anyhow!("proxy-groups: '{}': {e}", raw_group.name));
-                    }
                     // Unreachable under `strict` — a stalled strict pass
                     // already returned above — so no strict arm here.
                     Err(e) => warn!("Failed to parse proxy group '{}': {}", raw_group.name, e),
@@ -5238,28 +5226,6 @@ fn build_proxy_layer(
         global_auto_created,
     )?;
 
-    let qualified_group = raw_groups
-        .iter()
-        .find(|group| {
-            meow_common::adapter::flclash_namespace(&group.name)
-                .is_some_and(|(_, prefix)| group.source_name_prefix.as_deref() == Some(prefix))
-        })
-        .map(|group| group.name.as_str());
-    for proxy in proxies.values() {
-        if let Some(route) = proxy
-            .as_any()
-            .and_then(|any| any.downcast_ref::<meow_proxy::AppRouteGroup>())
-        {
-            route
-                .validate_sources(&proxies, qualified_group)
-                .map_err(anyhow::Error::msg)?;
-            route.bind_generation(
-                registry,
-                std::time::Duration::from_millis(raw.default_delay_timeout()),
-            );
-        }
-    }
-
     seed_chain_owners(&dialer_edges.declared, &proxies);
 
     Ok(BuiltProxyLayer {
@@ -5308,112 +5274,6 @@ fn seed_chain_owners(
 struct PrefetchProxies {
     map: HashMap<SmolStr, Arc<dyn Proxy>>,
     _registry: meow_proxy::dialer::ProxyRegistry,
-}
-
-pub struct CandidateProviderRoutes {
-    registry: meow_proxy::dialer::ProxyRegistry,
-    proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
-    providers: HashMap<String, Arc<ProxyProvider>>,
-}
-
-impl CandidateProviderRoutes {
-    pub fn build(raw: &raw::RawConfig, home: &Path) -> anyhow::Result<Self> {
-        let registry = meow_proxy::dialer::ProxyRegistry::default();
-        let dns_cell = meow_dns::new_dns_outbound_cell();
-        let providers = proxy_provider::provider_definitions(raw)
-            .map(|(name, definition, prefix)| {
-                let provider = ProxyProvider::new_with_client_fingerprint(
-                    name,
-                    definition,
-                    Some(home),
-                    effective_ipv6(raw.ipv6),
-                    true,
-                    registry.clone(),
-                    raw.global_client_fingerprint.as_deref(),
-                    Some(Arc::clone(&dns_cell)),
-                )
-                .map_err(anyhow::Error::msg)?
-                .with_legacy_dialer_prefix(prefix);
-                if provider.is_inline_vehicle() {
-                    provider.initial_load_blocking(true)?;
-                }
-                Ok((name.to_owned(), Arc::new(provider)))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        let BuiltProxyLayer { proxies, .. } =
-            build_proxy_layer(raw, None, &providers, None, &registry, &dns_cell, true)?;
-        registry.publish(Arc::new(proxies.clone()));
-        Ok(Self {
-            registry,
-            proxies,
-            providers,
-        })
-    }
-
-    pub async fn seed_proxy_provider(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        let provider = self
-            .providers
-            .get(name)
-            .ok_or_else(|| anyhow::anyhow!("Unknown proxy provider"))?;
-        provider.load_candidate_payload(bytes).await
-    }
-
-    pub fn download_proxy(&self, name: Option<&str>) -> anyhow::Result<Option<Arc<dyn Proxy>>> {
-        internal_http::resolve_download_proxy(&self.registry, name)
-    }
-
-    pub fn rule_provider_proxy(
-        &self,
-        raw: &raw::RawConfig,
-        definition: &raw::RawRuleProvider,
-    ) -> anyhow::Result<Option<Arc<dyn Proxy>>> {
-        let default = internal_http::first_named_proxy(raw.proxies.as_deref(), &self.proxies);
-        rule_provider::effective_download_proxy(definition, default.as_ref(), &|name| {
-            self.proxies.get(name).cloned()
-        })
-    }
-
-    pub async fn rule_provider_context(
-        &self,
-        raw: &raw::RawConfig,
-        payloads: Arc<rule_provider::PrefetchedPayloads>,
-    ) -> anyhow::Result<meow_rules::ParserContext> {
-        let geo = geodata::parse_geodata(raw)?;
-        let scan_lines = collect_geo_scan_lines(raw, &payloads);
-        ensure_geodata(
-            raw,
-            &geo,
-            &scan_lines,
-            Some(&self.proxies),
-            &chained_provider_names(&self.providers),
-            None,
-        )
-        .await;
-        build_parser_context_with_geo_async(raw.clone(), geo, payloads).await
-    }
-}
-
-pub fn validate_candidate_rule_provider(
-    definition: &raw::RawRuleProvider,
-    bytes: &[u8],
-    context: &meow_rules::ParserContext,
-) -> anyhow::Result<()> {
-    rule_provider::validate_candidate_payload(definition, bytes, context)
-}
-
-fn require_rule_provider_payloads(
-    raw: &raw::RawConfig,
-    providers: &HashMap<String, Arc<rule_provider::RuleProvider>>,
-) -> anyhow::Result<()> {
-    if raw.flclash_require_provider_payloads == Some(true) {
-        if let Some((name, _)) = providers
-            .iter()
-            .find(|(_, provider)| !provider.has_payload())
-        {
-            anyhow::bail!("Rule provider '{name}' did not load its staged payload");
-        }
-    }
-    Ok(())
 }
 
 fn prefetch_proxy_map(
@@ -9990,8 +9850,11 @@ fn check_declared_rule_targets(
     if unavailable.is_empty() {
         return Ok(());
     }
-    let absent_provider = proxy_provider::provider_definitions(raw)
-        .map(|(name, _, _)| name)
+    let absent_provider = raw
+        .proxy_providers
+        .iter()
+        .flatten()
+        .map(|(name, _)| name.as_str())
         .filter(|name| !providers.contains_key(*name))
         .min();
 
@@ -11530,8 +11393,8 @@ async fn build_config_inner(
         if raw_pp.is_empty() {
             HashMap::new()
         } else {
-            proxy_provider::load_provider_definitions(
-                proxy_provider::provider_definitions(&raw),
+            proxy_provider::load_proxy_providers_within(
+                raw_pp,
                 cache_dir,
                 general.ipv6,
                 raw.strict.unwrap_or(false),
@@ -11546,15 +11409,6 @@ async fn build_config_inner(
     } else {
         HashMap::new()
     };
-
-    if raw.flclash_require_provider_payloads == Some(true) {
-        if let Some((name, _)) = proxy_providers
-            .iter()
-            .find(|(_, provider)| !provider.has_content())
-        {
-            anyhow::bail!("Proxy provider '{name}' did not load its staged payload");
-        }
-    }
 
     // Single-pass startup build (ADR-0012):
     //
@@ -11682,8 +11536,6 @@ async fn build_config_inner(
     let local_application_rules = res.local_application_rules;
     let sub_rules = res.sub_rules;
     let rule_providers = res.rule_providers;
-
-    require_rule_provider_payloads(&raw, &rule_providers)?;
 
     // DNS — pass the explicit mmdb path so fallback-filter GeoIP uses the
     // same path as the rule engine, plus the proxy registry and loaded

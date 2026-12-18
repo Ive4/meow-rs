@@ -110,6 +110,36 @@ pub async fn find_managed_process(
         .flatten()
 }
 
+/// Resolve the local owner of an inbound loopback TCP 4-tuple (`local` = client
+/// source endpoint, `remote` = accepted listener endpoint).
+///
+/// Unlike [`find_managed_process`], unprivileged Unix callers inspect only
+/// processes owned by the current effective UID so desktop loopback listeners
+/// can attribute same-user apps without root while failing closed on
+/// unexpected errors for own-UID processes. Non-loopback or zero-port
+/// endpoints are rejected at entry so TUN and remote traffic never enter.
+pub async fn find_managed_loopback_tcp_process(
+    local: SocketAddr,
+    remote: SocketAddr,
+) -> Option<ManagedProcess> {
+    if !PROCESS_LOOKUP_SUPPORTED
+        || cfg!(target_env = "ohos")
+        || local.port() == 0
+        || remote.port() == 0
+    {
+        return None;
+    }
+    let local = canonical_endpoint(local);
+    let remote = canonical_endpoint(remote);
+    if !local.ip().is_loopback() || !remote.ip().is_loopback() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || platform::find_managed_loopback_tcp_process(local, remote))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn canonical_endpoint(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(address.ip().to_canonical(), address.port())
 }
@@ -498,6 +528,24 @@ mod platform {
         })
     }
 
+    fn resolve_managed_pid((inode, uid, pid): (u64, u32, u32)) -> Option<ManagedProcess> {
+        let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let name = path.file_name()?.to_str()?.to_owned();
+        let path = path.to_str()?;
+        if path.ends_with(" (deleted)") {
+            return None;
+        }
+        Some(ManagedProcess {
+            pid,
+            socket: Some(inode),
+            process: ProcessInfo {
+                name,
+                path: path.to_owned(),
+                uid: Some(uid),
+            },
+        })
+    }
+
     pub fn find_managed_process(
         network: Network,
         local: SocketAddr,
@@ -508,23 +556,28 @@ mod platform {
                 let (inode, uid) = live_socket(network, local, remote)?;
                 Some((inode, uid, unique_pid_for_socket(inode)?))
             },
-            |(inode, uid, pid)| {
-                let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-                let name = path.file_name()?.to_str()?.to_owned();
-                let path = path.to_str()?;
-                if path.ends_with(" (deleted)") {
+            resolve_managed_pid,
+        )
+    }
+
+    pub fn find_managed_loopback_tcp_process(
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        // SAFETY: `geteuid()` is always safe to call and has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return find_managed_process(Network::Tcp, local, remote);
+        }
+        owner_with_image(
+            || {
+                let (inode, uid) = live_socket(Network::Tcp, local, remote)?;
+                if uid != euid {
                     return None;
                 }
-                Some(ManagedProcess {
-                    pid,
-                    socket: Some(inode),
-                    process: ProcessInfo {
-                        name,
-                        path: path.to_owned(),
-                        uid: Some(uid),
-                    },
-                })
+                Some((inode, uid, unique_pid_for_loopback_socket(inode, euid)?))
             },
+            resolve_managed_pid,
         )
     }
 
@@ -590,7 +643,24 @@ mod platform {
         unique_pid_in_proc(std::path::Path::new("/proc"), inode)
     }
 
+    fn unique_pid_for_loopback_socket(inode: u64, euid: u32) -> Option<u32> {
+        if !proc_mount_valid(&fs::read_to_string("/proc/self/mountinfo").ok()?, true) {
+            return None;
+        }
+        unique_pid_in_proc_filtered(std::path::Path::new("/proc"), inode, Some(euid))
+    }
+
     fn unique_pid_in_proc(root: &std::path::Path, inode: u64) -> Option<u32> {
+        unique_pid_in_proc_filtered(root, inode, None)
+    }
+
+    fn unique_pid_in_proc_filtered(
+        root: &std::path::Path,
+        inode: u64,
+        required_uid: Option<u32>,
+    ) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+
         let needle = format!("socket:[{inode}]");
         unique_inspected_owner(fs::read_dir(root).ok()?.map(|entry| {
             let entry = entry.map_err(|_| ())?;
@@ -601,11 +671,31 @@ mod platform {
             else {
                 return Ok(None);
             };
-            Ok(process_holds_socket(&entry.path(), &needle)?.then_some((pid, true)))
+            let proc_path = entry.path();
+            if let Some(uid) = required_uid {
+                match fs::metadata(&proc_path) {
+                    Ok(meta) if meta.uid() != uid => return Ok(None),
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+            Ok(process_holds_socket(&proc_path, &needle)?.then_some((pid, true)))
         }))
     }
 
     fn proc_processes_visible(mountinfo: &str) -> bool {
+        proc_mount_valid(mountinfo, false)
+    }
+
+    fn proc_mount_valid(mountinfo: &str, allow_hidepid: bool) -> bool {
         let mut found = false;
         for (mount, filesystem) in mountinfo.lines().filter_map(|line| line.split_once(" - ")) {
             let mut fields = mount.split_whitespace();
@@ -617,17 +707,18 @@ mod platform {
             if root != Some("/") || filesystem.next() != Some("proc") {
                 return false;
             }
-            let hidden = fields
-                .next()
-                .into_iter()
-                .chain(filesystem.nth(1))
-                .any(|options| {
-                    options.split(',').any(|option| {
-                        option
-                            .strip_prefix("hidepid=")
-                            .is_some_and(|value| !matches!(value, "0" | "off"))
-                    })
-                });
+            let hidden = !allow_hidepid
+                && fields
+                    .next()
+                    .into_iter()
+                    .chain(filesystem.nth(1))
+                    .any(|options| {
+                        options.split(',').any(|option| {
+                            option
+                                .strip_prefix("hidepid=")
+                                .is_some_and(|value| !matches!(value, "0" | "off"))
+                        })
+                    });
             if hidden {
                 return false;
             }
@@ -1005,29 +1096,47 @@ mod platform {
         None
     }
 
+    fn resolve_managed_pid((pid, socket, uid): (i32, u64, u32)) -> Option<ManagedProcess> {
+        let path = resolve_pid_path(pid)?;
+        let name = std::path::Path::new(&path)
+            .file_name()?
+            .to_str()?
+            .to_owned();
+        Some(ManagedProcess {
+            pid: pid as u32,
+            socket: Some(socket),
+            process: ProcessInfo {
+                name,
+                path,
+                uid: Some(uid),
+            },
+        })
+    }
+
     pub fn find_managed_process(
         network: Network,
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Option<ManagedProcess> {
+        owner_with_image(|| live_socket(network, local, remote), resolve_managed_pid)
+    }
+
+    pub fn find_managed_loopback_tcp_process(
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        // SAFETY: `geteuid()` is always safe to call and has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return find_managed_process(Network::Tcp, local, remote);
+        }
         owner_with_image(
-            || live_socket(network, local, remote),
-            |(pid, socket, uid)| {
-                let path = resolve_pid_path(pid)?;
-                let name = std::path::Path::new(&path)
-                    .file_name()?
-                    .to_str()?
-                    .to_owned();
-                Some(ManagedProcess {
-                    pid: pid as u32,
-                    socket: Some(socket),
-                    process: ProcessInfo {
-                        name,
-                        path,
-                        uid: Some(uid),
-                    },
+            || {
+                live_socket_filtered(Network::Tcp, local, remote, |pid| {
+                    bsd_info_same_uid_checked(pid, euid)
                 })
             },
+            resolve_managed_pid,
         )
     }
 
@@ -1036,13 +1145,22 @@ mod platform {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Option<(i32, u64, u32)> {
+        live_socket_filtered(network, local, remote, bsd_info_checked)
+    }
+
+    fn live_socket_filtered(
+        network: Network,
+        local: SocketAddr,
+        remote: SocketAddr,
+        mut inspect_bsd: impl FnMut(i32) -> Result<Option<BSDInfo>, ()>,
+    ) -> Option<(i32, u64, u32)> {
         let mut matches = Vec::new();
         for pid in pids_by_type(ProcFilter::All).ok()? {
             if pid == 0 {
                 continue;
             }
             let pid = pid as i32;
-            let Some(info) = bsd_info_checked(pid).ok()? else {
+            let Some(info) = inspect_bsd(pid).ok()? else {
                 continue;
             };
             let Some(fds) = pid_fds_checked(pid, info.pbi_nfiles as usize).ok()? else {
@@ -1123,10 +1241,27 @@ mod platform {
     /// unreaped zombie (`DARWIN_SZOMB`), and `Err(())` on any other error
     /// (such as `EPERM`/`EACCES`) so callers fail closed.
     pub(crate) fn bsd_info_checked(pid: i32) -> Result<Option<BSDInfo>, ()> {
+        bsd_info_raw(pid).map_err(|_| ())
+    }
+
+    /// Fetch `BSDInfo` for unprivileged same-UID loopback inspection.
+    ///
+    /// Skips exited/zombie PIDs, `EPERM`/`EACCES` unreadable foreign PIDs, and
+    /// PIDs owned by another UID (`Ok(None)`), while failing closed (`Err(())`)
+    /// on any other unexpected OS error.
+    pub(crate) fn bsd_info_same_uid_checked(pid: i32, euid: u32) -> Result<Option<BSDInfo>, ()> {
+        match bsd_info_raw(pid) {
+            Ok(Some(info)) if info.pbi_uid == euid => Ok(Some(info)),
+            Ok(_) | Err(Some(libc::EPERM | libc::EACCES)) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn bsd_info_raw(pid: i32) -> Result<Option<BSDInfo>, Option<i32>> {
         // SAFETY: `BSDInfo` is a `#[repr(C)]` plain-old-data struct of integers
         // and `c_char` arrays, so an all-zero value is valid prior to `proc_pidinfo`.
         let mut info: BSDInfo = unsafe { std::mem::zeroed() };
-        let size = libc::c_int::try_from(std::mem::size_of::<BSDInfo>()).map_err(|_| ())?;
+        let size = libc::c_int::try_from(std::mem::size_of::<BSDInfo>()).map_err(|_| None)?;
         // SAFETY: `__error()` returns a valid thread-local `errno` pointer on Darwin.
         unsafe {
             *libc::__error() = 0;
@@ -1147,10 +1282,11 @@ mod platform {
             } else {
                 Ok(Some(info))
             }
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            Ok(None)
         } else {
-            Err(())
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => Ok(None),
+                err => Err(err),
+            }
         }
     }
 
@@ -1428,6 +1564,13 @@ mod platform {
         None
     }
 
+    pub fn find_managed_loopback_tcp_process(
+        _: SocketAddr,
+        _: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        None
+    }
+
     pub fn find_process(_network: Network, _local: SocketAddr) -> Option<ProcessInfo> {
         // Process lookup is not yet implemented for this platform. PROCESS-NAME,
         // PROCESS-PATH and UID rules will silently fail to match until it is.
@@ -1486,6 +1629,13 @@ mod platform {
             },
         )
         .map(|(identity, _process)| identity)
+    }
+
+    pub fn find_managed_loopback_tcp_process(
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<ManagedProcess> {
+        find_managed_process(Network::Tcp, local, remote)
     }
 
     fn managed_image(pid: u32, path: String) -> Option<ManagedProcess> {
@@ -2010,6 +2160,84 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn managed_loopback_tcp_lookup_validates_bounds_and_finds_self() {
+        // Non-loopback or zero-port endpoints always fail closed at entry.
+        assert!(find_managed_loopback_tcp_process(
+            "192.0.2.10:40000".parse().unwrap(),
+            "127.0.0.1:7890".parse().unwrap(),
+        )
+        .await
+        .is_none());
+        assert!(find_managed_loopback_tcp_process(
+            "[::ffff:192.0.2.10]:40000".parse().unwrap(),
+            "127.0.0.1:7890".parse().unwrap(),
+        )
+        .await
+        .is_none());
+        assert!(find_managed_loopback_tcp_process(
+            "127.0.0.1:40000".parse().unwrap(),
+            "192.0.2.1:7890".parse().unwrap(),
+        )
+        .await
+        .is_none());
+        assert!(find_managed_loopback_tcp_process(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:7890".parse().unwrap(),
+        )
+        .await
+        .is_none());
+        assert!(find_managed_loopback_tcp_process(
+            "127.0.0.1:40000".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .is_none());
+
+        // IPv4 loopback pair.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(remote).await.unwrap();
+        let (_accepted, _) = listener.accept().await.unwrap();
+        let local = client.local_addr().unwrap();
+        let found = find_managed_loopback_tcp_process(local, remote)
+            .await
+            .expect("127.0.0.1 loopback TCP 4-tuple must locate current test process");
+        assert_eq!(found.pid, std::process::id());
+        assert!(!found.process.path.is_empty());
+
+        let different_remote = "127.0.0.2:7".parse().unwrap();
+        assert!(find_managed_loopback_tcp_process(local, different_remote)
+            .await
+            .is_none());
+
+        // Dual-stack v4-mapped IPv6 addresses (`::ffff:127.0.0.1`) canonicalize cleanly.
+        let mapped_local = SocketAddr::new(
+            std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+            local.port(),
+        );
+        let mapped_remote = SocketAddr::new(
+            std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+            remote.port(),
+        );
+        let found_mapped = find_managed_loopback_tcp_process(mapped_local, mapped_remote)
+            .await
+            .expect("::ffff:127.0.0.1 canonicalization must resolve current test process");
+        assert_eq!(found_mapped.pid, std::process::id());
+
+        // Native IPv6 loopback (`[::1]`).
+        if let Ok(listener6) = tokio::net::TcpListener::bind("[::1]:0").await {
+            let remote6 = listener6.local_addr().unwrap();
+            let client6 = tokio::net::TcpStream::connect(remote6).await.unwrap();
+            let (_accepted6, _) = listener6.accept().await.unwrap();
+            let local6 = client6.local_addr().unwrap();
+            let found6 = find_managed_loopback_tcp_process(local6, remote6)
+                .await
+                .expect("[::1] loopback TCP 4-tuple must locate current test process");
+            assert_eq!(found6.pid, std::process::id());
+        }
+    }
+
     /// Regression for the dependent-crate full-run flake (seen on macOS in
     /// `meow-tunnel`'s process-enrichment tests): `pbi_nfiles` is a
     /// snapshot, `PROC_PIDLISTFDS` truncates to the buffer — under parallel
@@ -2143,6 +2371,33 @@ mod tests {
                 "unprivileged BSDInfo lookup on pid 1 must fail closed"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsd_info_same_uid_checked_filters_foreign_and_allows_own_uid() {
+        // SAFETY: `geteuid()` is always safe to call.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            assert!(matches!(
+                platform::bsd_info_same_uid_checked(1, euid),
+                Ok(None)
+            ));
+        }
+        let own_pid = std::process::id() as i32;
+        assert!(matches!(
+            platform::bsd_info_same_uid_checked(own_pid, euid),
+            Ok(Some(info)) if info.pbi_uid == euid
+        ));
+        assert!(matches!(
+            platform::bsd_info_same_uid_checked(own_pid, euid.wrapping_add(1)),
+            Ok(None)
+        ));
+        // Passing `-1` returns `Ok(None)` (`ESRCH`) or `Err(())`, never `Ok(Some(_))`.
+        assert!(!matches!(
+            platform::bsd_info_same_uid_checked(-1, euid),
+            Ok(Some(_))
+        ));
     }
 
     #[cfg(target_os = "macos")]

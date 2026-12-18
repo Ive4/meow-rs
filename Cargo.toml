@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["integrations/flclash", "vendor/mio"]
+exclude = ["vendor/mio"]
 members = [
     "crates/meow-common",
     "crates/meow-trie",

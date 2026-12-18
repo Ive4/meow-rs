@@ -277,7 +277,6 @@ pub mod vmess;
 
 pub use direct::DirectAdapter;
 pub use dns_adapter::DnsAdapter;
-pub use group::app_route::{AppRouteCandidate, AppRouteGroup, AppRouteSnapshot, RouteReason};
 pub use group::auto::{AutoGroup, AutoGroupDiagnostics, AutoGroupOptions};
 pub use group::dialer_proxy::DialerProxyAdapter;
 pub use group::fallback::FallbackGroup;

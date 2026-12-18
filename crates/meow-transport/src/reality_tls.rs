@@ -62,7 +62,7 @@ pub(crate) const TLS_AES_256_GCM_SHA384: u16 = 0x1302;
 pub(crate) const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 
 const MLKEM768_CIPHERTEXT_BYTES: usize = 1088;
-/// Match Mihomo's ClientVer for deployed FlClash profiles. Xray can
+/// Match Mihomo's ClientVer for deployed profiles. Xray can
 /// enforce both the minimum and maximum version before authenticating.
 const REALITY_CLIENT_VERSION: [u8; 3] = [1, 8, 2];
 

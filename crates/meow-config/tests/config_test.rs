@@ -4682,7 +4682,6 @@ strict-bogus-key: 1
         );
 
         let populated = meow_config::raw::RawConfig {
-            flclash_require_provider_payloads: Some(false),
             port: Some(0),
             socks_port: Some(0),
             mixed_port: Some(0),
@@ -4838,7 +4837,6 @@ strict-bogus-key: 1
             "udp",
             "udp-timeout",
             "unified-delay",
-            "x-flclash-require-provider-payloads",
         ];
         assert_eq!(
             keys, expected,

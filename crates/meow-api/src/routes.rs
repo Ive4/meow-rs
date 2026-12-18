@@ -458,14 +458,6 @@ async fn require_auth_ws(State(state): State<Arc<AppState>>, req: Request, next:
     }
 }
 
-#[derive(Clone)]
-struct EmbeddedResourceRoot(std::path::PathBuf);
-
-/// Give an embedded router its trusted resource root without enabling config persistence.
-pub fn create_embedded_router(state: Arc<AppState>, home: std::path::PathBuf) -> Router {
-    create_router(state).layer(axum::Extension(EmbeddedResourceRoot(home)))
-}
-
 /// Marker extension the `external-controller-tls` router clone inserts:
 /// the no-secret origin guard compares `Origin` against the transport's
 /// real scheme, and an HTTP/1.1 request line carries no scheme of its own
@@ -2770,19 +2762,11 @@ fn backing_config_path(state: &AppState) -> Result<&str, (StatusCode, String)> {
         })
 }
 
-fn config_cache_dir(raw: &RawConfig, path: Option<&str>) -> Option<std::path::PathBuf> {
+fn config_cache_dir(path: Option<&str>) -> Option<std::path::PathBuf> {
     if let Some(home) = meow_config::managed_desktop_resource_root() {
         return Some(home);
     }
     let path = path.filter(|path| !path.is_empty())?;
-    if raw.flclash_require_provider_payloads == Some(true) {
-        if let Some(home) = std::path::Path::new(path)
-            .parent()
-            .filter(|home| home.is_absolute())
-        {
-            return Some(home.to_path_buf());
-        }
-    }
     Some(meow_config::resource_cache_dir_for_config_path(path))
 }
 
@@ -2872,7 +2856,7 @@ async fn apply_raw_to_tunnel(
     // follow-up). A `--config-string` run has no backing file and gets the
     // same `None` startup used — reloads cannot admit paths startup would
     // have rejected (issue #717).
-    let cache_dir = config_cache_dir(&raw, state.config_path.as_deref());
+    let cache_dir = config_cache_dir(state.config_path.as_deref());
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -3419,17 +3403,6 @@ pub fn commit_proxy_providers(
     raws: Option<&std::collections::HashMap<String, meow_config::raw::RawProxyProvider>>,
     refresh: &meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
 ) {
-    install_proxy_providers(registry, candidate, strict, raws, refresh, true);
-}
-
-fn install_proxy_providers(
-    registry: &Arc<DashMap<String, Arc<ProxyProvider>>>,
-    candidate: &HashMap<String, Arc<ProxyProvider>>,
-    strict: bool,
-    raws: Option<&HashMap<String, meow_config::raw::RawProxyProvider>>,
-    refresh: &meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor,
-    start_refresh: bool,
-) {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
@@ -3457,9 +3430,6 @@ fn install_proxy_providers(
         let reused = registry
             .insert(name.clone(), Arc::clone(provider))
             .is_some_and(|previous| Arc::ptr_eq(&previous, provider));
-        if !start_refresh {
-            continue;
-        }
         if !reused {
             // A freshly committed provider has an empty slot: serve its
             // on-disk cache first (offline bootstrap — refresh ticks
@@ -3487,9 +3457,7 @@ fn install_proxy_providers(
     // the committed declarations: a provider added or re-`interval`ed by
     // this commit gains/respawns its task, a removed one loses it
     // (issue #625).
-    if start_refresh {
-        refresh.reconcile(registry, raws);
-    }
+    refresh.reconcile(registry, raws);
 }
 
 /// `true` when the `dns:` section references runtime objects outside
@@ -3747,7 +3715,7 @@ pub async fn reconcile_dns_config(
     if unchanged {
         return Ok(None);
     }
-    let cache_dir = config_cache_dir(candidate, config_path);
+    let cache_dir = config_cache_dir(config_path);
     meow_config::parse_dns_from_raw(
         candidate,
         cache_dir.as_deref(),

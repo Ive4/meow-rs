@@ -783,23 +783,15 @@ pub(super) async fn swap_config_and_reconcile_tun(
             // interval refresh loops so providers added, removed, or
             // re-intervalled by this commit gain/lose their task
             // (issue #543).
-            let start_refresh = final_doc.flclash_require_provider_payloads != Some(true);
-            if start_refresh {
-                state
-                    .rule_provider_refresh
-                    .commit_registry(&state.rule_providers, routing.rule_providers);
-            } else {
-                state.rule_provider_refresh.stop();
-                state.proxy_provider_refresh.stop();
-                *state.rule_providers.write() = routing.rule_providers;
-            }
-            install_proxy_providers(
+            state
+                .rule_provider_refresh
+                .commit_registry(&state.rule_providers, routing.rule_providers);
+            commit_proxy_providers(
                 &state.proxy_providers,
                 &routing.proxy_providers,
                 routing.strict,
                 routing.raw_proxy_providers.as_ref(),
                 &state.proxy_provider_refresh,
-                start_refresh,
             );
             routing.dropped_providers.record();
         } else if let Some(dns) = &dns {
@@ -1285,11 +1277,9 @@ pub(super) struct ValidateConfigBody {
 /// acquires `CONFIG_MUTATION`, writes logbook entries, or mutates runtime state.
 pub(super) async fn validate_config_candidate(
     State(state): State<Arc<AppState>>,
-    embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
     Json(body): Json<ValidateConfigBody>,
 ) -> Response {
     let config_path = state.config_path.clone();
-    let embedded_root = embedded.map(|axum::Extension(root)| root.0);
     let gate = state.listener_gate();
     let providers: std::collections::HashMap<_, _> = state
         .proxy_providers
@@ -1413,14 +1403,7 @@ pub(super) async fn validate_config_candidate(
                 ));
             }
 
-            let embedded_config = embedded_root
-                .filter(|_| raw_config.flclash_require_provider_payloads == Some(true))
-                .map(|root| root.join("config.yaml"));
-            let resource_context = config_path
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .or(embedded_config.as_deref().and_then(std::path::Path::to_str));
-            let cache_dir = config_cache_dir(&raw_config, resource_context);
+            let cache_dir = config_cache_dir(config_path.as_deref());
 
             let _offline = meow_config::enter_thread_offline_validate();
             let throwaway_registry = meow_proxy::dialer::ProxyRegistry::default();
@@ -1540,7 +1523,6 @@ impl Drop for ReloadTimingGuard {
 pub(super) async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-    embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
     #[cfg(feature = "listener-mixed")] tcp: Option<axum::Extension<Arc<TcpListeners>>>,
     Json(body): Json<PutConfigsBody>,
 ) -> Response {
@@ -2191,16 +2173,8 @@ pub(super) async fn put_configs(
         .iter()
         .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
         .collect();
-    let embedded_config = embedded
-        .filter(|_| raw_config.flclash_require_provider_payloads == Some(true))
-        .map(|axum::Extension(root)| root.0.join("config.yaml"));
-    let embedded_path = embedded_config.as_deref().and_then(std::path::Path::to_str);
-    let resource_context = state
-        .config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .or(embedded_path);
-    let cache_dir = config_cache_dir(&raw_config, resource_context);
+    let resource_context = state.config_path.as_deref().filter(|p| !p.is_empty());
+    let cache_dir = config_cache_dir(resource_context);
     // When the strict rebuild fails and `force` retries leniently, the
     // DNS reconcile below must parse with the SAME effective strictness —
     // a `#name` reference to a proxy the lenient build dropped is a hard
@@ -3015,10 +2989,7 @@ pub(super) fn reload_rejected(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({ "message": message }))).into_response()
 }
 
-pub(super) async fn update_geodata(
-    State(state): State<Arc<AppState>>,
-    embedded: Option<axum::Extension<EmbeddedResourceRoot>>,
-) -> Response {
+pub(super) async fn update_geodata(State(state): State<Arc<AppState>>) -> Response {
     let mutation = super::lock_config_mutation("update_geodata").await;
     let raw = state.raw_config.read().clone();
     let geo = match meow_config::geodata::parse_geodata(&raw) {
@@ -3042,9 +3013,7 @@ pub(super) async fn update_geodata(
             .map(|(name, _)| name.clone())
             .collect(),
     );
-    let cache_dir = config_cache_dir(&raw, state.config_path.as_deref())
-        .or_else(|| embedded.map(|axum::Extension(root)| root.0));
-    let embedded_payloads = raw.flclash_require_provider_payloads == Some(true);
+    let cache_dir = config_cache_dir(state.config_path.as_deref());
     let rule_providers = state.rule_providers.read().clone();
     let candidate = match meow_config::geodata::prepare_update(
         raw.clone(),
@@ -3088,13 +3057,9 @@ pub(super) async fn update_geodata(
             },
         );
         install_dns_consumers(&state.tunnel, &state.dns_server, &dns);
-        if embedded_payloads {
-            *state.rule_providers.write() = rule_providers;
-        } else {
-            state
-                .rule_provider_refresh
-                .commit_registry(&state.rule_providers, rule_providers);
-        }
+        state
+            .rule_provider_refresh
+            .commit_registry(&state.rule_providers, rule_providers);
         Ok::<_, anyhow::Error>(())
     })
     .await;

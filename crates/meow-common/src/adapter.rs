@@ -391,55 +391,21 @@ pub struct GroupDisplay {
     pub icon: Box<str>,
 }
 
-/// Source-group options used when an application route traverses the group.
-#[derive(Clone, Debug, Default)]
-pub struct AppRouteSourceOptions {
-    /// Prefix added by profile fusion to this group's outbound names.
-    /// An explicit empty prefix keeps the source's literal names.
-    pub name_prefix: Option<Box<str>>,
-    /// Exclude this group from application-route UDP selection.
-    pub disable_udp: bool,
-    /// Actual providers backing the group's live slots, even while empty.
-    pub providers: Vec<smol_str::SmolStr>,
-    pub probe_url: Option<Box<str>>,
-    pub expected_status: Option<Box<str>>,
-    pub timeout_ms: Option<u64>,
-}
-
-pub fn is_decimal_profile_id(id: &str) -> bool {
-    let digits = id.strip_prefix('-').unwrap_or(id);
-    !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
-}
-
-/// Return the profile ID and complete fusion prefix without normalizing digits.
-pub fn flclash_namespace(name: &str) -> Option<(&str, &str)> {
-    const MARKER: &str = "flclash-";
-    let rest = name.strip_prefix(MARKER)?;
-    let start = usize::from(rest.starts_with('-'));
-    let end = rest[start..].find('-')? + start;
-    let id = &rest[..end];
-    is_decimal_profile_id(id).then_some((id, &name[..MARKER.len() + end + 1]))
-}
-
-/// Config identity of a parsed outbound. A provider carries the incarnation
-/// only between consecutive snapshots in which this definition is present.
-pub struct AppRouteNode {
+/// Config and source identity of a parsed outbound node.
+pub struct ProxyNodeIdentity {
     pub provider: Option<smol_str::SmolStr>,
     pub source_id: Option<smol_str::SmolStr>,
     pub source_label: Option<smol_str::SmolStr>,
     pub digest: [u8; 32],
-    incarnation: std::sync::atomic::AtomicUsize,
 }
 
-impl AppRouteNode {
+impl ProxyNodeIdentity {
     pub fn new(provider: Option<&str>, digest: [u8; 32]) -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         Self {
             provider: provider.map(Into::into),
             source_id: None,
             source_label: None,
             digest,
-            incarnation: std::sync::atomic::AtomicUsize::new(NEXT.fetch_add(1, Ordering::Relaxed)),
         }
     }
 
@@ -452,15 +418,6 @@ impl AppRouteNode {
         self.source_id = source_id.filter(|s| !s.is_empty()).map(Into::into);
         self.source_label = source_label.filter(|s| !s.is_empty()).map(Into::into);
         self
-    }
-
-    pub fn incarnation(&self) -> usize {
-        self.incarnation.load(Ordering::Relaxed)
-    }
-
-    pub fn retain_incarnation(&self, prior: &Self) {
-        self.incarnation
-            .store(prior.incarnation(), Ordering::Relaxed);
     }
 }
 
@@ -620,34 +577,9 @@ pub trait Proxy: ProxyAdapter {
         None
     }
 
-    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
+    fn node_identity(&self) -> Option<&ProxyNodeIdentity> {
         None
     }
-
-    fn app_route_node(&self) -> Option<&AppRouteNode> {
-        None
-    }
-
-    fn app_route_dialer(&self) -> Option<(&str, Option<Arc<dyn Proxy>>)> {
-        None
-    }
-
-    /// Give a planned named-dialer path its own transport sessions.
-    fn app_route_transport(
-        &self,
-        _front: Arc<dyn Proxy>,
-        _path: &[usize],
-        _probe: bool,
-    ) -> Result<Option<Arc<dyn ProxyAdapter>>> {
-        Ok(None)
-    }
-
-    fn app_route_available(&self) -> bool {
-        true
-    }
-
-    /// Record usage when an application route dials a leaf through this group.
-    fn record_use(&self, _metadata: &Metadata) {}
 
     /// Monotonic traffic-use generation for genuinely lazy health checks.
     /// Leaf adapters return zero; automatic groups increment on every dial.

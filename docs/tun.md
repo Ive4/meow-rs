@@ -380,17 +380,8 @@ device and a TCP/UDP peer in a separate network namespace. Both `lwip` and
 rules, and UDP and TCP DNS hijacking. A missing outbound interface failed at
 startup and during live replacement. After replacement failed, the prior
 profile, routes, resolver and traffic remained available. With default-route
-interface detection, the global policy table forwarded traffic and Core
+interface detection, the global policy table forwarded traffic and daemon
 shutdown restored routes, rules and the resolver.
-
-To reproduce in a disposable Linux guest with `iproute2` and Python 3, build
-the test executable and pass the path printed by Cargo to the fixture runner.
-
-```bash
-cargo +1.100.1 test --locked --manifest-path integrations/flclash/Cargo.toml \
-    --test tun_routes --no-run
-sudo bash integrations/flclash/tests/support/run_linux_tun.sh /path/from/cargo/tun_routes-...
-```
 
 On Linux, Rust `system` and `mixed` use kernel TCP and Rust packet handling
 for UDP. Go mihomo `v1.19.34` `system` also handles UDP from TUN packets and
@@ -511,16 +502,6 @@ DNS and traffic. Stopping the listener and shutting down with an active
 tunnel each returned the routes and DNS to their initial state. A separate
 test on a disconnected Wintun adapter verified restoration of DNS settings
 and the IPv4 metric, including preservation of a manual DNS change.
-
-In an isolated elevated Windows guest, place the architecture-matched
-`wintun.dll` beside `FlClashCore.exe`. The Cargo test uses the built Core by
-default. If you copy the compiled test executable into a guest, place both
-files beside it and pass the same test arguments after `--`.
-
-```powershell
-$env:RUST_MIN_STACK = '16777216'
-cargo test --locked --manifest-path integrations/flclash/Cargo.toml --test process_ipc -- windows_tun_routes_and_restore --ignored --nocapture --test-threads 1
-```
 
 The Go mihomo v1.19.34 TUN listener also accepts route sets and legacy
 per-family route and exclusion fields. This Core check covers explicit CIDR

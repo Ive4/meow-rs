@@ -52,7 +52,6 @@
 
 use super::dialer_proxy::DialerProxyAdapter;
 use async_trait::async_trait;
-use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::traffic::ProxyTraffic;
 use meow_common::{
     AdapterType, GroupDisplay, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
@@ -506,7 +505,6 @@ pub struct RelayGroup {
     proxies: Vec<Arc<dyn Proxy>>,
     health: ProxyHealth, // for API surface; relay has no self-health-check
     display: GroupDisplay,
-    app_route_source: AppRouteSourceOptions,
 }
 
 impl RelayGroup {
@@ -534,7 +532,6 @@ impl RelayGroup {
             proxies,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
-            app_route_source: AppRouteSourceOptions::default(),
         }
     }
 
@@ -543,12 +540,6 @@ impl RelayGroup {
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
-        self
-    }
-
-    #[must_use]
-    pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
-        self.app_route_source = options;
         self
     }
 }
@@ -844,10 +835,6 @@ impl Proxy for RelayGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
-    }
-
-    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
-        Some(&self.app_route_source)
     }
 }
 

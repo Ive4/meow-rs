@@ -117,7 +117,6 @@ pub fn raw_config_exact_eq(a: &RawConfig, b: &RawConfig) -> bool {
 
 pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig) -> RawConfig {
     let RawConfig {
-        flclash_require_provider_payloads,
         port,
         socks_port,
         mixed_port,
@@ -207,7 +206,6 @@ pub fn merge_raw_config(base: &RawConfig, mut disk: RawConfig, live: &RawConfig)
     }
 
     apply_diff!(
-        flclash_require_provider_payloads,
         port,
         socks_port,
         mixed_port,

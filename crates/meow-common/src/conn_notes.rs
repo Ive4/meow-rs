@@ -222,7 +222,6 @@ impl ConnNotes {
                 | AdapterType::UrlTest
                 | AdapterType::Auto
                 | AdapterType::LoadBalance
-                | AdapterType::AppRoute
                 | AdapterType::Relay
         ))
         .then(|| chosen.name());

@@ -76,9 +76,9 @@ impl DnsGuard {
 
 #[cfg(test)]
 #[test]
-#[ignore = "Uses a separately created, disconnected FlClashDNS-Test-* adapter"]
+#[ignore = "Uses a separately created, disconnected MeowDNS-Test-* adapter"]
 fn native_dns_changes_only_the_owned_test_adapter() {
-    let index: u32 = std::env::var("FLCLASH_DNS_TEST_INTERFACE")
+    let index: u32 = std::env::var("MEOW_DNS_TEST_INTERFACE")
         .unwrap()
         .parse()
         .unwrap();
@@ -93,7 +93,7 @@ fn native_dns_changes_only_the_owned_test_adapter() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout)
         .trim()
-        .starts_with("FlClashDNS-Test-"));
+        .starts_with("MeowDNS-Test-"));
     let mut port = native::Native::new(index).unwrap();
     let original_dns = port.dns().unwrap();
     let original_metric = port.metric().unwrap();

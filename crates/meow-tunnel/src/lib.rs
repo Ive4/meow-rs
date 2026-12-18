@@ -4,8 +4,6 @@
 //! [`Tunnel`] is the shared engine listeners hand connections to.
 
 mod app_lookup;
-#[cfg(test)]
-mod app_route_tests;
 pub mod health_check;
 #[cfg(any(
     windows,

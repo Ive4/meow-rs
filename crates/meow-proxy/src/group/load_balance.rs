@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use meow_common::adapter::AppRouteSourceOptions;
 use meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS;
 use meow_common::{
     AdapterType, ChainHealth, ChainTarget, DelayHistory, GroupDisplay, MeowError, Metadata,
@@ -58,7 +57,6 @@ pub struct LoadBalanceGroup {
     lazy: bool,
     health: ProxyHealth,
     display: GroupDisplay,
-    app_route_source_options: AppRouteSourceOptions,
     usage: UsageTracker,
     /// mihomo `GroupBase.onDialFailed` escalation: repeated member dial
     /// failures mark the member dead between sweeps — an additional
@@ -94,7 +92,6 @@ impl LoadBalanceGroup {
             lazy: false,
             health: ProxyHealth::new(),
             display: GroupDisplay::default(),
-            app_route_source_options: AppRouteSourceOptions::default(),
             usage: UsageTracker::new(),
             dial_failures: DialFailureTracker::new(),
             chain_health: Arc::default(),
@@ -191,12 +188,6 @@ impl LoadBalanceGroup {
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
-        self
-    }
-
-    #[must_use]
-    pub fn with_app_route_source_options(mut self, options: AppRouteSourceOptions) -> Self {
-        self.app_route_source_options = options;
         self
     }
 
@@ -580,12 +571,6 @@ impl LoadBalanceGroup {
                 }
                 (0..count).find(|&i| usable(i))
             }
-        }
-    }
-
-    pub(super) fn advance_app_route(&self) {
-        if matches!(self.strategy, LbStrategy::RoundRobin) {
-            self.counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1101,14 +1086,6 @@ impl Proxy for LoadBalanceGroup {
 
     fn group_display(&self) -> Option<&GroupDisplay> {
         Some(&self.display)
-    }
-
-    fn app_route_source_options(&self) -> Option<&AppRouteSourceOptions> {
-        Some(&self.app_route_source_options)
-    }
-
-    fn record_use(&self, metadata: &Metadata) {
-        self.usage.touch_user_traffic(metadata);
     }
 
     fn usage_generation(&self) -> u64 {
@@ -2203,7 +2180,7 @@ mod tests {
 
     struct PolicyMockProxy {
         name: String,
-        node: meow_common::adapter::AppRouteNode,
+        node: meow_common::adapter::ProxyNodeIdentity,
         health: ProxyHealth,
         udp: bool,
         probe_status: std::sync::Mutex<Option<u16>>,
@@ -2216,7 +2193,7 @@ mod tests {
         fn new(name: &str, source: &str, digest_seed: u8, udp: bool) -> Arc<Self> {
             Arc::new(Self {
                 name: name.to_string(),
-                node: meow_common::adapter::AppRouteNode::new(Some(source), [digest_seed; 32])
+                node: meow_common::adapter::ProxyNodeIdentity::new(Some(source), [digest_seed; 32])
                     .with_source_metadata(Some(source), Some(&format!("Label {source}"))),
                 health: ProxyHealth::new(),
                 udp,
@@ -2321,7 +2298,7 @@ mod tests {
         fn delay_history(&self) -> Vec<DelayHistory> {
             self.health.delay_history()
         }
-        fn app_route_node(&self) -> Option<&meow_common::adapter::AppRouteNode> {
+        fn node_identity(&self) -> Option<&meow_common::adapter::ProxyNodeIdentity> {
             Some(&self.node)
         }
     }

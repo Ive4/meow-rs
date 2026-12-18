@@ -74,7 +74,7 @@ pub struct MemberKey {
 }
 
 pub(crate) fn member_identity(proxy: &Arc<dyn Proxy>) -> (MemberKey, Option<SmolStr>, [u8; 32]) {
-    if let Some(node) = proxy.app_route_node() {
+    if let Some(node) = proxy.node_identity() {
         let source = node
             .source_id
             .clone()
