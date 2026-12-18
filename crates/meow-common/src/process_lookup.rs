@@ -951,12 +951,21 @@ mod platform {
 mod platform {
     use super::{owner_with_image, unique_owner, ManagedProcess, Network, ProcessInfo, SocketAddr};
     use libproc::libproc::bsd_info::BSDInfo;
-    use libproc::libproc::file_info::{pidfdinfo, ListFDs, ProcFDType};
+    use libproc::libproc::file_info::{
+        pidfdinfo, ListFDs, PIDFDInfoFlavor, ProcFDInfo, ProcFDType,
+    };
     use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind};
     use libproc::libproc::proc_pid::{listpidinfo, pidinfo, pidpath};
     use libproc::processes::{pids_by_type, ProcFilter};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use tracing::trace;
+
+    /// `sys/proc.h` `SZOMB` (`5`): process has exited and awaits `wait`.
+    ///
+    /// On macOS, unreaped zombies still appear in `pids_by_type(ProcFilter::All)`
+    /// and still respond `0` to `libc::kill(pid, 0)`, even though `proc_pidinfo`
+    /// fails with `ESRCH` or reports `pbi_status == DARWIN_SZOMB`.
+    const DARWIN_SZOMB: u32 = 5;
 
     pub fn find_process(network: Network, local: SocketAddr) -> Option<ProcessInfo> {
         let pids = pids_by_type(ProcFilter::All).ok()?;
@@ -1033,28 +1042,22 @@ mod platform {
                 continue;
             }
             let pid = pid as i32;
-            let Some(info) = inspect_live_process(pid, pidinfo::<BSDInfo>(pid, 0).ok()).ok()?
-            else {
+            let Some(info) = bsd_info_checked(pid).ok()? else {
                 continue;
             };
-            let Some(fds) =
-                inspect_live_process(pid, pid_fds(pid, info.pbi_nfiles as usize)).ok()?
-            else {
+            let Some(fds) = pid_fds_checked(pid, info.pbi_nfiles as usize).ok()? else {
                 continue;
             };
-            if fds.len() == PID_FD_CAP {
-                return None;
-            }
             for fd in fds
                 .iter()
                 .filter(|fd| fd.proc_fdtype == ProcFDType::Socket as u32)
             {
-                let Some(socket) =
-                    inspect_live_process(pid, pidfdinfo::<SocketFDInfo>(pid, fd.proc_fd).ok())
-                        .ok()?
-                else {
-                    break;
+                let socket = match socket_fd_info_checked(pid, fd.proc_fd).ok()? {
+                    SocketFdProbe::Socket(socket) => socket,
+                    SocketFdProbe::FdGone => continue,
+                    SocketFdProbe::ProcessGone => break,
                 };
+                // SAFETY: `soi_kind` selects the active union field of `soi_proto`.
                 let ini = unsafe {
                     match (network, SocketInfoKind::from(socket.psi.soi_kind)) {
                         (Network::Tcp, SocketInfoKind::Tcp) => {
@@ -1068,6 +1071,7 @@ mod platform {
                     continue;
                 }
                 let is_v6 = ini.insi_vflag & 0x2 != 0;
+                // SAFETY: `insi_vflag & 0x2` selects whether `ina_6` or `ina_46` is active.
                 let (local_ip, remote_ip) = unsafe {
                     if is_v6 {
                         (
@@ -1102,18 +1106,144 @@ mod platform {
         unique_owner(matches).filter(|(_, cookie, _)| *cookie != 0)
     }
 
-    fn inspect_live_process<T>(pid: i32, result: Option<T>) -> Result<Option<T>, ()> {
-        if result.is_some() {
-            return Ok(result);
+    /// Outcome of probing a single socket fd with `PROC_PIDFDSOCKETINFO`.
+    #[allow(
+        clippy::large_enum_variant,
+        reason = "SocketFDInfo stays unboxed on the per-fd scan path; the enum lives briefly on the stack"
+    )]
+    pub(crate) enum SocketFdProbe {
+        Socket(SocketFDInfo),
+        FdGone,
+        ProcessGone,
+    }
+
+    /// Fetch `BSDInfo` for `pid`, preserving `errno` across `proc_pidinfo`.
+    ///
+    /// Returns `Ok(None)` when the process has exited (`ESRCH`) or is an
+    /// unreaped zombie (`DARWIN_SZOMB`), and `Err(())` on any other error
+    /// (such as `EPERM`/`EACCES`) so callers fail closed.
+    pub(crate) fn bsd_info_checked(pid: i32) -> Result<Option<BSDInfo>, ()> {
+        // SAFETY: `BSDInfo` is a `#[repr(C)]` plain-old-data struct of integers
+        // and `c_char` arrays, so an all-zero value is valid prior to `proc_pidinfo`.
+        let mut info: BSDInfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(std::mem::size_of::<BSDInfo>()).map_err(|_| ())?;
+        // SAFETY: `__error()` returns a valid thread-local `errno` pointer on Darwin.
+        unsafe {
+            *libc::__error() = 0;
         }
-        // libproc returns formatted errors. EACCES and other lookup failures
-        // leave the process in the candidate set. Only ESRCH proves exit.
-        let exited = unsafe { libc::kill(pid, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if exited {
+        // SAFETY: `info` points to `size` writable bytes matching `PROC_PIDTBSDINFO`.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut BSDInfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if ret > 0 {
+            if info.pbi_status == DARWIN_SZOMB {
+                Ok(None)
+            } else {
+                Ok(Some(info))
+            }
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             Ok(None)
         } else {
             Err(())
+        }
+    }
+
+    /// Fetch `pid`'s fd table while distinguishing `0` open fds (`ret == 0`
+    /// with `errno == 0`), exited processes (`ESRCH`), and fatal lookup
+    /// failures (`EPERM` or table still full at [`PID_FD_CAP`]).
+    pub(crate) fn pid_fds_checked(
+        pid: i32,
+        reported_count: usize,
+    ) -> Result<Option<Vec<ProcFDInfo>>, ()> {
+        let mut cap = reported_count.clamp(16, PID_FD_CAP);
+        loop {
+            let mut buf: Vec<ProcFDInfo> = Vec::with_capacity(cap);
+            let buf_bytes =
+                libc::c_int::try_from(cap * std::mem::size_of::<ProcFDInfo>()).map_err(|_| ())?;
+            // SAFETY: `__error()` returns a valid thread-local `errno` pointer on Darwin.
+            unsafe {
+                *libc::__error() = 0;
+            }
+            // SAFETY: `buf.spare_capacity_mut()` has at least `cap` writable
+            // `ProcFDInfo`-sized slots (`buf.capacity() >= cap`), matching `buf_bytes`.
+            let ret = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    buf.spare_capacity_mut().as_mut_ptr().cast::<libc::c_void>(),
+                    buf_bytes,
+                )
+            };
+            if ret == 0 {
+                return match std::io::Error::last_os_error().raw_os_error() {
+                    Some(0) | None => Ok(Some(Vec::new())),
+                    Some(libc::ESRCH) => Ok(None),
+                    _ => Err(()),
+                };
+            }
+            if ret < 0 {
+                return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    Ok(None)
+                } else {
+                    Err(())
+                };
+            }
+            let actual_len = ((ret as usize) / std::mem::size_of::<ProcFDInfo>()).min(cap);
+            // SAFETY: `proc_pidinfo` returned `ret > 0` initialized bytes into `buf`'s
+            // spare capacity, so the first `actual_len <= cap <= buf.capacity()` slots are valid.
+            unsafe {
+                buf.set_len(actual_len);
+            }
+            if actual_len < cap {
+                return Ok(Some(buf));
+            }
+            if cap < PID_FD_CAP {
+                cap = (cap * 2).min(PID_FD_CAP);
+            } else {
+                return Err(());
+            }
+        }
+    }
+
+    /// Probe socket details for `(pid, fd)`, preserving `errno`.
+    ///
+    /// Returns [`SocketFdProbe::FdGone`] when the descriptor closed or was
+    /// replaced with a non-socket after `PROC_PIDLISTFDS`,
+    /// [`SocketFdProbe::ProcessGone`] on `ESRCH`, and `Err(())` on any other
+    /// error (`EPERM`/`EACCES`, etc.).
+    pub(crate) fn socket_fd_info_checked(pid: i32, fd: i32) -> Result<SocketFdProbe, ()> {
+        let mut sfd = SocketFDInfo::default();
+        let size = libc::c_int::try_from(std::mem::size_of::<SocketFDInfo>()).map_err(|_| ())?;
+        // SAFETY: `__error()` returns a valid thread-local `errno` pointer on Darwin.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        // SAFETY: `sfd` points to `size` writable bytes matching `PROC_PIDFDSOCKETINFO`.
+        let ret = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PIDFDInfoFlavor::SocketInfo as libc::c_int,
+                (&mut sfd as *mut SocketFDInfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if ret > 0 {
+            return Ok(SocketFdProbe::Socket(sfd));
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Ok(SocketFdProbe::ProcessGone),
+            Some(libc::EBADF | libc::ENOENT | libc::ENOTSOCK | libc::EINVAL) => {
+                Ok(SocketFdProbe::FdGone)
+            }
+            _ => Err(()),
         }
     }
 
@@ -1830,6 +1960,112 @@ mod tests {
             fds.iter().any(|f| f.proc_fd == marker_fd),
             "the just-bound socket fd must appear"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn checked_proc_lookups_skip_unreaped_zombie() {
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn short-lived child");
+        let zombie_pid = child.id() as i32;
+
+        // Wait for the child to exit without reaping (`WNOWAIT` preserves the zombie).
+        // SAFETY: `siginfo_t` is plain-old-data, so zero-initialization is valid.
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let wait_rc = loop {
+            // SAFETY: `zombie_pid` is our spawned child; `WEXITED | WNOWAIT` waits
+            // for termination while leaving the child unreaped in the process table.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    zombie_pid as libc::id_t,
+                    &mut siginfo,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+
+        // Sample while still unreaped, then reap before asserting so failures never leak a zombie.
+        // SAFETY: `kill(pid, 0)` only checks process-table visibility.
+        let kill_rc = unsafe { libc::kill(zombie_pid, 0) };
+        let bsd = platform::bsd_info_checked(zombie_pid);
+        let fds = platform::pid_fds_checked(zombie_pid, 16);
+        let status = child.wait().expect("reap zombie child");
+
+        assert_eq!(wait_rc, 0, "waitid(WNOWAIT) must succeed");
+        assert!(status.success());
+        assert_eq!(
+            kill_rc, 0,
+            "unreaped macOS zombie must still satisfy kill(pid, 0) == 0"
+        );
+        assert!(
+            matches!(bsd, Ok(None)),
+            "bsd_info_checked must return Ok(None) for unreaped zombie"
+        );
+        assert!(
+            matches!(fds, Ok(None)),
+            "pid_fds_checked must return Ok(None) for unreaped zombie"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn socket_fd_info_checked_handles_live_and_gone_fds() {
+        use std::os::fd::AsRawFd;
+
+        let pid = std::process::id() as i32;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sock_fd = listener.as_raw_fd();
+
+        let fds = platform::pid_fds_checked(pid, 1)
+            .expect("own pid fd table must be readable")
+            .expect("own pid must be live");
+        assert!(
+            fds.iter().any(|f| f.proc_fd == sock_fd),
+            "pid_fds_checked must include the live TcpListener fd"
+        );
+
+        let probe = platform::socket_fd_info_checked(pid, sock_fd);
+        let Ok(platform::SocketFdProbe::Socket(sfd)) = probe else {
+            panic!("expected live TcpListener fd to resolve to SocketFdProbe::Socket");
+        };
+        assert_eq!(
+            sfd.psi.soi_kind,
+            libproc::libproc::net_info::SocketInfoKind::Tcp as i32
+        );
+        // SAFETY: `soi_kind` was verified above to be `SocketInfoKind::Tcp`.
+        let lport = unsafe { (sfd.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport as u16).swap_bytes() };
+        assert_eq!(lport, addr.port());
+
+        // An unallocated fd (`EBADF`) and a held non-socket fd (`ENOTSOCK`) both map
+        // to `FdGone`, avoiding a drop-then-reuse race with parallel tests.
+        assert!(matches!(
+            platform::socket_fd_info_checked(pid, i32::MAX),
+            Ok(platform::SocketFdProbe::FdGone)
+        ));
+        let non_socket = tempfile::tempfile().unwrap();
+        assert!(matches!(
+            platform::socket_fd_info_checked(pid, non_socket.as_raw_fd()),
+            Ok(platform::SocketFdProbe::FdGone)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsd_info_checked_fails_closed_on_eperm() {
+        // SAFETY: `geteuid()` is always safe to call.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                platform::bsd_info_checked(1).is_err(),
+                "unprivileged BSDInfo lookup on pid 1 must fail closed"
+            );
+        }
     }
 
     #[test]
