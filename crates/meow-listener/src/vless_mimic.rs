@@ -1148,6 +1148,10 @@ mod tests {
     }
 
     fn runtime() -> Arc<RealityRuntime> {
+        runtime_with_require_pq(false)
+    }
+
+    fn runtime_with_require_pq(require_x25519_mlkem768: bool) -> Arc<RealityRuntime> {
         let mimic = crate::vless::VlessRealityMimicSpec {
             quiescence_max_ms: 150,
             ..Default::default()
@@ -1159,7 +1163,7 @@ mod tests {
                 server_names: ["localhost".into()].into(),
                 max_time_difference: Some(Duration::ZERO),
                 now: None,
-                require_x25519_mlkem768: false,
+                require_x25519_mlkem768,
             })
             .unwrap(),
             dest_host: "target.invalid".into(),
@@ -1417,12 +1421,16 @@ mod tests {
     }
 
     async fn capture_client_hello() -> Vec<u8> {
+        capture_client_hello_with_pq(false).await
+    }
+
+    async fn capture_client_hello_with_pq(support_x25519_mlkem768: bool) -> Vec<u8> {
         let (client_end, mut server_end) = tokio::io::duplex(128 * 1024);
         let tls = TlsConfig {
             reality: Some(RealityConfig {
                 public_key: public_key(),
                 short_id: SHORT,
-                support_x25519_mlkem768: false,
+                support_x25519_mlkem768,
                 protocol_clock: None,
                 mldsa65_verify: None,
             }),
@@ -1457,10 +1465,22 @@ mod tests {
     fn flight(session_id: &[u8; 32]) -> Vec<u8> {
         let secret = x25519_dalek::StaticSecret::from([9u8; 32]);
         let share = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        flight_with_share(session_id, 0x001d, &share)
+    }
+
+    fn hybrid_flight(session_id: &[u8; 32]) -> Vec<u8> {
+        let secret = x25519_dalek::StaticSecret::from([9u8; 32]);
+        let x_share = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        let mut share = vec![0x55; 1088];
+        share.extend_from_slice(&x_share);
+        flight_with_share(session_id, 0x11ec, &share)
+    }
+
+    fn flight_with_share(session_id: &[u8; 32], group: u16, share: &[u8]) -> Vec<u8> {
         let mut key_share_body = Vec::new();
-        key_share_body.extend_from_slice(&0x001du16.to_be_bytes());
+        key_share_body.extend_from_slice(&group.to_be_bytes());
         key_share_body.extend_from_slice(&(share.len() as u16).to_be_bytes());
-        key_share_body.extend_from_slice(&share);
+        key_share_body.extend_from_slice(share);
         let mut exts = ext(0x002b, &0x0304u16.to_be_bytes());
         exts.extend_from_slice(&ext(0x0033, &key_share_body));
         let mut body = Vec::new();
@@ -2126,5 +2146,70 @@ mod tests {
             "cancellation drops the target socket"
         );
         assert_eq!(snap.close_total.get(&("probe", "canceled")), Some(&1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t3_require_x25519_mlkem768_rejects_classical_target_and_relays_cover() {
+        let runtime = runtime_with_require_pq(true);
+        let ch = capture_client_hello_with_pq(true).await;
+        let (client, mut client_peer, writes) = scripted_client(&ch);
+        let (target, mut target_peer, _dropped) = mock_target(vec![]);
+        let machine = spawn_machine(
+            &runtime,
+            client,
+            target,
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        let uploaded = read_record(&mut target_peer).await;
+        assert_eq!(uploaded, ch);
+        let sid = session_id(&uploaded);
+        let classical_flight = flight(&sid);
+        target_peer.write_all(&classical_flight).await.unwrap();
+        target_peer.flush().await.unwrap();
+
+        let mut got = vec![0u8; classical_flight.len()];
+        client_peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, classical_flight);
+        assert_eq!(writes.lock().unwrap().as_slice(), classical_flight.as_slice());
+
+        drop(target_peer);
+        drop(client_peer);
+        assert!(machine.await.unwrap().is_none());
+
+        let snap = snapshot(&runtime);
+        assert_eq!(snap.committed_total, 0);
+        assert_eq!(snap.cover_total.get("unsupported_group"), Some(&1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn t3_require_x25519_mlkem768_commits_hybrid_target() {
+        let runtime = runtime_with_require_pq(true);
+        let ch = capture_client_hello_with_pq(true).await;
+        let (client, _client_peer, writes) = scripted_client(&ch);
+        let (target, mut target_peer, _dropped) = mock_target(vec![]);
+        let machine = spawn_machine(
+            &runtime,
+            client,
+            target,
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        let uploaded = read_record(&mut target_peer).await;
+        assert_eq!(uploaded, ch);
+        let sid = session_id(&uploaded);
+        let hybrid = hybrid_flight(&sid);
+        target_peer.write_all(&hybrid).await.unwrap();
+        target_peer.flush().await.unwrap();
+
+        yields(10).await;
+        advance(Duration::from_millis(100)).await;
+        yields(20).await;
+
+        let snap = snapshot(&runtime);
+        assert_eq!(snap.committed_total, 1);
+        assert_eq!(snap.cover_total.values().sum::<usize>(), 0);
+        assert!(!writes.lock().unwrap().is_empty());
+        machine.abort();
     }
 }

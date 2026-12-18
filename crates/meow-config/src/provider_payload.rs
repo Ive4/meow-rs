@@ -258,6 +258,110 @@ fn split_host_port_opt(input: &str, default_port: Option<u16>) -> Result<(String
     }
 }
 
+fn validate_hy2_link_ports(spec: &str, allow_wildcard: bool) -> Result<Option<u16>, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("hysteria2 ports must not be empty".to_string());
+    }
+    if spec == "*" || spec.eq_ignore_ascii_case("all") {
+        if allow_wildcard {
+            return Ok(None);
+        }
+        return Err("hysteria2 authority ports cannot be wildcard".to_string());
+    }
+    let mut total = 0usize;
+    let mut first_port = None;
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(format!("'{spec}' is not a valid port list"));
+        }
+        let (first, span) = if let Some((start, end)) = part.split_once('-') {
+            let s: u16 = start
+                .trim()
+                .parse()
+                .map_err(|_| format!("'{start}' is not a valid port"))?;
+            let e: u16 = end
+                .trim()
+                .parse()
+                .map_err(|_| format!("'{end}' is not a valid port"))?;
+            if s == 0 || e == 0 || s > e {
+                return Err(format!("'{part}' is not a valid port range"));
+            }
+            (s, e as usize - s as usize + 1)
+        } else {
+            let p: u16 = part
+                .parse()
+                .map_err(|_| format!("'{part}' is not a valid port"))?;
+            if p == 0 {
+                return Err(format!("'{part}' is not a valid port"));
+            }
+            (p, 1)
+        };
+        if first_port.is_none() {
+            first_port = Some(first);
+        }
+        total += span;
+        if total > u16::MAX as usize {
+            return Err(format!("'{spec}' expands beyond {} ports", u16::MAX));
+        }
+    }
+    Ok(first_port)
+}
+
+fn parse_hysteria2_port_spec(port_spec: &str) -> Result<(u16, Option<String>), String> {
+    let trimmed = port_spec.trim();
+    if trimmed.contains(',') || trimmed.contains('-') {
+        let first = validate_hy2_link_ports(trimmed, false)?
+            .ok_or_else(|| format!("'{trimmed}' has no concrete dial port"))?;
+        Ok((first, Some(trimmed.to_string())))
+    } else {
+        let port: u16 = trimmed
+            .parse()
+            .map_err(|_| format!("'{trimmed}' is not a valid port"))?;
+        if port == 0 {
+            return Err(format!("'{trimmed}' is not a valid port"));
+        }
+        Ok((port, None))
+    }
+}
+
+/// Split a hysteria2 authority into `(server, primary_port, optional_ports)`
+/// supporting IPv4, hostnames, bracketed IPv6 (with percent-encoded RFC 6874
+/// zone IDs), and comma/range port-hopping lists (`443,5000-6000`).
+fn split_hysteria2_host_ports(input: &str) -> Result<(String, u16, Option<String>), String> {
+    let input = strip_authority_path(input);
+    if let Some(rest) = input.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err(format!("'{input}' is not a valid host:port"));
+        };
+        let host = percent_decode(host);
+        if host.is_empty() {
+            return Err("empty host".to_string());
+        }
+        if after.is_empty() {
+            return Ok((host, 443, None));
+        }
+        let port_spec = after
+            .strip_prefix(':')
+            .ok_or_else(|| format!("'{input}' is not a valid host:port"))?;
+        let (port, ports) = parse_hysteria2_port_spec(port_spec)?;
+        return Ok((host, port, ports));
+    }
+    match input.rsplit_once(':') {
+        Some((host, port_spec)) if !host.is_empty() && !host.contains(':') => {
+            let (port, ports) = parse_hysteria2_port_spec(port_spec)?;
+            Ok((host.to_string(), port, ports))
+        }
+        _ => {
+            if input.is_empty() || input.contains(':') {
+                return Err(format!("'{input}' is not a valid host:port"));
+            }
+            Ok((input.to_string(), 443, None))
+        }
+    }
+}
+
 fn node(kind: &str, name: &str, server: &str, port: u16) -> HashMap<String, Value> {
     let mut map = HashMap::new();
     map.insert("name".to_string(), Value::String(name.to_string()));
@@ -724,13 +828,24 @@ fn parse_hysteria2(rest: &str) -> Result<HashMap<String, Value>, String> {
         .rsplit_once('@')
         .ok_or_else(|| "hysteria2 link has no '@'".to_string())?;
     let password = percent_decode(userinfo);
-    let (server, port) = split_host_port_opt(hostport, Some(443))?;
+    let (server, port, authority_ports) = split_hysteria2_host_ports(hostport)?;
     let mut map = node(
         "hysteria2",
         &display_name(fragment, &server, port),
         &server,
         port,
     );
+    if let Some(ports) = authority_ports {
+        insert_str(&mut map, "ports", &ports);
+    } else if let Some(mport) = params
+        .get("mport")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        validate_hy2_link_ports(mport, true)?;
+        insert_str(&mut map, "ports", mport);
+    }
     insert_str(&mut map, "password", &password);
     apply_tls_common(&mut map, &params, true, "sni")?;
     if let Some(obfs) = params.get("obfs") {
@@ -1091,5 +1206,72 @@ mod tests {
         let nodes = parse_share_links(&wrapped).expect("wrapped base64 must decode");
         assert_eq!(nodes.len(), 1);
         assert_eq!(string(&nodes[0], "name"), "A");
+    }
+
+    #[test]
+    fn hysteria2_port_hopping_authority_ipv4_and_ipv6() {
+        for (uri, server, port, ports) in [
+            (
+                "hysteria2://letmein@example.com:443,5000-6000/?sni=example.com#hop",
+                "example.com",
+                443u64,
+                "443,5000-6000",
+            ),
+            (
+                "hysteria2://letmein@[2001:db8::1]:443,5000-6000/?sni=example.com#hop",
+                "2001:db8::1",
+                443u64,
+                "443,5000-6000",
+            ),
+            (
+                "hysteria2://letmein@[2001:db8::1]:5000-6000/?sni=example.com#range",
+                "2001:db8::1",
+                5000u64,
+                "5000-6000",
+            ),
+            (
+                "hysteria2://letmein@[fe80::1%25eth0]:443,5000-6000/?sni=example.com#zone",
+                "fe80::1%eth0",
+                443u64,
+                "443,5000-6000",
+            ),
+        ] {
+            let node = single(uri);
+            assert_eq!(string(&node, "server"), server, "{uri}");
+            assert_eq!(node.get("port").and_then(Value::as_u64), Some(port), "{uri}");
+            assert_eq!(string(&node, "ports"), ports, "{uri}");
+            #[cfg(feature = "hysteria2")]
+            crate::proxy_parser::parse_proxy(&node, true)
+                .unwrap_or_else(|e| panic!("parse_proxy failed for {uri}: {e}"));
+        }
+    }
+
+    #[test]
+    fn hysteria2_port_hopping_mport_query() {
+        let node = single(
+            "hy2://letmein@[2001:db8::1]:443/?mport=5000-6000,7000&sni=example.com#mport",
+        );
+        assert_eq!(string(&node, "server"), "2001:db8::1");
+        assert_eq!(node.get("port").and_then(Value::as_u64), Some(443));
+        assert_eq!(string(&node, "ports"), "5000-6000,7000");
+        #[cfg(feature = "hysteria2")]
+        crate::proxy_parser::parse_proxy(&node, true).expect("parse_proxy accepts mport");
+    }
+
+    #[test]
+    fn hysteria2_invalid_port_hopping_is_rejected() {
+        for bad in [
+            "hysteria2://letmein@example.com:6000-5000/?sni=example.com#bad1",
+            "hysteria2://letmein@example.com:0,5000-6000/?sni=example.com#bad2",
+            "hysteria2://letmein@example.com:443,/?sni=example.com#bad3",
+            "hy2://letmein@example.com:443/?mport=6000-5000&sni=example.com#bad4",
+            "hy2://letmein@example.com:443/?mport=443,&sni=example.com#bad5",
+        ] {
+            let err = parse_share_links(bad).unwrap_err();
+            assert!(
+                err.contains("no share link"),
+                "expected rejection for {bad}, got {err}"
+            );
+        }
     }
 }

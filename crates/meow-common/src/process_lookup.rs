@@ -993,7 +993,7 @@ mod platform {
                     continue;
                 }
                 trace!(pid, "process_lookup: matched socket via libproc");
-                let path = pidpath(pid).unwrap_or_default();
+                let path = resolve_pid_path(pid).unwrap_or_default();
                 let name = path.rsplit('/').next().unwrap_or_default().to_string();
                 return Some(ProcessInfo {
                     name,
@@ -1013,7 +1013,7 @@ mod platform {
         owner_with_image(
             || live_socket(network, local, remote),
             |(pid, socket, uid)| {
-                let path = pidpath(pid).ok()?;
+                let path = resolve_pid_path(pid)?;
                 let name = std::path::Path::new(&path)
                     .file_name()?
                     .to_str()?
@@ -1253,6 +1253,83 @@ mod platform {
     /// once, so ≤ ~1 MiB transient, reached only for a process that
     /// actually nears the bound).
     const PID_FD_CAP: usize = 1 << 16;
+
+    /// Upper bound for `KERN_PROCARGS2` sysctl reads (4 MiB).
+    const MAX_PROCARGS2_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Resolve an executable path via `proc_pidpath`, falling back to
+    /// `KERN_PROCARGS2` when the binary on disk has been unlinked/replaced.
+    pub(crate) fn resolve_pid_path(pid: i32) -> Option<String> {
+        if let Ok(path) = pidpath(pid) {
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+        procargs2_exec_path(pid)
+    }
+
+    /// Extract the NUL-terminated `exec_path` from a `KERN_PROCARGS2` buffer,
+    /// which starts with a native-endian `c_int` (`argc`).
+    pub(crate) fn parse_procargs2_exec_path(buf: &[u8]) -> Option<String> {
+        let header_len = std::mem::size_of::<libc::c_int>();
+        if buf.len() <= header_len {
+            return None;
+        }
+        let tail = &buf[header_len..];
+        let end = tail.iter().position(|&b| b == 0)?;
+        if end == 0 {
+            return None;
+        }
+        std::str::from_utf8(&tail[..end]).ok().map(str::to_owned)
+    }
+
+    pub(crate) fn procargs2_exec_path(pid: i32) -> Option<String> {
+        let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        // SAFETY: `mib` contains 3 valid `CTL_KERN`/`KERN_PROCARGS2`/`pid` elements;
+        // a null `oldp` probes the required buffer byte length into `size`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size <= std::mem::size_of::<libc::c_int>() || size > MAX_PROCARGS2_BYTES {
+            return None;
+        }
+
+        for _ in 0..2 {
+            let mut buf = vec![0u8; size];
+            let mut actual = size;
+            // SAFETY: `mib` contains 3 valid elements and `buf` has `actual` writable bytes.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    &mut actual,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                let len = actual.min(buf.len());
+                return parse_procargs2_exec_path(&buf[..len]);
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+                return None;
+            }
+            size = size.saturating_mul(2).min(MAX_PROCARGS2_BYTES);
+            if size <= buf.len() {
+                return None;
+            }
+        }
+        None
+    }
 
     /// Fetch a pid's fd table. `pbi_nfiles` is only a snapshot: a process
     /// that opened fds between the `PROC_PIDTBSDINFO` read and this call
@@ -2066,6 +2143,54 @@ mod tests {
                 "unprivileged BSDInfo lookup on pid 1 must fail closed"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_procargs2_exec_path_handles_valid_and_malformed_buffers() {
+        let mut valid = 2i32.to_ne_bytes().to_vec();
+        valid.extend_from_slice(b"/Applications/Test.app/Contents/MacOS/Test\0arg0\0arg1\0");
+        assert_eq!(
+            platform::parse_procargs2_exec_path(&valid).as_deref(),
+            Some("/Applications/Test.app/Contents/MacOS/Test")
+        );
+
+        assert_eq!(platform::parse_procargs2_exec_path(&[]), None);
+        assert_eq!(
+            platform::parse_procargs2_exec_path(&1i32.to_ne_bytes()),
+            None
+        );
+
+        let mut empty_path = 1i32.to_ne_bytes().to_vec();
+        empty_path.push(0);
+        assert_eq!(platform::parse_procargs2_exec_path(&empty_path), None);
+
+        let mut missing_nul = 1i32.to_ne_bytes().to_vec();
+        missing_nul.extend_from_slice(b"/usr/bin/true");
+        assert_eq!(platform::parse_procargs2_exec_path(&missing_nul), None);
+
+        let mut invalid_utf8 = 1i32.to_ne_bytes().to_vec();
+        invalid_utf8.extend_from_slice(&[0xff, 0xfe, 0]);
+        assert_eq!(platform::parse_procargs2_exec_path(&invalid_utf8), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn procargs2_exec_path_resolves_current_process() {
+        let pid = std::process::id() as i32;
+        let path = platform::procargs2_exec_path(pid)
+            .expect("KERN_PROCARGS2 must resolve current test process path");
+        let expected = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .expect("current_exe must be readable in tests");
+        assert_eq!(
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some(expected.as_str())
+        );
+        assert!(platform::resolve_pid_path(pid).is_some());
     }
 
     #[test]

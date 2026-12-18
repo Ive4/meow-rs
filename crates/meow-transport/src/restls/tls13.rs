@@ -22,6 +22,7 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384};
+use zeroize::Zeroizing;
 
 pub(crate) const HS_CLIENT_HELLO: u8 = 1;
 pub(crate) const HS_SERVER_HELLO: u8 = 2;
@@ -47,18 +48,18 @@ pub(crate) const GROUP_P384: u16 = 0x0018;
 /// concatenated with an X25519 public key.
 pub(crate) const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 
-fn x25519_keypair() -> ([u8; 32], [u8; 32]) {
-    let mut private = rand::random::<[u8; 32]>();
+fn x25519_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
+    let mut private = Zeroizing::new(rand::random::<[u8; 32]>());
     private[0] &= 248;
     private[31] &= 127;
     private[31] |= 64;
-    let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
+    let public = x25519_dalek::x25519(*private, x25519_dalek::X25519_BASEPOINT_BYTES);
     (private, public)
 }
 
-fn x25519_shared(private: [u8; 32], peer: [u8; 32]) -> Result<[u8; 32]> {
-    let out = x25519_dalek::x25519(private, peer);
-    if out == [0u8; 32] {
+fn x25519_shared(private: &[u8; 32], peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    let out = Zeroizing::new(x25519_dalek::x25519(*private, *peer));
+    if *out == [0u8; 32] {
         return Err(TransportError::Tls("tls13: X25519 low-order".into()));
     }
     Ok(out)
@@ -124,7 +125,7 @@ pub(crate) struct Tls13Config {
 /// needs HelloRetryRequest (which the restls server cannot relay; upstream
 /// has the same constraint).
 pub(crate) enum Ecdhe {
-    X25519([u8; 32]),
+    X25519(Zeroizing<[u8; 32]>),
     P256(boring::ec::EcKey<boring::pkey::Private>),
     P384(boring::ec::EcKey<boring::pkey::Private>),
     /// ML-KEM-768 decapsulation key plus the hybrid's own X25519 scalar.
@@ -132,7 +133,7 @@ pub(crate) enum Ecdhe {
     /// not reuse this scalar.
     Hybrid {
         mlkem: boring::mlkem::MlKemPrivateKey,
-        x25519: [u8; 32],
+        x25519: Zeroizing<[u8; 32]>,
     },
 }
 
@@ -208,13 +209,14 @@ impl KeyShare {
     }
 
     /// ECDHE shared secret with the cover's key share.
-    pub(crate) fn agree(&self, peer_public: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn agree(&self, peer_public: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         match &self.key {
             Ecdhe::X25519(private) => {
                 let peer: [u8; 32] = peer_public
                     .try_into()
                     .map_err(|_| TransportError::Tls("tls13: bad X25519 share".into()))?;
-                Ok(x25519_shared(*private, peer)?.to_vec())
+                let shared = x25519_shared(private, &peer)?;
+                Ok(Zeroizing::new(shared.to_vec()))
             }
             Ecdhe::Hybrid { mlkem, x25519 } => {
                 let ct_len = boring::mlkem::Algorithm::MlKem768.ciphertext_bytes();
@@ -224,13 +226,13 @@ impl KeyShare {
                 let peer: [u8; 32] = peer_x
                     .try_into()
                     .map_err(|_| TransportError::Tls("tls13: bad X25519MLKEM768 share".into()))?;
-                let pq = mlkem.decapsulate(ciphertext).map_err(|e| {
+                let pq = Zeroizing::new(mlkem.decapsulate(ciphertext).map_err(|e| {
                     TransportError::Tls(format!("tls13: ML-KEM-768 decapsulate: {e}"))
-                })?;
-                let x_shared = x25519_shared(*x25519, peer)?;
-                let mut secret = Vec::with_capacity(pq.len() + x_shared.len());
-                secret.extend_from_slice(&pq);
-                secret.extend_from_slice(&x_shared);
+                })?);
+                let x_shared = x25519_shared(x25519, &peer)?;
+                let mut secret = Zeroizing::new(Vec::with_capacity(pq.len() + x_shared.len()));
+                secret.extend_from_slice(&pq[..]);
+                secret.extend_from_slice(&x_shared[..]);
                 Ok(secret)
             }
             Ecdhe::P256(key) | Ecdhe::P384(key) => {
@@ -252,6 +254,7 @@ impl KeyShare {
                     .map_err(|e| TransportError::Tls(format!("tls13: derive peer: {e}")))?;
                 deriver
                     .derive_to_vec()
+                    .map(Zeroizing::new)
                     .map_err(|e| TransportError::Tls(format!("tls13: derive: {e}")))
             }
         }
@@ -291,7 +294,8 @@ pub(crate) fn build_client_hello(
     offer_session_ticket: bool,
     shares: &[KeyShare],
 ) -> Result<SentClientHello> {
-    let mut body = Vec::with_capacity(512);
+    let shares_bytes: usize = shares.iter().map(|s| 4 + s.public.len()).sum();
+    let mut body = Vec::with_capacity(256 + session_id.len() + ciphers.len() * 2 + shares_bytes);
     body.extend_from_slice(&[0x03, 0x03]); // legacy_version
     body.extend_from_slice(random);
     body.push(session_id.len() as u8);
@@ -303,7 +307,7 @@ pub(crate) fn build_client_hello(
     }
     body.extend_from_slice(&[1, 0]); // legacy compression
 
-    let mut exts = Vec::new();
+    let mut exts = Vec::with_capacity(256 + shares_bytes);
     push_ext(&mut exts, 0, &server_name_ext(server_name)?);
     // supported_groups — exactly the groups we ship a share for.
     let groups: Vec<u16> = shares.iter().map(|s| s.group).collect();
@@ -430,15 +434,14 @@ pub(crate) fn u16_list_ext(values: &[u16]) -> Vec<u8> {
 }
 
 pub(crate) fn key_share_ext(shares: &[KeyShare]) -> Vec<u8> {
-    let mut entries = Vec::new();
+    let entries_len: usize = shares.iter().map(|s| 4 + s.public.len()).sum();
+    let mut out = Vec::with_capacity(2 + entries_len);
+    put_u16(entries_len as u16, &mut out);
     for share in shares {
-        put_u16(share.group, &mut entries);
-        put_u16(share.public.len() as u16, &mut entries);
-        entries.extend_from_slice(&share.public);
+        put_u16(share.group, &mut out);
+        put_u16(share.public.len() as u16, &mut out);
+        out.extend_from_slice(&share.public);
     }
-    let mut out = Vec::new();
-    put_u16(entries.len() as u16, &mut out);
-    out.extend_from_slice(&entries);
     out
 }
 
@@ -1716,9 +1719,6 @@ where
 mod tests {
     use super::*;
 
-    /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
-    /// v1.5 schemes — stricter than upstream's default-list check, and
-    /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
     #[test]
     fn hybrid_share_agrees_with_boringssl_encapsulation() {
         let share = KeyShare::generate(GROUP_X25519_MLKEM768).expect("hybrid share");
@@ -1741,11 +1741,14 @@ mod tests {
         let client_x: [u8; 32] = share.public[ek_len..].try_into().expect("x25519 suffix");
         assert_eq!(
             &agreed[mlkem_secret.len()..],
-            &x25519_shared(server_private, client_x).expect("x25519")
+            &x25519_shared(&server_private, &client_x).expect("x25519")[..]
         );
         assert!(share.agree(&peer[..peer.len() - 1]).is_err());
     }
 
+    /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
+    /// v1.5 schemes — stricter than upstream's default-list check, and
+    /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
     #[test]
     fn cv_schemes_are_offered_minus_v15() {
         for s in TLS13_CV_SCHEMES {

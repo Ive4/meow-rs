@@ -5164,11 +5164,13 @@ fn parse_vless_reality_opts(
     let mut short_id = [0u8; 8];
     short_id[..short_id_vec.len()].copy_from_slice(&short_id_vec);
 
-    // Omitted or null offers the hybrid share. A non-boolean value stays
-    // off, the same fail-closed reading the other weakly-typed opts use.
+    // Omitted or null offers the hybrid share; non-boolean values fail closed
+    // with a config error rather than silently downgrading PQ support.
     let support_x25519_mlkem768 = match opts.get("support-x25519mlkem768") {
         None | Some(serde_json::Value::Null) => true,
-        Some(value) => value.as_bool().unwrap_or(false),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            "vless: reality-opts.support-x25519mlkem768 must be a boolean".to_string()
+        })?,
     };
 
     // Absent, null, or empty string keeps the HMAC-only check (matching

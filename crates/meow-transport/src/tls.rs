@@ -196,9 +196,10 @@ pub struct TlsConfig {
     /// `"X25519:P-256:P-384"`).  `None` → the resolved fingerprint's
     /// list, or BoringSSL's default when no profile resolves. That
     /// default, in the BoringSSL vendored by boring-sys ≥5.x, includes
-    /// the `X25519MLKEM768` post-quantum key share. Unversioned `chrome`
-    /// and `firefox` put that group first; `chrome120` and `firefox120`
-    /// keep the historical lists.
+    /// the `X25519MLKEM768` post-quantum key share. Unversioned `chrome`,
+    /// `firefox`, `safari`, `ios`, and `edge` put that group first;
+    /// version-pinned aliases (`chrome120`, `firefox120`, `safari16`,
+    /// `ios14`, `edge85`) and `android` keep classical lists.
     ///
     /// Applied after — and therefore overriding — a resolved
     /// [`fingerprint`](Self::fingerprint) profile's own curve list.

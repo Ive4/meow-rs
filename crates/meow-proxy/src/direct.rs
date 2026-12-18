@@ -584,6 +584,33 @@ impl PollPacketConn for DirectPacketConn {
     }
 }
 
+/// Bind an outbound direct UDP socket while avoiding `avoid_port`, holding
+/// any colliding socket open across the retry so the kernel cannot re-assign
+/// the same ephemeral port (mihomo #3616: prevents wildcard UDP sockets from
+/// matching an inbound session's `src_port` and self-looping replies).
+async fn bind_udp_avoiding_port<F, Fut>(
+    avoid_port: u16,
+    mut bind: F,
+) -> std::io::Result<tokio::net::UdpSocket>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<tokio::net::UdpSocket>>,
+{
+    let socket = bind().await?;
+    if avoid_port != 0 && socket.local_addr().is_ok_and(|addr| addr.port() == avoid_port) {
+        let _conflict = socket;
+        return bind().await;
+    }
+    Ok(socket)
+}
+
+async fn bind_direct_udp_socket(
+    peer: std::net::IpAddr,
+    avoid_port: u16,
+) -> std::io::Result<tokio::net::UdpSocket> {
+    bind_udp_avoiding_port(avoid_port, || meow_common::bind_udp_for_peer(peer)).await
+}
+
 /// Wrap a connect future in the adapter-configured timeout. Returns the
 /// stream on success, or a `MeowError::Io(TimedOut)` whose message identifies
 /// the destination and the budget that elapsed when the budget is hit.
@@ -704,7 +731,7 @@ impl ProxyAdapter for DirectAdapter {
                     continue;
                 }
                 drop(probe);
-                let socket = match meow_common::bind_udp_for_peer(addr.ip()).await {
+                let socket = match bind_direct_udp_socket(addr.ip(), metadata.src_port).await {
                     Ok(s) => s,
                     Err(e) => {
                         last_err = MeowError::prefer_errno_io(last_err, e);
@@ -733,7 +760,7 @@ impl ProxyAdapter for DirectAdapter {
                     {
                         continue;
                     }
-                    if let Ok(extra) = meow_common::bind_udp_for_peer(candidate.ip()).await {
+                    if let Ok(extra) = bind_direct_udp_socket(candidate.ip(), metadata.src_port).await {
                         meow_common::enlarge_udp_recv_buffer(&extra);
                         sockets.push((key, extra));
                     } else {
@@ -792,7 +819,7 @@ impl ProxyAdapter for DirectAdapter {
             .dst_ip
             .or_else(|| meow_common::metadata_ip_literal(&metadata.host))
             .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
-        let socket = meow_common::bind_udp_for_peer(peer)
+        let socket = bind_direct_udp_socket(peer, metadata.src_port)
             .await
             .map_err(MeowError::Io)?;
         meow_common::enlarge_udp_recv_buffer(&socket);
@@ -1793,5 +1820,71 @@ mod tests {
             err.is_local_resource_error(),
             "the classifier must see local resource pressure: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bind_udp_avoiding_port_rebinds_while_holding_colliding_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let avoid_port = first.local_addr().unwrap().port();
+        let mut first = Some(first);
+        let attempts = AtomicUsize::new(0);
+
+        let socket = bind_udp_avoiding_port(avoid_port, || {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            let taken = if attempt == 0 { first.take() } else { None };
+            async move {
+                if let Some(s) = taken {
+                    return Ok(s);
+                }
+                // Colliding socket must remain bound across the retry.
+                assert!(
+                    tokio::net::UdpSocket::bind(("127.0.0.1", avoid_port))
+                        .await
+                        .is_err(),
+                    "colliding socket must stay open during retry"
+                );
+                tokio::net::UdpSocket::bind("127.0.0.1:0").await
+            }
+        })
+        .await
+        .expect("retry bind must succeed");
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_ne!(socket.local_addr().unwrap().port(), avoid_port);
+    }
+
+    #[tokio::test]
+    async fn bind_udp_avoiding_port_skips_retry_when_zero_or_distinct() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let s1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p1 = s1.local_addr().unwrap().port();
+        let mut s1 = Some(s1);
+        let attempts_zero = AtomicUsize::new(0);
+        let got = bind_udp_avoiding_port(0, || {
+            attempts_zero.fetch_add(1, Ordering::Relaxed);
+            let taken = s1.take();
+            async move { Ok(taken.unwrap()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts_zero.load(Ordering::Relaxed), 1);
+        assert_eq!(got.local_addr().unwrap().port(), p1);
+
+        let s2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other_port = if p1 == u16::MAX { p1 - 1 } else { p1 + 1 };
+        let mut s2 = Some(s2);
+        let attempts_distinct = AtomicUsize::new(0);
+        let got2 = bind_udp_avoiding_port(other_port, || {
+            attempts_distinct.fetch_add(1, Ordering::Relaxed);
+            let taken = s2.take();
+            async move { Ok(taken.unwrap()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts_distinct.load(Ordering::Relaxed), 1);
+        assert_ne!(got2.local_addr().unwrap().port(), other_port);
     }
 }

@@ -170,6 +170,7 @@ fn mirror_context_for_test(verified: &VerifiedHello) -> AuthenticatedMirrorConte
         record_size_limit: verified.hello.record_size_limit,
         record_size_limit_malformed: verified.hello.record_size_limit_malformed,
         key_share_malformed: verified.hello.key_share_malformed,
+        require_x25519_mlkem768: verified.require_x25519_mlkem768,
         transcript_sha256,
         transcript_sha384,
     }
@@ -192,9 +193,13 @@ pub(crate) fn mirror_profile_context(
     if context.key_share_malformed {
         return Err(MirrorClientProfileError::MalformedKeyShare);
     }
-    let x = client_key_share_usable(context, GROUP_X25519);
     let hybrid = client_key_share_usable(context, GROUP_X25519_MLKEM768);
-    if !x && !hybrid {
+    let usable = if context.require_x25519_mlkem768 {
+        hybrid
+    } else {
+        hybrid || client_key_share_usable(context, GROUP_X25519)
+    };
+    if !usable {
         return Err(MirrorClientProfileError::NoUsableGroup);
     }
     Ok(())
@@ -443,6 +448,9 @@ fn parse_template_server_hello(
     let share = &sh[share_range.clone()];
     match group {
         GROUP_X25519 => {
+            if verified.require_x25519_mlkem768 {
+                return Err(MirrorTemplateError::UnsupportedGroup);
+            }
             if share.len() != 32 || !x25519_public_key_usable(share) {
                 return Err(MirrorTemplateError::InvalidServerKeyShare);
             }
@@ -1470,6 +1478,11 @@ pub(crate) fn prepare_mirrored_flight_context_fixed(
     template: MirrorTemplate,
     fixed_crypto: Option<&MirrorCryptoInput>,
 ) -> TransportResult<PreparedFlight> {
+    if verified.require_x25519_mlkem768 && template.group != GROUP_X25519_MLKEM768 {
+        return Err(TransportError::Tls(
+            "REALITY mirror requires X25519MLKEM768".into(),
+        ));
+    }
     let crypto = resolve_test_crypto(&verified, template.group, fixed_crypto)?;
     prepare_mirrored_flight_with_crypto(
         certificate,
@@ -1491,6 +1504,11 @@ pub(crate) fn prepare_mirrored_flight_context(
     verified: AuthenticatedMirrorContext,
     template: MirrorTemplate,
 ) -> TransportResult<PreparedFlight> {
+    if verified.require_x25519_mlkem768 && template.group != GROUP_X25519_MLKEM768 {
+        return Err(TransportError::Tls(
+            "REALITY mirror requires X25519MLKEM768".into(),
+        ));
+    }
     let random = random_mirror_server_random();
     let (server_share, tls_dh) = random_ephemeral_exchange(&verified, template.group)?;
     prepare_mirrored_flight_with_crypto(
@@ -1683,6 +1701,7 @@ mod tests {
             auth_key: Zeroizing::new([0x23; 32]),
             local_cipher: CipherSuite::Aes128GcmSha256,
             local_key_group: selected,
+            require_x25519_mlkem768: false,
         }
     }
 
@@ -2286,6 +2305,50 @@ mod tests {
             Some(16385),
         );
         assert_eq!(legal_rsl.mirror_profile(), Ok(()));
+
+        // Classical-only hello fails mirror_profile when require_x25519_mlkem768 is enabled.
+        let mut classical_req_pq = x25519_verified();
+        classical_req_pq.require_x25519_mlkem768 = true;
+        assert_eq!(
+            classical_req_pq.mirror_profile(),
+            Err(MirrorClientProfileError::NoUsableGroup)
+        );
+        let classical_sh = valid_x25519_sh(&classical_req_pq, false);
+        let classical_prefix = target_prefix(&classical_sh.message, false, &[18]);
+        assert_eq!(
+            MirrorTemplate::parse(&classical_req_pq, &classical_prefix),
+            Err(MirrorTemplateError::ClientProfile(
+                MirrorClientProfileError::NoUsableGroup
+            ))
+        );
+
+        // Hybrid hello with require_x25519_mlkem768 rejects a classical X25519 target template
+        // and accepts a hybrid X25519MLKEM768 target template.
+        let mut hybrid_req_pq = hybrid_verified();
+        hybrid_req_pq.require_x25519_mlkem768 = true;
+        assert_eq!(hybrid_req_pq.mirror_profile(), Ok(()));
+        let classical_target = valid_x25519_sh(&hybrid_req_pq, false);
+        let classical_target_prefix = target_prefix(&classical_target.message, false, &[18]);
+        assert_eq!(
+            MirrorTemplate::parse(&hybrid_req_pq, &classical_target_prefix),
+            Err(MirrorTemplateError::UnsupportedGroup)
+        );
+        let hybrid_target = valid_hybrid_sh(&hybrid_req_pq, false);
+        let hybrid_target_prefix = target_prefix(&hybrid_target.message, false, &[18]);
+        assert!(MirrorTemplate::parse(&hybrid_req_pq, &hybrid_target_prefix).is_ok());
+
+        // Defense in depth: prepare_mirrored_flight_context refuses a classical template
+        // if require_x25519_mlkem768 is set.
+        let classical_template =
+            MirrorTemplate::parse(&hybrid_verified(), &classical_target_prefix)
+                .expect("unrestricted hybrid hello parses classical template");
+        let certificate = RealityCertificate::generate().expect("test certificate");
+        let prepared_err = prepare_mirrored_flight_context(
+            &certificate,
+            mirror_context_for_test(&hybrid_req_pq),
+            classical_template,
+        );
+        assert!(prepared_err.is_err());
     }
 
     #[test]

@@ -112,8 +112,9 @@ Field notes:
   only on X25519. A 32-byte secret exchanged out of band, and kept
   secret, means a later break of Curve25519 does not recover traffic
   recorded today. Both peers must be configured with the same value.
-  The same field on an inbound `peers:` entry is the same mix. This is
-  the WireGuard mechanism for that hedge. Tailscale's ML-KEM handshake
+  On an inbound `listeners:` WireGuard `peers:` entry, the field is
+  spelled `preshared-key` (single hyphen) and performs the same mix. This
+  is the WireGuard mechanism for that hedge. Tailscale's ML-KEM handshake
   extension is not implemented: it is not part of the WireGuard
   specification and is still changing. Cloudflare WARP's WireGuard
   registration does not accept a custom pre-shared key, so

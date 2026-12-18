@@ -431,6 +431,7 @@ pub struct VerifiedHello {
     pub(crate) auth_key: Zeroizing<[u8; 32]>,
     pub(crate) local_cipher: CipherSuite,
     pub(crate) local_key_group: u16,
+    pub(crate) require_x25519_mlkem768: bool,
 }
 
 /// Small authenticated state needed by mirroring after the large logical
@@ -448,6 +449,7 @@ pub struct AuthenticatedMirrorContext {
     pub(crate) record_size_limit: Option<u16>,
     pub(crate) record_size_limit_malformed: bool,
     pub(crate) key_share_malformed: bool,
+    pub(crate) require_x25519_mlkem768: bool,
     pub(crate) transcript_sha256: TranscriptHasher,
     pub(crate) transcript_sha384: TranscriptHasher,
 }
@@ -500,6 +502,7 @@ impl VerifiedHello {
             hello,
             ch_wire,
             auth_key,
+            require_x25519_mlkem768,
             ..
         } = self;
         MirrorHelloUpload {
@@ -515,6 +518,7 @@ impl VerifiedHello {
                 record_size_limit: hello.record_size_limit,
                 record_size_limit_malformed: hello.record_size_limit_malformed,
                 key_share_malformed: hello.key_share_malformed,
+                require_x25519_mlkem768,
                 transcript_sha256,
                 transcript_sha384,
             },
@@ -853,6 +857,7 @@ impl RealityServer {
                 auth_key,
                 local_cipher,
                 local_key_group,
+                require_x25519_mlkem768: self.inner.require_x25519_mlkem768,
             }),
             None => Err(ch_wire),
         }
@@ -2276,6 +2281,7 @@ mod tests {
             auth_key: zeroize::Zeroizing::new([0x23; 32]),
             local_cipher: CipherSuite::Aes128GcmSha256,
             local_key_group: GROUP_X25519,
+            require_x25519_mlkem768: false,
         }
     }
 
@@ -2712,6 +2718,7 @@ mod tests {
             record_size_limit: None,
             record_size_limit_malformed: false,
             key_share_malformed: false,
+            require_x25519_mlkem768: false,
             transcript_sha256: TranscriptHasher::new(HashAlg::Sha256),
             transcript_sha384: TranscriptHasher::new(HashAlg::Sha384),
         };
@@ -4300,6 +4307,121 @@ mod tests {
             .expect("v1 relay completion timeout")
             .expect("v1 relay task")
             .expect("v1 relay result");
+    }
+
+    #[tokio::test]
+    async fn require_x25519_mlkem768_enforced_for_mimic_off_and_dial_first() {
+        use crate::reality_mirror::{MirrorCoverReason, TargetScanState};
+
+        let (private, public) = keypair();
+        let mut cfg = server_config(private);
+        cfg.require_x25519_mlkem768 = true;
+        let server = RealityServer::new(&cfg).expect("server");
+
+        // Classical client is rejected at auth even with valid key/short_id.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let verify_task = tokio::spawn({
+            let server = server.clone();
+            async move { server.verify_client_hello(Box::new(server_io)).await }
+        });
+        let classical =
+            RealityTlsLayer::new(&client_config(public, SHORT_ID, false)).expect("layer");
+        let classical_task =
+            tokio::spawn(async move { classical.connect(Box::new(client_io)).await });
+        let classified = tokio::time::timeout(Duration::from_secs(2), verify_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(classified, RealityClientHello::Cover(_)),
+            "classical client must be cover-relayed when require_x25519_mlkem768 is true"
+        );
+        classical_task.abort();
+
+        // Hybrid client passes static auth and succeeds under mimic: off (complete_handshake).
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let verify_task = tokio::spawn({
+            let server = server.clone();
+            async move { server.verify_client_hello(Box::new(server_io)).await }
+        });
+        let hybrid = RealityTlsLayer::new(&client_config(public, SHORT_ID, true)).expect("layer");
+        let client_task = tokio::spawn(async move { hybrid.connect(Box::new(client_io)).await });
+        let RealityClientHello::Verified { stream, hello } =
+            tokio::time::timeout(Duration::from_secs(2), verify_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("hybrid client must verify");
+        };
+        assert!(hello.require_x25519_mlkem768);
+        if let Err(err) = server.complete_handshake(stream, *hello).await {
+            panic!("mimic=off complete_handshake failed: {err}");
+        }
+        if let Err(err) = client_task.await.unwrap() {
+            panic!("client handshake failed: {err}");
+        }
+
+        // Under dial-first mimic, a classical X25519 target ServerHello must be
+        // rejected with UnsupportedGroup rather than downgrading the session.
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let verify_task = tokio::spawn({
+            let server = server.clone();
+            async move { server.verify_client_hello(Box::new(server_io)).await }
+        });
+        let hybrid = RealityTlsLayer::new(&client_config(public, SHORT_ID, true)).expect("layer");
+        let client_task = tokio::spawn(async move { hybrid.connect(Box::new(client_io)).await });
+        let RealityClientHello::Verified {
+            stream: _stream,
+            hello,
+        } = tokio::time::timeout(Duration::from_secs(2), verify_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("hybrid client must verify");
+        };
+        let session_id = hello.hello.session_id;
+        let upload = (*hello).into_mirror_upload();
+        let (context, _wire) = upload.finish_upload();
+        assert!(context.require_x25519_mlkem768);
+
+        let mut sh_body = Vec::new();
+        sh_body.extend_from_slice(&[0x03, 0x03]);
+        sh_body.extend_from_slice(&[0x66; 32]);
+        sh_body.push(32);
+        sh_body.extend_from_slice(&session_id);
+        sh_body.extend_from_slice(&0x1301u16.to_be_bytes());
+        sh_body.push(0);
+        let versions = extension_bytes(0x002b, &0x0304u16.to_be_bytes());
+        let mut ks_body = Vec::new();
+        ks_body.extend_from_slice(&0x001du16.to_be_bytes());
+        ks_body.extend_from_slice(&32u16.to_be_bytes());
+        ks_body.extend_from_slice(&[0x5au8; 32]);
+        let key_share = extension_bytes(0x0033, &ks_body);
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&versions);
+        exts.extend_from_slice(&key_share);
+        sh_body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        sh_body.extend_from_slice(&exts);
+        let mut sh = vec![0x02];
+        sh.extend_from_slice(&(sh_body.len() as u32).to_be_bytes()[1..4]);
+        sh.extend_from_slice(&sh_body);
+        let mut rec = vec![0x16, 0x03, 0x03];
+        rec.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&sh);
+
+        let mut scanner = server
+            .target_flight_scanner(&context)
+            .expect("hybrid client profile is mirrorable");
+        assert_eq!(
+            scanner.push(&rec).expect("scan classical sh"),
+            TargetScanState::Incompatible(MirrorCoverReason::UnsupportedGroup)
+        );
+        client_task.abort();
     }
 }
 
