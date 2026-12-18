@@ -47,6 +47,8 @@ static PLATFORM: tokio::sync::Mutex<Option<PlatformCacheEntry>> =
 
 #[cfg(test)]
 pub(crate) static HOST_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(test)]
+pub(crate) static EXCLUSIONS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 pub(crate) struct RestoreHostServers;
@@ -85,31 +87,65 @@ fn current_exclusions() -> (u64, Vec<IpAddr>) {
     TUN_GUARD_EXCLUSIONS.read().clone()
 }
 
+trait PlatformCache {
+    fn hit(&self, epoch: u64, now: Instant) -> Option<ServerList>;
+}
+
+impl PlatformCache for PlatformCacheEntry {
+    fn hit(&self, epoch: u64, now: Instant) -> Option<ServerList> {
+        (self.exclusions_epoch == epoch && now < self.expires_at).then(|| Arc::clone(&self.servers))
+    }
+}
+
+async fn resolve_platform_nameservers<C, S, F, Fut>(
+    cache: &mut Option<C>,
+    mut discover_fn: F,
+    cache_fn: impl Fn(&mut Option<C>, Instant, u64, S) -> ServerList,
+    into_servers: impl FnOnce(S) -> Vec<SocketAddr>,
+) -> ServerList
+where
+    C: PlatformCache,
+    F: FnMut(Vec<IpAddr>) -> Fut,
+    Fut: std::future::Future<Output = S>,
+{
+    let now = Instant::now();
+    let (epoch, excluded) = current_exclusions();
+    if let Some(servers) = cache.as_ref().and_then(|entry| entry.hit(epoch, now)) {
+        return servers;
+    }
+    let scan = discover_fn(excluded).await;
+    let (current_epoch, current_excluded) = current_exclusions();
+    if current_epoch == epoch {
+        return cache_fn(cache, now, epoch, scan);
+    }
+    // Exclusions changed while discovery was in flight: drop any prior cache
+    // entry and retry once under the updated exclusions so callers never receive
+    // pre-change addresses such as a newly activated TUN DNS.
+    *cache = None;
+    let retry_scan = discover_fn(current_excluded).await;
+    let (latest_epoch, latest_excluded) = current_exclusions();
+    if latest_epoch == current_epoch {
+        cache_fn(cache, Instant::now(), current_epoch, retry_scan)
+    } else {
+        // Exclusions changed again during retry; filter against the newest
+        // exclusions and avoid caching under a stale epoch.
+        *cache = None;
+        filter_excluded(into_servers(retry_scan), &latest_excluded).into()
+    }
+}
+
 pub(crate) async fn nameservers() -> ServerList {
     if let Some(servers) = HOST.read().clone() {
         return servers;
     }
     let mut platform = PLATFORM.lock().await;
-    let now = Instant::now();
-    let (epoch, excluded) = current_exclusions();
-    if let Some(entry) = platform.as_ref() {
-        if entry.exclusions_epoch == epoch && now < entry.expires_at {
-            return HOST
-                .read()
-                .clone()
-                .unwrap_or_else(|| Arc::clone(&entry.servers));
-        }
-    }
-    let scan = discover(&excluded).await;
-    let current_epoch = TUN_GUARD_EXCLUSIONS.read().0;
-    let servers = if current_epoch == epoch {
-        cache_platform_scan(&mut platform, now, epoch, scan)
-    } else {
-        // Exclusions changed while discovery was in flight; return the result
-        // without caching it under a stale epoch.
-        *platform = None;
-        scan.servers.into()
-    };
+    let servers = resolve_platform_nameservers(
+        &mut platform,
+        |excluded| async move { discover(&excluded).await },
+        cache_platform_scan,
+        |scan| scan.servers,
+    )
+    .await;
     HOST.read().clone().unwrap_or(servers)
 }
 
@@ -240,27 +276,44 @@ async fn scan_resolv_conf() -> Vec<SocketAddr> {
     }
 }
 
-/// Read `/etc/resolv.conf` nameserver entries, substituting the TUN
-/// dns-guard's pre-hijack backup while the guard owns the file. An empty
-/// result carries no policy: bootstrap callers may use their public fallback,
-/// while `system` upstream discovery fails closed.
-pub async fn resolv_conf_nameservers() -> Vec<SocketAddr> {
-    scan_resolv_conf().await
+#[cfg(unix)]
+async fn resolv_conf_nameservers_paths(resolv_conf: &Path, tun_backup: &Path) -> Vec<SocketAddr> {
+    let servers = scan_resolv_conf_paths(resolv_conf, tun_backup).await;
+    let (_, excluded) = current_exclusions();
+    filter_excluded(servers, &excluded)
 }
 
-#[cfg(any(unix, test))]
+/// Read `/etc/resolv.conf` nameserver entries, substituting the TUN
+/// dns-guard's pre-hijack backup while the guard owns the file and filtering
+/// any TUN guard exclusions and unspecified addresses. An empty result carries
+/// no policy: bootstrap callers may use their public fallback, while `system`
+/// upstream discovery fails closed.
+pub async fn resolv_conf_nameservers() -> Vec<SocketAddr> {
+    #[cfg(unix)]
+    {
+        resolv_conf_nameservers_paths(Path::new(RESOLV_CONF), Path::new(TUN_GUARD_BACKUP)).await
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
 fn filter_excluded(servers: Vec<SocketAddr>, excluded_ips: &[IpAddr]) -> Vec<SocketAddr> {
     if excluded_ips.is_empty() {
         return servers
             .into_iter()
-            .filter(|addr| !addr.ip().is_unspecified())
+            .filter(|addr| !addr.ip().to_canonical().is_unspecified())
             .collect();
     }
     servers
         .into_iter()
         .filter(|addr| {
-            let ip = addr.ip();
-            !ip.is_unspecified() && !excluded_ips.contains(&ip)
+            let ip = addr.ip().to_canonical();
+            !ip.is_unspecified()
+                && !excluded_ips
+                    .iter()
+                    .any(|excluded| excluded.to_canonical() == ip)
         })
         .collect()
 }
@@ -598,6 +651,204 @@ mod tests {
             scan_resolv_conf_paths(&resolv_conf, &backup).await,
             vec![SocketAddr::from(([192, 0, 2, 53], 53))]
         );
+    }
+
+    struct RestoreExclusions {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl RestoreExclusions {
+        async fn lock() -> Self {
+            let _guard = EXCLUSIONS_TEST.lock().await;
+            set_tun_dns_guard_exclusions(Vec::new());
+            Self { _guard }
+        }
+    }
+
+    impl Drop for RestoreExclusions {
+        fn drop(&mut self) {
+            set_tun_dns_guard_exclusions(Vec::new());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolv_conf_nameservers_filters_tun_guard_exclusions_without_marker() {
+        let _exclusions = RestoreExclusions::lock().await;
+        let dir = TestDir::new();
+        let resolv_conf = dir.0.join("resolv.conf");
+        let backup = dir.0.join("resolv.conf.meow-backup");
+        let tun_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2));
+        set_tun_dns_guard_exclusions(vec![tun_ip]);
+
+        // Without TUN_GUARD_MARKER (for example macOS networksetup updating
+        // /etc/resolv.conf), bootstrap discovery must still filter TUN's own IP
+        // and unspecified entries so callers can fall back to public resolvers.
+        std::fs::write(
+            &resolv_conf,
+            "nameserver 198.18.0.2\nnameserver ::ffff:198.18.0.2\nnameserver 0.0.0.0\n",
+        )
+        .unwrap();
+        assert!(resolv_conf_nameservers_paths(&resolv_conf, &backup)
+            .await
+            .is_empty());
+
+        std::fs::write(
+            &resolv_conf,
+            "nameserver 198.18.0.2\nnameserver 192.0.2.53\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolv_conf_nameservers_paths(&resolv_conf, &backup).await,
+            vec![SocketAddr::from(([192, 0, 2, 53], 53))]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_tun_dns_guard_exclusions_invalidates_cache_and_retries_mid_discovery_epoch_change()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TestCacheEntry {
+            exclusions_epoch: u64,
+            expires_at: Instant,
+            servers: ServerList,
+        }
+
+        impl PlatformCache for TestCacheEntry {
+            fn hit(&self, epoch: u64, now: Instant) -> Option<ServerList> {
+                (self.exclusions_epoch == epoch && now < self.expires_at)
+                    .then(|| Arc::clone(&self.servers))
+            }
+        }
+
+        fn cache_test_scan(
+            cache: &mut Option<TestCacheEntry>,
+            now: Instant,
+            epoch: u64,
+            servers: Vec<SocketAddr>,
+        ) -> ServerList {
+            let list: ServerList = servers.into();
+            *cache = Some(TestCacheEntry {
+                exclusions_epoch: epoch,
+                expires_at: now + std::time::Duration::from_secs(60),
+                servers: Arc::clone(&list),
+            });
+            list
+        }
+
+        let _exclusions = RestoreExclusions::lock().await;
+        let tun_ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 2));
+        let tun_addr = SocketAddr::new(tun_ip, 53);
+        let upstream_addr = SocketAddr::from(([192, 0, 2, 53], 53));
+
+        // 1. Cache hit while epoch matches, invalidated immediately on exclusion update.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut cache: Option<TestCacheEntry> = None;
+        for _ in 0..2 {
+            let calls_ref = Arc::clone(&calls);
+            let res = resolve_platform_nameservers(
+                &mut cache,
+                move |_| {
+                    let calls_ref = Arc::clone(&calls_ref);
+                    async move {
+                        calls_ref.fetch_add(1, Ordering::Relaxed);
+                        vec![upstream_addr]
+                    }
+                },
+                cache_test_scan,
+                |servers| servers,
+            )
+            .await;
+            assert_eq!(&*res, &[upstream_addr]);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        set_tun_dns_guard_exclusions(vec![tun_ip]);
+        let calls_ref = Arc::clone(&calls);
+        let res = resolve_platform_nameservers(
+            &mut cache,
+            move |_| {
+                let calls_ref = Arc::clone(&calls_ref);
+                async move {
+                    calls_ref.fetch_add(1, Ordering::Relaxed);
+                    vec![upstream_addr]
+                }
+            },
+            cache_test_scan,
+            |servers| servers,
+        )
+        .await;
+        assert_eq!(&*res, &[upstream_addr]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 2. Mid-discovery exclusion change discards the pre-exclusion scan and
+        // retries under the updated exclusions instead of returning TUN's own IP.
+        set_tun_dns_guard_exclusions(Vec::new());
+        cache = None;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let res = resolve_platform_nameservers(
+            &mut cache,
+            {
+                let attempts = Arc::clone(&attempts);
+                move |excluded| {
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 0 {
+                            assert!(excluded.is_empty());
+                            set_tun_dns_guard_exclusions(vec![tun_ip]);
+                            vec![tun_addr]
+                        } else {
+                            assert_eq!(excluded, vec![tun_ip]);
+                            filter_excluded(vec![tun_addr, upstream_addr], &excluded)
+                        }
+                    }
+                }
+            },
+            cache_test_scan,
+            |servers| servers,
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(&*res, &[upstream_addr]);
+        let cached = cache
+            .as_ref()
+            .expect("retry scan should cache under new epoch");
+        assert_eq!(cached.exclusions_epoch, current_exclusions().0);
+        assert_eq!(&*cached.servers, &[upstream_addr]);
+
+        // 3. Epoch changing yet again during the retry filters against the newest
+        // exclusions and leaves the cache cleared.
+        set_tun_dns_guard_exclusions(Vec::new());
+        cache = None;
+        let extra_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 53));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let res = resolve_platform_nameservers(
+            &mut cache,
+            {
+                let attempts = Arc::clone(&attempts);
+                move |_| {
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 0 {
+                            set_tun_dns_guard_exclusions(vec![tun_ip]);
+                            vec![tun_addr]
+                        } else {
+                            set_tun_dns_guard_exclusions(vec![tun_ip, extra_ip]);
+                            vec![tun_addr, upstream_addr]
+                        }
+                    }
+                }
+            },
+            cache_test_scan,
+            |servers| servers,
+        )
+        .await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert!(res.is_empty());
+        assert!(cache.is_none());
     }
 
     async fn error_response_server(code: ResponseCode) -> SocketAddr {
