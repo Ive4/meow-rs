@@ -119,10 +119,7 @@ pub(super) async fn run_flow(
         in_port,
         ..Default::default()
     };
-    // The named listener's `proxy:`/`rule:` override stamps before the
-    // fake-IP guard and the route scan (upstream Additions order) —
-    // shared, not cloned: the flow-args Arc is dead after this point.
-    metadata.special_route = route_override;
+    meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
 
     let routing = inner.routing_view();
     if !inner.prepare_udp_metadata(&routing, &mut metadata, &diagnostics) {

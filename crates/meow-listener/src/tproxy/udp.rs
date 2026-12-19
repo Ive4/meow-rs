@@ -223,10 +223,7 @@ pub(super) mod flow {
             local_origin,
             ..Default::default()
         };
-        // The named listener's `proxy:`/`rule:` override stamps before
-        // the fake-IP guard and the route scan (upstream Additions order)
-        // — shared, not cloned: the ctx Arc is dead after this point.
-        metadata.special_route = route_override;
+        meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
 
         let inner = tunnel.inner();
         let routing = inner.routing_view();
@@ -452,6 +449,7 @@ mod linux {
         in_port: u16,
         local_addrs: Option<Arc<HashSet<IpAddr>>>,
         route_override: Option<Arc<meow_common::InboundRouteOverride>>,
+        client_acl: Option<Arc<meow_common::LanAcl>>,
         sweep_countdown: u32,
         cap_warned_at: Option<std::time::Instant>,
     }
@@ -464,6 +462,7 @@ mod linux {
             in_port: u16,
             local_addrs: Option<Arc<HashSet<IpAddr>>>,
             route_override: Option<Arc<meow_common::InboundRouteOverride>>,
+            client_acl: Option<Arc<meow_common::LanAcl>>,
         ) -> Self {
             Self {
                 flows: HashMap::new(),
@@ -473,6 +472,7 @@ mod linux {
                 in_port,
                 local_addrs,
                 route_override,
+                client_acl,
                 sweep_countdown: SWEEP_INTERVAL,
                 cap_warned_at: None,
             }
@@ -488,6 +488,15 @@ mod linux {
             client: SocketAddr,
             orig_dst: SocketAddr,
         ) -> bool {
+            if let Some(acl) = &self.client_acl {
+                if !acl.allows(client.ip()) {
+                    debug!(
+                        "tproxy UDP '{}': dropped {client} -> {orig_dst} (rejected by client ACL)",
+                        self.in_name
+                    );
+                    return true;
+                }
+            }
             let key = (client, orig_dst);
 
             self.sweep_countdown -= 1;
@@ -1441,6 +1450,7 @@ mod linux {
         in_port: u16,
         local_addrs: Option<Arc<HashSet<IpAddr>>>,
         route_override: Option<meow_common::InboundRouteOverride>,
+        client_acl: Option<Arc<meow_common::LanAcl>>,
     ) {
         let mut dispatch = FlowDispatch::new(
             max_flows,
@@ -1449,6 +1459,7 @@ mod linux {
             in_port,
             local_addrs.clone(),
             route_override.map(Arc::new),
+            client_acl,
         );
         let mut v4 = ingresses.v4.map(IngressState::new);
         let mut v6 = ingresses.v6.map(IngressState::new);
@@ -1501,6 +1512,7 @@ mod linux {
                 Duration::from_secs(60),
                 "t".into(),
                 7894,
+                None,
                 None,
                 None,
             )
@@ -1750,6 +1762,7 @@ mod linux {
                 7893,
                 None,
                 None,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while proxy.dial_count() == 0 {
@@ -1792,6 +1805,7 @@ mod linux {
                 7893,
                 None,
                 None,
+                None,
             ));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while proxy.dial_count() == 0 {
@@ -1814,6 +1828,28 @@ mod linux {
             assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
             assert!(d.dispatch(&tunnel, b"b".to_vec(), CLIENT, other_dst));
             assert_eq!(d.flows.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn client_acl_drops_disallowed_udp_peer_without_allocating_flow() {
+            let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
+            let acl = Arc::new(meow_common::LanAcl::new(
+                vec!["0.0.0.0/0".parse().unwrap()],
+                vec!["192.0.2.0/24".parse().unwrap()],
+            ));
+            let mut d = FlowDispatch::new(
+                0,
+                Duration::from_secs(60),
+                "t".into(),
+                7894,
+                None,
+                None,
+                Some(acl),
+            );
+            assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
+            assert_eq!(d.flows.len(), 0);
+            assert!(d.dispatch(&tunnel, b"b".to_vec(), v4(198, 51, 100, 7, 41234), ORIG_DST));
+            assert_eq!(d.flows.len(), 1);
         }
 
         #[tokio::test]

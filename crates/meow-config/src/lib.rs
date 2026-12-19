@@ -132,7 +132,7 @@ pub struct Config {
     /// stays empty and bound leaves SERVFAIL rather than guess an
     /// upstream.
     pub provider_dns_cell: meow_dns::DnsOutboundCell,
-    pub direct_loopback_cell: Arc<std::sync::atomic::AtomicBool>,
+    pub direct_policy: meow_common::DirectPolicyCell,
     pub rules: Vec<Box<dyn Rule>>,
     pub local_application_rules: Vec<Box<dyn Rule>>,
     /// The `sub-rules:` blocks `listeners[].rule` selects by name —
@@ -178,6 +178,7 @@ pub struct GeneralConfig {
     pub ipv6: bool,
     pub allow_lan: bool,
     pub allow_inbound_loopback: bool,
+    pub disallow_inbound_private: bool,
     pub bind_address: String,
     /// `connection-notes` — see `Tunnel::set_connection_notes`.
     pub connection_notes: bool,
@@ -225,6 +226,10 @@ pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
 }
 
 pub fn effective_allow_inbound_loopback(raw: Option<bool>) -> bool {
+    raw.unwrap_or(false)
+}
+
+pub fn effective_disallow_inbound_private(raw: Option<bool>) -> bool {
     raw.unwrap_or(false)
 }
 
@@ -1220,6 +1225,8 @@ pub struct NamedListener {
     /// bind; Linux only (warned and ignored elsewhere).
     #[serde(default)]
     pub routing_mark: Option<u32>,
+    #[serde(skip)]
+    pub client_acl: Option<Arc<meow_common::LanAcl>>,
 }
 
 /// Parsed + validated `tun:` section (issue #326). Consumed by the app
@@ -3014,8 +3021,8 @@ pub fn rebuild_from_raw_with_resolver(
 /// startup provider-cache directory rather than `None`, and for the
 /// [`RebuildResult::rule_providers`] commit contract (issue #533 review).
 /// Callers that support live `PATCH /configs` updates to
-/// `allow-inbound-loopback` should use [`rebuild_from_raw_runtime_with_policy`]
-/// and pass `Some(&tunnel.allow_inbound_loopback_cell())`.
+/// `allow-inbound-loopback` / `disallow-inbound-private` should use
+/// [`rebuild_from_raw_runtime_with_policy`] and pass `Some(&tunnel.direct_policy_cell())`.
 pub fn rebuild_from_raw_runtime(
     raw: &raw::RawConfig,
     resolver: Option<&meow_dns::ResolverSlot>,
@@ -3094,7 +3101,7 @@ pub fn rebuild_from_raw_runtime_with_policy(
     provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
     selection: &meow_proxy::SelectionBacking,
     provider_dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
     rule_admission_override: Option<RuleAdmissionOverride>,
 ) -> Result<RebuildResult, anyhow::Error> {
     rebuild_from_raw_runtime_with_reuse(
@@ -3105,7 +3112,7 @@ pub fn rebuild_from_raw_runtime_with_policy(
         provider_dialer_registry,
         selection,
         provider_dns_cell,
-        direct_loopback_cell,
+        direct_policy,
         rule_admission_override,
         None,
     )
@@ -3125,7 +3132,7 @@ pub fn rebuild_from_raw_runtime_with_reuse(
     provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
     selection: &meow_proxy::SelectionBacking,
     provider_dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
     rule_admission_override: Option<RuleAdmissionOverride>,
     reusable_rule_providers: Option<&HashMap<String, Arc<rule_provider::RuleProvider>>>,
 ) -> Result<RebuildResult, anyhow::Error> {
@@ -3146,7 +3153,7 @@ pub fn rebuild_from_raw_runtime_with_reuse(
         &meow_proxy::dialer::ProxyRegistry::default(),
         provider_dialer_registry,
         provider_dns_cell,
-        direct_loopback_cell,
+        direct_policy,
         None,
         true,
         rule_admission_override,
@@ -4292,7 +4299,7 @@ fn parse_dialered_leaf(
     registry: &meow_proxy::dialer::ProxyRegistry,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
+    direct_policy: &meow_common::DirectPolicyCell,
 ) -> Result<ParsedLeaf, anyhow::Error> {
     // Edged blocks always carry `name:` — `collect_dialer_edges` only emits
     // an edge for a block whose name parses.
@@ -4310,7 +4317,7 @@ fn parse_dialered_leaf(
         ipv6,
         global_client_fingerprint,
         Some(dns_cell),
-        Some(direct_loopback_cell),
+        Some(direct_policy),
     )
     .map_err(proxy_parser::StaticProxyError::into_message)
     {
@@ -4338,7 +4345,7 @@ fn parse_dialered_leaf(
             resolver,
             global_client_fingerprint,
             Some(dns_cell),
-            Some(direct_loopback_cell),
+            Some(direct_policy),
         ) {
             Ok(inner) => {
                 warn!(
@@ -4432,7 +4439,7 @@ fn insert_parsed_leaves(
     dialer_edges: &HashMap<usize, SmolStr>,
     global_client_fingerprint: Option<&str>,
     dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
+    direct_policy: &meow_common::DirectPolicyCell,
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
@@ -4464,7 +4471,7 @@ fn insert_parsed_leaves(
                 registry,
                 global_client_fingerprint,
                 dns_cell,
-                direct_loopback_cell,
+                direct_policy,
             )? {
                 Some(bound) => bound,
                 None => continue,
@@ -4476,7 +4483,7 @@ fn insert_parsed_leaves(
                 resolver,
                 global_client_fingerprint,
                 Some(dns_cell),
-                Some(direct_loopback_cell),
+                Some(direct_policy),
             ) {
                 Ok(proxy) => (proxy, false),
                 Err(e) if strict => {
@@ -4630,7 +4637,7 @@ fn materialize_proxy_providers(
     // from a payload — before DNS exists, or on a refresh long after —
     // resolves the same slot the commit populates.
     provider_dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
+    direct_policy: &meow_common::DirectPolicyCell,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let Some(raw_map) = raw.proxy_providers.as_ref() else {
@@ -4685,7 +4692,7 @@ fn materialize_proxy_providers(
             Ok(provider) => {
                 let provider = provider
                     .with_legacy_dialer_prefix(prefix)
-                    .with_direct_loopback_cell(Some(Arc::clone(direct_loopback_cell)));
+                    .with_direct_policy(Some(direct_policy.clone()));
                 // The candidate controls a new local provider's payload —
                 // validate it now so a strict candidate cannot commit a
                 // payload the next boot would refuse (PUT /configs → 400
@@ -4777,7 +4784,7 @@ fn build_proxy_layer(
     // (issue #974) — the same handle the provider set carries, so both
     // node origins resolve one slot.
     dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: &Arc<std::sync::atomic::AtomicBool>,
+    direct_policy: &meow_common::DirectPolicyCell,
     strict: bool,
 ) -> Result<BuiltProxyLayer, anyhow::Error> {
     let ipv6 = effective_ipv6(raw.ipv6);
@@ -4803,7 +4810,7 @@ fn build_proxy_layer(
         } else {
             meow_proxy::DirectAdapter::new()
         };
-        direct = direct.with_allow_inbound_loopback(Arc::clone(direct_loopback_cell));
+        direct = direct.with_direct_policy(direct_policy.clone());
         if let Some(slot) = resolver.cloned() {
             direct = direct.with_resolver_slot(slot);
         }
@@ -4902,7 +4909,7 @@ fn build_proxy_layer(
         &dialer_edges.by_index,
         global_fp.as_deref(),
         dns_cell,
-        direct_loopback_cell,
+        direct_policy,
     )?;
 
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
@@ -5507,9 +5514,10 @@ fn prefetch_proxy_map(
     // cycle) hard-fails the real build with the same error; surface it
     // now instead of letting default-proxy provider/geodata fetches
     // egress direct on a config that intends chained egress.
-    let throwaway_loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(
+    let throwaway_policy = meow_common::DirectPolicyCell::new(
         effective_allow_inbound_loopback(raw.allow_inbound_loopback),
-    ));
+        effective_disallow_inbound_private(raw.disallow_inbound_private),
+    );
     let BuiltProxyLayer { proxies: map, .. } = build_proxy_layer(
         raw,
         None,
@@ -5517,7 +5525,7 @@ fn prefetch_proxy_map(
         selection,
         &registry,
         provider_dns_cell,
-        &throwaway_loopback_cell,
+        &throwaway_policy,
         raw.strict.unwrap_or(false),
     )?;
     registry.publish(Arc::new(map.clone()));
@@ -5594,7 +5602,7 @@ fn rebuild_from_raw_impl(
     // by providers resolve the running slot; a throwaway leaves them
     // unbound (SERVFAIL, never a guessed upstream).
     provider_dns_cell: &meow_dns::DnsOutboundCell,
-    direct_loopback_cell: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
     // An already-loaded provider set to bind into this build (startup's
     // two-pass build shares the set it loaded for DNS so rules, DNS
     // `rule-set:` matchers, and `Config.rule_providers` all reference one
@@ -5666,14 +5674,15 @@ fn rebuild_from_raw_impl(
     // provider" (issue #533 review). `strict` also validates newly
     // declared defs here so a bad def can't be committed and then fail the
     // next startup.
-    let fallback_direct_loopback_cell;
-    let direct_loopback_cell = match direct_loopback_cell {
-        Some(cell) => cell,
+    let fallback_direct_policy;
+    let direct_policy = match direct_policy {
+        Some(policy) => policy,
         None => {
-            fallback_direct_loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(
+            fallback_direct_policy = meow_common::DirectPolicyCell::new(
                 effective_allow_inbound_loopback(raw.allow_inbound_loopback),
-            ));
-            &fallback_direct_loopback_cell
+                effective_disallow_inbound_private(raw.disallow_inbound_private),
+            );
+            &fallback_direct_policy
         }
     };
     let mut dropped = DroppedProviders::default();
@@ -5684,7 +5693,7 @@ fn rebuild_from_raw_impl(
         strict,
         provider_dialer_registry,
         provider_dns_cell,
-        direct_loopback_cell,
+        direct_policy,
         &mut dropped,
     )?;
     let BuiltProxyLayer {
@@ -5698,7 +5707,7 @@ fn rebuild_from_raw_impl(
         selection,
         registry,
         provider_dns_cell,
-        direct_loopback_cell,
+        direct_policy,
         strict,
     )?;
     // An enabled `ntp.dialer-proxy` must name a BUILT target — checked
@@ -6114,7 +6123,7 @@ async fn rebuild_from_raw_impl_async(
     // The live-resolver indirection `type: dns` leaves bind (issue #974) —
     // see `rebuild_from_raw_impl`.
     provider_dns_cell: meow_dns::DnsOutboundCell,
-    direct_loopback_cell: Arc<std::sync::atomic::AtomicBool>,
+    direct_policy: meow_common::DirectPolicyCell,
 ) -> Result<RebuildResult, anyhow::Error> {
     spawn_blocking_with_current_dispatcher(move || {
         rebuild_from_raw_impl(
@@ -6128,7 +6137,7 @@ async fn rebuild_from_raw_impl_async(
             &registry,
             &provider_dialer_registry,
             &provider_dns_cell,
-            Some(&direct_loopback_cell),
+            Some(&direct_policy),
             None,
             false,
             None,
@@ -10359,7 +10368,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                     placeholder_names.insert(key.clone());
                 }
             }
-            let loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let direct_policy = meow_common::DirectPolicyCell::default();
             match parse_dialered_leaf(
                 block,
                 index,
@@ -10372,7 +10381,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 &registry,
                 fp,
                 &dns_cell,
-                &loopback_cell,
+                &direct_policy,
             ) {
                 Ok(Some(b)) => bound = Some(b),
                 // Skipped — the earlier same-name binding stands.
@@ -10779,10 +10788,12 @@ fn parse_lan_cidr(s: &str) -> Result<ipnet::IpNet, anyhow::Error> {
 /// `PUT /configs` calls this for both validation and hot-apply — the
 /// resolved ACL is published into the shared [`meow_common::LanAclSlot`]
 /// at the commit point so boot and reload stay in sync.
-pub fn resolve_lan_acl(raw: &raw::RawConfig) -> Result<meow_common::LanAcl, anyhow::Error> {
-    for l in raw.listeners.iter().flatten() {
-        check_listener_acl_placement(l)?;
-    }
+fn parse_cidr_acl_pair(
+    allow_key: &str,
+    allowed_raw: Option<&[String]>,
+    deny_key: &str,
+    disallowed_raw: Option<&[String]>,
+) -> Result<meow_common::LanAcl, anyhow::Error> {
     let parse_list =
         |key: &str, entries: Option<&[String]>| -> Result<Vec<ipnet::IpNet>, anyhow::Error> {
             entries
@@ -10792,15 +10803,58 @@ pub fn resolve_lan_acl(raw: &raw::RawConfig) -> Result<meow_common::LanAcl, anyh
                 .map(|(i, s)| parse_lan_cidr(s).map_err(|e| anyhow::anyhow!("{key}[{i}]: {e}")))
                 .collect()
         };
-    let allowed = match raw.lan_allowed_ips.as_deref() {
+    let allowed = match allowed_raw {
         None => vec![
             "0.0.0.0/0".parse().expect("static CIDR"),
             "::/0".parse().expect("static CIDR"),
         ],
-        Some(list) => parse_list("lan-allowed-ips", Some(list))?,
+        Some(list) => parse_list(allow_key, Some(list))?,
     };
-    let denied = parse_list("lan-disallowed-ips", raw.lan_disallowed_ips.as_deref())?;
+    let denied = parse_list(deny_key, disallowed_raw)?;
     Ok(meow_common::LanAcl::new(allowed, denied))
+}
+
+fn resolve_listener_client_acl(
+    raw_l: &raw::RawListener,
+) -> Result<Option<Arc<meow_common::LanAcl>>, anyhow::Error> {
+    if raw_l.client_allowed_ips.is_none() && raw_l.client_disallowed_ips.is_none() {
+        return Ok(None);
+    }
+    if raw_l.listener_type.eq_ignore_ascii_case("tun") {
+        let key = if raw_l.client_allowed_ips.is_some() {
+            "client-allowed-ips"
+        } else {
+            "client-disallowed-ips"
+        };
+        anyhow::bail!(
+            "listeners[{}].{key} is supported only on socket listeners \
+             (mixed, http, socks5, tproxy, redir, shadowsocks, anytls, vless, wireguard), \
+             not on L3 virtual-interface listener '{}'",
+            raw_l.name,
+            raw_l.listener_type
+        );
+    }
+    let allow_key = format!("listeners[{}].client-allowed-ips", raw_l.name);
+    let deny_key = format!("listeners[{}].client-disallowed-ips", raw_l.name);
+    let acl = parse_cidr_acl_pair(
+        &allow_key,
+        raw_l.client_allowed_ips.as_deref(),
+        &deny_key,
+        raw_l.client_disallowed_ips.as_deref(),
+    )?;
+    Ok(Some(Arc::new(acl)))
+}
+
+pub fn resolve_lan_acl(raw: &raw::RawConfig) -> Result<meow_common::LanAcl, anyhow::Error> {
+    for l in raw.listeners.iter().flatten() {
+        check_listener_acl_placement(l)?;
+    }
+    parse_cidr_acl_pair(
+        "lan-allowed-ips",
+        raw.lan_allowed_ips.as_deref(),
+        "lan-disallowed-ips",
+        raw.lan_disallowed_ips.as_deref(),
+    )
 }
 
 /// Resolve `tcp-idle-timeout` into the whole-connection relay idle bound,
@@ -10849,6 +10903,7 @@ fn build_named_listeners(
                    max_connections: usize,
                    route_override: Option<meow_common::InboundRouteOverride>,
                    routing_mark: Option<u32>,
+                   client_acl: Option<Arc<meow_common::LanAcl>>,
                    extra_ports: &[u16]|
      -> Result<(), anyhow::Error> {
         validate_connection_limit(max_connections)
@@ -10881,6 +10936,7 @@ fn build_named_listeners(
             max_connections,
             route_override,
             routing_mark,
+            client_acl,
         });
         Ok(())
     };
@@ -10898,6 +10954,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -10910,6 +10967,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -10920,6 +10978,7 @@ fn build_named_listeners(
             port,
             default_bind,
             global_max_conns,
+            None,
             None,
             None,
             &[],
@@ -10962,6 +11021,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -10985,6 +11045,7 @@ fn build_named_listeners(
             global_max_conns,
             None,
             None,
+            None,
             &[],
         )?;
     }
@@ -10999,6 +11060,7 @@ fn build_named_listeners(
         // silently-dead access guard — hard error before `warn_extra`
         // can mislabel them unrecognized.
         check_listener_acl_placement(raw_l)?;
+        let client_acl = resolve_listener_client_acl(raw_l)?;
         // `type: tun` — a named TUN device, not a socket listener: it owns
         // no port/listen and stays out of the socket-port registry, but it
         // does share the name-uniqueness check (upstream `parseListeners`
@@ -11085,9 +11147,10 @@ fn build_named_listeners(
                     );
                 }
             }
-            let route_override = meow_common::InboundRouteOverride::new(
+            let route_override = meow_common::InboundRouteOverride::with_policy(
                 raw_l.proxy.as_deref(),
                 raw_l.rule.as_deref(),
+                raw_l.disallow_private.unwrap_or(false),
             );
             let tun = parse_named_tun_config(raw_l, global_max_conns, raw.fake_ip_range())?;
             check_fake_ip_exclusions(
@@ -11106,6 +11169,7 @@ fn build_named_listeners(
                 raw_l.max_connections.unwrap_or(global_max_conns),
                 route_override,
                 None,
+                client_acl,
                 &[],
             )?;
             continue;
@@ -11368,8 +11432,11 @@ fn build_named_listeners(
                 );
             }
         }
-        let route_override =
-            meow_common::InboundRouteOverride::new(raw_l.proxy.as_deref(), raw_l.rule.as_deref());
+        let route_override = meow_common::InboundRouteOverride::with_policy(
+            raw_l.proxy.as_deref(),
+            raw_l.rule.as_deref(),
+            raw_l.disallow_private.unwrap_or(false),
+        );
         // `listeners[].routing-mark` marks the LISTENER socket at bind
         // (ingress SO_MARK, upstream `InboundOption.RoutingMark`) —
         // Linux-only; the top-level `routing-mark` outbound key is a
@@ -11426,6 +11493,7 @@ fn build_named_listeners(
             max_connections,
             route_override,
             routing_mark,
+            client_acl,
             &extra_ports,
         )?;
     }
@@ -11577,12 +11645,14 @@ async fn build_config_inner(
     };
 
     let allow_inbound_loopback = effective_allow_inbound_loopback(raw.allow_inbound_loopback);
+    let disallow_inbound_private = effective_disallow_inbound_private(raw.disallow_inbound_private);
     let general = GeneralConfig {
         mode,
         log_level,
         ipv6: effective_ipv6(raw.ipv6),
         allow_lan: raw.allow_lan.unwrap_or(false),
         allow_inbound_loopback,
+        disallow_inbound_private,
         bind_address,
         connection_notes: raw.connection_notes.unwrap_or(false),
         logbook: raw::RawLogbook::enabled(raw.logbook.as_ref()),
@@ -11603,7 +11673,8 @@ async fn build_config_inner(
     // slot into it. `Config::provider_dns_cell` retains it like
     // `provider_dialer_registry`.
     let provider_dns_cell = meow_dns::new_dns_outbound_cell();
-    let direct_loopback_cell = Arc::new(std::sync::atomic::AtomicBool::new(allow_inbound_loopback));
+    let direct_policy =
+        meow_common::DirectPolicyCell::new(allow_inbound_loopback, disallow_inbound_private);
 
     // Load proxy providers (async: may HTTP-fetch provider files). The build
     // passes below leave out the same ones again; this load's are kept.
@@ -11621,7 +11692,7 @@ async fn build_config_inner(
                 raw.global_client_fingerprint.as_deref(),
                 provider_fetch_deadline(),
                 Some(&provider_dns_cell),
-                Some(&direct_loopback_cell),
+                Some(&direct_policy),
                 &mut dropped_providers,
             )
             .await?
@@ -11757,7 +11828,7 @@ async fn build_config_inner(
         dialer_registry.clone(),
         provider_dialer_registry.clone(),
         Arc::clone(&provider_dns_cell),
-        Arc::clone(&direct_loopback_cell),
+        direct_policy.clone(),
     )
     .await?;
     dropped_providers.take_rule(&mut res.dropped_providers);
@@ -11908,7 +11979,7 @@ async fn build_config_inner(
         proxy_providers,
         provider_dialer_registry,
         provider_dns_cell,
-        direct_loopback_cell,
+        direct_policy,
         rules,
         local_application_rules,
         sub_rules,

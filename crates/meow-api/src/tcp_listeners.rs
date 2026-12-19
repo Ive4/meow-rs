@@ -101,6 +101,7 @@ impl TcpListeners {
             .with_sniffer(Arc::clone(&self.sniffer))
             .with_auth(Arc::clone(&self.auth))
             .with_lan_acl_slot(Arc::clone(&self.lan_acl_slot))
+            .with_client_acl(config.client_acl.clone())
             .with_max_connections(config.max_connections)
             .with_tcp_keepalive(self.keepalive)
             .with_route_override(config.route_override.clone())

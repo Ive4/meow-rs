@@ -1386,7 +1386,7 @@ async fn run(
     // reach the map's DIRECT adapters built from this slot (issue #514).
     let tunnel = Tunnel::new_with_policy(
         Arc::clone(&config.dns.resolver_slot),
-        Arc::clone(&config.direct_loopback_cell),
+        config.direct_policy.clone(),
     );
     tunnel.set_http_actions(Arc::clone(&config.http_actions));
     // The config-scoped `profile.store-selected` persistence owner — every
@@ -1742,7 +1742,8 @@ async fn run(
                         .with_udp(*udp, std::time::Duration::from_secs(*udp_timeout))
                         .with_tcp_keepalive(config.listeners.tcp_keepalive)
                         .with_transparent(*transparent)
-                        .with_route_override(nl.route_override.clone());
+                        .with_route_override(nl.route_override.clone())
+                        .with_client_acl(nl.client_acl.clone());
                     // Firewall rules and the UDP TPROXY socket are fallible
                     // setup — run them eagerly so a failure can't drop the
                     // bound TCP socket inside a detached task (issue #641).
@@ -1807,6 +1808,7 @@ async fn run(
                             .with_max_connections(nl.max_connections)
                             .with_tcp_keepalive(config.listeners.tcp_keepalive)
                             .with_route_override(nl.route_override.clone())
+                            .with_client_acl(nl.client_acl.clone())
                             // The UDP relay socket binds inside the
                             // listener — the TCP listen socket's mark
                             // can't reach it.
@@ -1884,7 +1886,8 @@ async fn run(
                     let listener = WireGuardListener::new(tunnel.clone(), spec, nl.name.clone())
                         .with_max_connections(nl.max_connections)
                         .with_sniffer(Arc::clone(&sniffer_runtime))
-                        .with_route_override(nl.route_override.clone());
+                        .with_route_override(nl.route_override.clone())
+                        .with_client_acl(nl.client_acl.clone());
                     match listener.spawn(socket) {
                         Ok(guard) => {
                             tokio::spawn(async move {
@@ -1923,7 +1926,8 @@ async fn run(
                         Ok(l) => std::sync::Arc::new(
                             l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                                .with_route_override(nl.route_override.clone()),
+                                .with_route_override(nl.route_override.clone())
+                                .with_client_acl(nl.client_acl.clone()),
                         ),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid anytls config: {e}"));
@@ -2015,7 +2019,8 @@ async fn run(
                         Ok(l) => std::sync::Arc::new(
                             l.with_max_connections(nl.max_connections)
                                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                                .with_route_override(nl.route_override.clone()),
+                                .with_route_override(nl.route_override.clone())
+                                .with_client_acl(nl.client_acl.clone()),
                         ),
                         Err(e) => {
                             listener_failed(&nl.name, &format!("invalid vless config: {e}"));
