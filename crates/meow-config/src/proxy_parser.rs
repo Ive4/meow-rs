@@ -352,6 +352,10 @@ impl ProxyAdapter for WrappedProxy {
         self.adapter.dialer_hop_network(flow)
     }
 
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.adapter.terminal_is_local_resolution(metadata)
+    }
+
     /// Forward the session flush (issue #695) — every parsed leaf sits behind
     /// this wrapper, so the default no-op here would hide all their pools.
     fn reset_sessions(&self) {
@@ -576,6 +580,10 @@ impl ProxyAdapter for ChainedProxy {
 
     fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
         self.inner.dialer_hop_network(flow)
+    }
+
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.inner.terminal_is_local_resolution(metadata)
     }
 
     /// Forward the session flush (issue #695) — a marker that hid it would
@@ -1605,7 +1613,7 @@ fn parse_proxy_adapter(
         // "WireGuard" (docs/wireguard.md field table).
         #[cfg(feature = "wireguard")]
         "wireguard" | "WireGuard" => {
-            let adapter = parse_wireguard(name, config)?;
+            let adapter = parse_wireguard_with_destination(name, config, dns_cell)?;
             // A `dialer-proxy` chain carries the WG endpoint's UDP
             // transport through the front hop's UDP association (issue
             // #899). Any proxy dialer is accepted here — no
@@ -5607,4 +5615,4 @@ use hysteria2::parse_hysteria2;
 #[cfg(feature = "masque")]
 use masque::parse_masque_with_destination;
 #[cfg(feature = "wireguard")]
-use wireguard::parse_wireguard;
+use wireguard::parse_wireguard_with_destination;
