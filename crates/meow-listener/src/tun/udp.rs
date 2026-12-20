@@ -801,7 +801,7 @@ async fn relay_flow(
     let inner = tunnel.inner();
     let routing = inner.routing_view().with_managed_process(managed_process);
     if sniffer.is_some() {
-        crate::sniffer::prefill_host(&routing.resolver, &mut metadata);
+        tunnel.inner().prefill_inbound_host(&mut metadata);
     }
     if let Some(rt) = sniffer.as_deref().filter(|rt| rt.wants_quic(&metadata)) {
         let deadline = Instant::now() + rt.timeout();

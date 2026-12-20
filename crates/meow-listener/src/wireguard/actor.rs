@@ -1905,15 +1905,12 @@ impl WgActor {
             };
             meow_common::InboundRouteOverride::apply_owned_arc(route_override, &mut metadata);
             let mut prefix = prefix;
-            if sniffer.is_some() {
-                crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);
-            }
-            if let Some(rt) = sniffer
-                .as_deref()
-                .filter(|rt| !rt.mark_address_exclusion(&mut metadata))
-            {
-                rt.sniff_stream(&mut stream, &mut prefix, &mut metadata)
-                    .await;
+            if let Some(rt) = &sniffer {
+                inner.prefill_inbound_host(&mut metadata);
+                if !rt.mark_address_exclusion(&mut metadata) {
+                    rt.sniff_stream(&mut stream, &mut prefix, &mut metadata)
+                        .await;
+                }
             }
             // Box as `dyn ProxyConn` so the tunnel's inbound
             // `WriteBytesView` probe (an `Any` downcast) finds the
