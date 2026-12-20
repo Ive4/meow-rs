@@ -51,6 +51,7 @@ pub struct LoadBalanceGroup {
     /// eligibility is `alive_for_url(test_url)`, and the sweep/API read it
     /// via `Proxy::test_url`.
     test_url: String,
+    chain_url: Option<String>,
     expected_status: String,
     interval_secs: u64,
     timeout_ms: u64,
@@ -86,6 +87,7 @@ impl LoadBalanceGroup {
             strategy,
             counter: AtomicUsize::new(0),
             test_url: "https://www.gstatic.com/generate_204".to_string(),
+            chain_url: None,
             expected_status: String::new(),
             interval_secs: 300,
             timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
@@ -171,6 +173,12 @@ impl LoadBalanceGroup {
     #[must_use]
     pub fn with_test_url(mut self, test_url: String) -> Self {
         self.test_url = test_url;
+        self
+    }
+
+    #[must_use]
+    pub fn with_chain_url(mut self, chain_url: Option<String>) -> Self {
+        self.chain_url = chain_url;
         self
     }
 
@@ -1078,6 +1086,10 @@ impl Proxy for LoadBalanceGroup {
 
     fn test_url(&self) -> Option<&str> {
         Some(&self.test_url)
+    }
+
+    fn chain_url(&self) -> Option<&str> {
+        self.chain_url.as_deref()
     }
 
     fn expected_status(&self) -> Option<&str> {

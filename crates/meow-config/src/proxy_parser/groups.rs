@@ -393,6 +393,7 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_chain_url(config.chain_url.clone())
                 .with_display(group_display(config))
                 .with_resilience(resilience)
                 .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
@@ -412,12 +413,14 @@ fn parse_proxy_group_inner(
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
+                .with_chain_url(config.chain_url.clone())
                 .with_display(group_display(config))
                 .with_resilience(resilience)
                 .with_quality_policy(meow_proxy::QualityPolicy::for_strategy(strategy));
             Ok(Arc::new(group))
         }
         "auto" => {
+            validate_group_chain_url(config)?;
             let strategy = resolve_group_switch_strategy(config, default_strategy)?;
             let mut options = meow_proxy::AutoGroupOptions::for_strategy(strategy);
             if let Some(tolerance) = config.tolerance {
@@ -446,6 +449,7 @@ fn parse_proxy_group_inner(
                         config.expected_status.clone().unwrap_or_default(),
                         selector_store.cloned(),
                     )
+                    .with_chain_url(config.chain_url.clone())
                     .with_display(group_display(config));
             Ok(Arc::new(group))
         }
@@ -464,6 +468,7 @@ fn parse_proxy_group_inner(
                     .clone()
                     .unwrap_or_else(|| meow_common::DEFAULT_HEALTH_CHECK_URL.to_string()),
             )
+            .with_chain_url(config.chain_url.clone())
             .with_provider_watches(provider_watches)
             .with_display(group_display(config));
             if let Some(raw_policy) = &config.health_policy {
