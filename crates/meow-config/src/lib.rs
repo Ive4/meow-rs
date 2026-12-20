@@ -10653,7 +10653,16 @@ fn declared_group_would_land(
         return false;
     }
     match g.group_type.as_str() {
-        "load-balance" => proxy_parser::parse_lb_strategy(g.strategy.as_deref()).is_ok(),
+        "url-test" | "fallback" => g
+            .chain_url
+            .as_deref()
+            .is_none_or(meow_proxy::health::is_valid_probe_url),
+        "load-balance" => {
+            g.chain_url
+                .as_deref()
+                .is_none_or(meow_proxy::health::is_valid_probe_url)
+                && proxy_parser::parse_lb_strategy(g.strategy.as_deref()).is_ok()
+        }
         // `proxies` is the only member source a relay parses — it
         // hard-errors below 2 members.
         "relay" => members >= 2,
@@ -12013,7 +12022,7 @@ pub fn extract_health_check_specs(
     raw_groups: &[raw::RawProxyGroup],
     default_timeout: u64,
 ) -> Vec<meow_common::HealthCheckSpec> {
-    const DEFAULT_URL: &str = "https://www.gstatic.com/generate_204";
+    const DEFAULT_URL: &str = meow_common::DEFAULT_HEALTH_CHECK_URL;
     const DEFAULT_INTERVAL_SECS: u64 = 300;
     // First pass: resolve duplicate names against every declaration
     // (last declaration wins on the name regardless of type).
@@ -12042,6 +12051,7 @@ pub fn extract_health_check_specs(
             Some(meow_common::HealthCheckSpec {
                 group_name: g.name.clone(),
                 url: g.url.as_deref().unwrap_or(DEFAULT_URL).to_string(),
+                chain_url: g.chain_url.clone(),
                 interval_secs,
                 timeout_ms: g
                     .timeout
