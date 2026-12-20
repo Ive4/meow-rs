@@ -3191,6 +3191,7 @@ pub fn rebuild_from_raw_validate_with_reuse(
         provider_dialer_registry,
         provider_dns_cell,
         None,
+        None,
         false,
         None,
         reusable_rule_providers,
@@ -5406,8 +5407,20 @@ impl CandidateProviderRoutes {
                 Ok((name.to_owned(), Arc::new(provider)))
             })
             .collect::<anyhow::Result<_>>()?;
-        let BuiltProxyLayer { proxies, .. } =
-            build_proxy_layer(raw, None, &providers, None, &registry, &dns_cell, true)?;
+        let throwaway_policy = meow_common::DirectPolicyCell::new(
+            effective_allow_inbound_loopback(raw.allow_inbound_loopback),
+            effective_disallow_inbound_private(raw.disallow_inbound_private),
+        );
+        let BuiltProxyLayer { proxies, .. } = build_proxy_layer(
+            raw,
+            None,
+            &providers,
+            None,
+            &registry,
+            &dns_cell,
+            &throwaway_policy,
+            true,
+        )?;
         registry.publish(Arc::new(proxies.clone()));
         Ok(Self {
             registry,

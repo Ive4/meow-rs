@@ -1011,6 +1011,7 @@ mod wildcard_and_auto_tests {
             group_type: group_type.to_string(),
             proxies: Some(proxies.into_iter().map(String::from).collect()),
             url: None,
+            chain_url: None,
             interval: None,
             timeout: None,
             tolerance: None,

@@ -4682,7 +4682,10 @@ fn automatic_groups_validate_chain_url_and_extract_specs() {
         };
         parse_proxy_group(&valid, &direct_reject(), &[], &Default::default())
             .expect("valid chain-url must parse");
-        let specs = crate::extract_health_check_specs(std::slice::from_ref(&valid));
+        let specs = crate::extract_health_check_specs(
+            std::slice::from_ref(&valid),
+            meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS,
+        );
         assert_eq!(specs.len(), 1);
         assert_eq!(
             specs[0].chain_url.as_deref(),

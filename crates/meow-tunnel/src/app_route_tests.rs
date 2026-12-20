@@ -282,6 +282,7 @@ async fn app_route_probe_results_are_isolated_and_timeout_threshold_matches_lega
     let spec = |route: &AppRouteGroup, url: &str| meow_common::HealthCheckSpec {
         group_name: route.name().into(),
         url: url.into(),
+        chain_url: None,
         interval_secs: 1,
         timeout_ms: 50,
         lazy: false,
@@ -526,6 +527,7 @@ rules: ['MATCH,application']
     let spec = meow_common::HealthCheckSpec {
         group_name: "application".into(),
         url: "http://127.0.0.1/204".into(),
+        chain_url: None,
         interval_secs: 1,
         timeout_ms: 250,
         lazy: false,

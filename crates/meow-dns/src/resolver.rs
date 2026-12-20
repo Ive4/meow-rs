@@ -1280,6 +1280,7 @@ impl Resolver {
             policy: None,
             response_rules: Vec::new(),
             fallback_filter: None,
+            geoip_mmdb_stamp: None,
             fakeip_v4: None,
             fakeip_v6: None,
             fakeip_skipper: None,

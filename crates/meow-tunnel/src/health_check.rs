@@ -427,7 +427,7 @@ async fn probe_chain_targets(
             &owner,
             probe_url,
             probe_expected,
-            PROBE_TIMEOUT,
+            Duration::from_millis(spec.timeout_ms),
             hold,
         )
         .await;
@@ -960,6 +960,7 @@ mod tests {
             HealthCheckSpec {
                 group_name: "app".into(),
                 url: "http://probe.test/204".into(),
+                chain_url: None,
                 interval_secs: 1,
                 timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
                 lazy: false,
@@ -1009,6 +1010,7 @@ mod tests {
             HealthCheckSpec {
                 group_name: "app".into(),
                 url: "http://probe.test/204".into(),
+                chain_url: None,
                 interval_secs: 1,
                 timeout_ms: 100,
                 lazy: true,
@@ -1070,6 +1072,7 @@ mod tests {
             HealthCheckSpec {
                 group_name: "app".into(),
                 url: "http://probe.test/204".into(),
+                chain_url: None,
                 interval_secs: 1,
                 timeout_ms: 100,
                 lazy: true,
@@ -1365,6 +1368,7 @@ mod tests {
         let spec = HealthCheckSpec {
             group_name: "policy-lb".into(),
             url: "http://probe.test/204".into(),
+            chain_url: None,
             interval_secs: 30,
             timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
             lazy: true,
@@ -1716,6 +1720,7 @@ mod tests {
             url: "http://203.0.113.10:18999/".into(),
             chain_url: None,
             interval_secs: 60,
+            timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
             lazy: false,
         };
         let auto_task = tokio::spawn(run_health_check_loop(
@@ -1747,6 +1752,7 @@ mod tests {
             url: "http://203.0.113.10:18999/".into(),
             chain_url: Some("http://probe.example/generate_204".into()),
             interval_secs: 60,
+            timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
             lazy: false,
         };
         let chain_task = tokio::spawn(run_health_check_loop(
