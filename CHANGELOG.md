@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Target and outbound/picked-member context in TProxy, plain-HTTP, and UDP dial-error warnings:** Unified the remaining `WARN`-level outbound dial-error logs across `handle_tproxy_flow` (`TProxy <dst> dial error using <outbound / group → member>: <err>`), plain-HTTP `handle_http` (`HTTP <dst> dial error using <outbound / group → member>: <err>`, using post-pipeline `metadata.remote_address()`), and `handle_udp` (`UDP dial error for <src> -> <dst> using <outbound / group → member>: <err>`) via `watch_dial_pick` and `meow_tunnel::DialVia`, matching `route_inbound_tcp` under `log-level: warn` (#1224).
+
 ### Added
 
 - **AnyTLS outbound session-pool configuration, upstream-aligned defaults, and lazy idle reaper:** `type: anytls` outbounds now parse, validate, and honor `idle-session-check-interval` (default `30`s, `0` → `30`s), `idle-session-timeout` (default `30`s, `0` → `30`s), `min-idle-session` (default `0`), and `disable-reuse` (default `false`); `SessionPoolConfig::default()` now matches upstream `anytls-go` / mihomo (`idle_timeout = 30s`, `min_idle_sessions = 0`, preventing 60-second `url-test` delay sawtooth oscillation and permanent idle socket retention); the pool cleanup timer now spawns lazily only while sessions sit in `idle` (eliminating per-node background timer tasks on standby provider nodes and `disable-reuse: true` outbounds, and removing the Tokio reactor requirement during adapter construction); and client heartbeat liveness deadlines are decoupled from `idle_timeout` so `idle-session-timeout <= idle-session-check-interval` never falsely closes active streams (#1217).
