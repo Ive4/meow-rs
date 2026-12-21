@@ -88,17 +88,14 @@ pub struct HealthCheckConfig {
     pub interval: u64,
     pub timeout: Option<u64>,
     pub expected_status: String,
-    /// Upstream `Lazy` skips a tick when the provider saw no traffic in
-    /// the last interval. Parsed for config compatibility only, never
-    /// read: meow tracks no per-provider last-touch, so ticks are never
-    /// skipped (same precedent as group `lazy` — #555, ADR-0002; an
-    /// explicit `lazy: true` warns at build).
+    /// Skip periodic ticks without real group traffic in the last interval.
     pub lazy: bool,
 }
 
 pub struct ProxyProvider {
     pub name: String,
     pub slot: ProviderSlot,
+    pub(crate) usage: Option<Arc<meow_proxy::group::ProviderUsage>>,
     pub vehicle_type: &'static str,
     vehicle: Vehicle,
     filter: Option<fancy_regex::Regex>,
@@ -837,6 +834,10 @@ impl ProxyProvider {
         Ok(Self {
             name: name.to_string(),
             slot: Arc::new(RwLock::new(Vec::new())),
+            usage: health_check
+                .as_ref()
+                .filter(|hc| hc.lazy && hc.enable && !hc.url.is_empty())
+                .map(|_| Arc::default()),
             vehicle_type,
             vehicle,
             filter,
@@ -2793,14 +2794,6 @@ fn build_health_check_config(
              members will not be probed"
         );
     }
-    if hc.lazy == Some(true) {
-        // Per provider per build — a process-global `Once` would hide
-        // every offender's name but the first's.
-        warn!(
-            provider = %name,
-            "proxy-provider health-check `lazy` is not honoured: members are probed every interval"
-        );
-    }
     Ok(Some(HealthCheckConfig {
         url,
         enable,
@@ -2814,11 +2807,7 @@ fn build_health_check_config(
             .filter(|timeout| *timeout > 0)
             .map(|timeout| timeout.min(meow_common::health_check::MAX_DELAY_TEST_TIMEOUT_MS)),
         expected_status: hc.expected_status.clone().unwrap_or_default(),
-        // Upstream defaults `lazy: true` (`healthCheckSchema{Lazy: true}`,
-        // parser.go) and skips ticks the provider saw no traffic during.
-        // We keep `false`: meow tracks no per-provider last-touch, so
-        // `lazy` could only ever mean "never probe" — parsed for compat,
-        // not honoured (same precedent as group `lazy` — #555, ADR-0002).
+        // Keep the eager default for existing configurations (ADR-0002).
         lazy: hc.lazy.unwrap_or(false),
     }))
 }

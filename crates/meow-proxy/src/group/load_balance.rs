@@ -455,6 +455,12 @@ impl LoadBalanceGroup {
         }
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_provider_usage(mut self, providers: Vec<Arc<super::ProviderUsage>>) -> Self {
+        self.usage.providers = providers;
+        self
+    }
     /// Select a proxy from the alive set for a TCP connection.
     ///
     /// Returns `None` if no alive proxy exists.

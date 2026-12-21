@@ -199,6 +199,13 @@ impl AutoGroup {
         self
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_provider_usage(mut self, providers: Vec<Arc<super::ProviderUsage>>) -> Self {
+        self.usage.providers = providers;
+        self
+    }
+
     #[must_use]
     pub fn with_display(mut self, display: GroupDisplay) -> Self {
         self.display = display;
