@@ -82,6 +82,28 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
+/// Runtime TUN geometry attached to an [`OutboundIfaceGuard`] so Windows
+/// per-socket `IP_UNICAST_IF` / `IPV6_UNICAST_IF` binding can let traffic
+/// routed over non-TUN interfaces (such as Tailscale) use that interface
+/// without looping back into the TUN device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboundBypassContext {
+    /// OS interface index of the active TUN device once created.
+    /// `None` during pre-install before TUN routes exist.
+    pub tun_if_index: Option<u32>,
+    /// Active TUN device IPv4 subnet.
+    pub tun_v4: Option<ipnet::Ipv4Net>,
+    /// Active TUN device IPv6 subnet.
+    pub tun_v6: Option<ipnet::Ipv6Net>,
+    /// Active fake-IP IPv4 pool.
+    pub fake_ip_v4: Option<ipnet::IpNet>,
+    /// Active fake-IP IPv6 pool.
+    pub fake_ip_v6: Option<ipnet::IpNet>,
+    /// Excluded destination CIDRs allowed to remain unbound while
+    /// `tun_if_index` is not yet known (pre-install phase).
+    pub excluded_cidrs: Vec<ipnet::IpNet>,
+}
+
 /// One live owner of the binding.
 struct Owner {
     id: u64,
@@ -93,6 +115,12 @@ struct Owner {
         allow(dead_code, reason = "read only by the linux/macos/windows bind paths")
     )]
     index: u32,
+    /// Optional TUN bypass geometry used by Windows smart per-socket binding.
+    #[cfg_attr(
+        not(any(target_os = "windows", test)),
+        allow(dead_code, reason = "read only by the Windows smart-binding path")
+    )]
+    bypass: Option<Arc<OutboundBypassContext>>,
     /// Its configuration runs ([`OutboundIfaceGuard::commit`]).
     committed: bool,
 }
@@ -147,6 +175,16 @@ impl OutboundIfaceGuard {
             owner.committed = true;
         }
         settle(owners);
+    }
+
+    /// Attach runtime TUN bypass geometry to this owner so Windows
+    /// per-socket binding can steer excluded or non-TUN routes onto their
+    /// owning interface instead of forcing everything onto the physical default.
+    pub fn set_bypass_context(&self, ctx: OutboundBypassContext) {
+        let mut owners = OWNERS.write();
+        if let Some(owner) = owners.iter_mut().find(|o| o.id == self.id) {
+            owner.bypass = Some(Arc::new(ctx));
+        }
     }
 }
 
@@ -254,26 +292,92 @@ fn interface_index(name: &str) -> io::Result<Option<u32>> {
     ))
 }
 
-/// The IPv4 metric of interface `index`. Windows ranks competing default
-/// routes by route metric **plus** this, so default-interface detection
-/// needs both.
+/// IPv4 interface metric and default-route suitability queried from Windows IP
+/// Helper (`GetIpInterfaceEntry` + `GetIfEntry2`).
 #[cfg(target_os = "windows")]
-pub fn interface_metric_v4(index: u32) -> Option<u32> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterfaceV4Status {
+    pub metric: u32,
+    pub eligible: bool,
+}
+
+/// Query the IPv4 interface metric and whether interface `index` is suitable
+/// as an auto-detected physical IPv4 default interface on Windows.
+#[cfg(target_os = "windows")]
+pub fn interface_v4_status(index: u32) -> Option<InterfaceV4Status> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+        GetIfEntry2, GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IF_ROW2,
+        MIB_IPINTERFACE_ROW,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     // SAFETY: the row is plain data; `InitializeIpInterfaceEntry` then sets
     // every field to its documented default.
-    let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
-    // SAFETY: `row` is a valid, exclusively borrowed row for both calls.
-    unsafe {
-        InitializeIpInterfaceEntry(&raw mut row);
-        row.Family = AF_INET;
-        row.InterfaceIndex = index;
-        (GetIpInterfaceEntry(&raw mut row) == 0).then_some(row.Metric)
+    let mut ip_row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    // SAFETY: `ip_row` is a valid, exclusively borrowed row for both calls.
+    let ip_ok = unsafe {
+        InitializeIpInterfaceEntry(&raw mut ip_row);
+        ip_row.Family = AF_INET;
+        ip_row.InterfaceIndex = index;
+        GetIpInterfaceEntry(&raw mut ip_row) == 0
+    };
+    if !ip_ok {
+        return None;
     }
+
+    // SAFETY: `MIB_IF_ROW2` is plain data; all-zero is valid and selects the
+    // lookup by `InterfaceIndex` when `InterfaceLuid` is zeroed.
+    let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    if_row.InterfaceIndex = index;
+    // SAFETY: `if_row` is a valid, exclusively borrowed row with
+    // `InterfaceIndex` populated for `GetIfEntry2`.
+    let if_ok = unsafe { GetIfEntry2(&raw mut if_row) == 0 };
+    let eligible =
+        if_ok && is_suitable_default_interface(if_row.Type, if_row.OperStatus, ip_row.Connected);
+    Some(InterfaceV4Status {
+        metric: ip_row.Metric,
+        eligible,
+    })
+}
+
+/// Whether a Windows interface is eligible to be auto-detected as the physical
+/// IPv4 default interface. Rejects non-UP, disconnected, loopback (24),
+/// proprietary virtual/TUN (53 — Wintun/Tailscale/WireGuard), and tunnel (131)
+/// interfaces.
+pub fn is_suitable_default_interface(if_type: u32, oper_status: i32, connected: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    const IF_LOOPBACK: u32 =
+        windows_sys::Win32::NetworkManagement::IpHelper::IF_TYPE_SOFTWARE_LOOPBACK;
+    #[cfg(not(target_os = "windows"))]
+    const IF_LOOPBACK: u32 = 24;
+
+    #[cfg(target_os = "windows")]
+    const IF_PROP_VIRTUAL: u32 =
+        windows_sys::Win32::NetworkManagement::IpHelper::IF_TYPE_PROP_VIRTUAL;
+    #[cfg(not(target_os = "windows"))]
+    const IF_PROP_VIRTUAL: u32 = 53;
+
+    #[cfg(target_os = "windows")]
+    const IF_TUNNEL: u32 = windows_sys::Win32::NetworkManagement::IpHelper::IF_TYPE_TUNNEL;
+    #[cfg(not(target_os = "windows"))]
+    const IF_TUNNEL: u32 = 131;
+
+    #[cfg(target_os = "windows")]
+    const OPER_UP: i32 = windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    #[cfg(not(target_os = "windows"))]
+    const OPER_UP: i32 = 1;
+
+    oper_status == OPER_UP
+        && connected
+        && !matches!(if_type, IF_LOOPBACK | IF_PROP_VIRTUAL | IF_TUNNEL)
+}
+
+/// The IPv4 metric of interface `index`. Windows ranks competing default
+/// routes by route metric **plus** this, so default-interface detection
+/// needs both.
+#[cfg(target_os = "windows")]
+pub fn interface_metric_v4(index: u32) -> Option<u32> {
+    interface_v4_status(index).map(|status| status.metric)
 }
 
 /// Register a validated interface as the newest owner.
@@ -285,6 +389,7 @@ fn push_owner(iface: Arc<str>, index: u32) -> OutboundIfaceGuard {
         id,
         iface: Arc::clone(&iface),
         index,
+        bypass: None,
         committed: false,
     });
     drop(owners);
@@ -369,6 +474,106 @@ pub(crate) fn binds_peer(peer: IpAddr) -> bool {
     !peer.to_canonical().is_loopback()
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsBindDecision {
+    /// Leave the socket unbound (loopback, or pre-install excluded CIDR).
+    Unbound,
+    /// Bind the socket to the chosen OS interface index.
+    BindIndex(u32),
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_protected_from_bypass(peer: IpAddr, bypass: &OutboundBypassContext) -> bool {
+    let in_tun_v4 = matches!(
+        (peer, bypass.tun_v4),
+        (IpAddr::V4(ip), Some(net)) if net.contains(&ip)
+    );
+    let in_tun_v6 = matches!(
+        (peer, bypass.tun_v6),
+        (IpAddr::V6(ip), Some(net)) if net.contains(&ip)
+    );
+    let in_fake_v4 = bypass.fake_ip_v4.is_some_and(|net| net.contains(&peer));
+    let in_fake_v6 = bypass.fake_ip_v6.is_some_and(|net| net.contains(&peer));
+    in_tun_v4 || in_tun_v6 || in_fake_v4 || in_fake_v6
+}
+
+/// Pure binding decision for Windows outbound sockets. Loopback stays unbound;
+/// unspecified peers, active TUN subnets, and active fake-IP pools always fail
+/// closed onto `owner_index`; once `tun_if_index` is known, non-TUN best
+/// interfaces are honored and errors/`0`/`tun_if_index` fall back to
+/// `owner_index`; before `tun_if_index` is known, excluded CIDRs stay unbound.
+#[cfg(any(target_os = "windows", test))]
+fn decide_windows_binding(
+    owner_index: u32,
+    peer: IpAddr,
+    bypass: Option<&OutboundBypassContext>,
+    best_interface: impl FnOnce(IpAddr) -> io::Result<u32>,
+) -> WindowsBindDecision {
+    let peer = peer.to_canonical();
+    if peer.is_loopback() {
+        return WindowsBindDecision::Unbound;
+    }
+    let Some(bypass) = bypass else {
+        return WindowsBindDecision::BindIndex(owner_index);
+    };
+    if peer.is_unspecified() || is_protected_from_bypass(peer, bypass) {
+        return WindowsBindDecision::BindIndex(owner_index);
+    }
+    if let Some(tun_if_index) = bypass.tun_if_index {
+        match best_interface(peer) {
+            Ok(best_if) if best_if != 0 && best_if != tun_if_index => {
+                WindowsBindDecision::BindIndex(best_if)
+            }
+            _ => WindowsBindDecision::BindIndex(owner_index),
+        }
+    } else if bypass.excluded_cidrs.iter().any(|net| net.contains(&peer)) {
+        WindowsBindDecision::Unbound
+    } else {
+        WindowsBindDecision::BindIndex(owner_index)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn best_interface_for_peer(peer: IpAddr) -> io::Result<u32> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    let mut best_if = 0u32;
+    let status = match peer.to_canonical() {
+        IpAddr::V4(ip) => {
+            let mut addr = SOCKADDR_IN::default();
+            addr.sin_family = AF_INET;
+            addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+            // SAFETY: `SOCKADDR_IN` is `#[repr(C)]`, more strictly aligned
+            // than `SOCKADDR` (4 vs 2 bytes), starts with `ADDRESS_FAMILY`,
+            // and holds the initialized IPv4 fields `GetBestInterfaceEx` reads
+            // when `sin_family == AF_INET`. Both `addr` and `best_if` live for
+            // the duration of this synchronous call.
+            unsafe { GetBestInterfaceEx((&raw const addr).cast::<SOCKADDR>(), &raw mut best_if) }
+        }
+        IpAddr::V6(ip) => {
+            let mut addr = SOCKADDR_IN6::default();
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr.u.Byte = ip.octets();
+            // SAFETY: `SOCKADDR_IN6` is `#[repr(C)]`, more strictly aligned
+            // than `SOCKADDR` (4 vs 2 bytes), starts with `ADDRESS_FAMILY`,
+            // and holds the initialized IPv6 fields `GetBestInterfaceEx` reads
+            // when `sin6_family == AF_INET6`. Both `addr` and `best_if` live
+            // for the duration of this synchronous call.
+            unsafe { GetBestInterfaceEx((&raw const addr).cast::<SOCKADDR>(), &raw mut best_if) }
+        }
+    };
+    if status == NO_ERROR {
+        Ok(best_if)
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
 #[cfg(all(
     not(target_env = "ohos"),
     any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -381,10 +586,30 @@ pub fn apply_outbound_interface_for_peer(
     domain: socket2::Domain,
     peer: IpAddr,
 ) -> io::Result<()> {
-    if binds_peer(peer) {
-        bind_installed_interface(socket, domain)?;
+    #[cfg(target_os = "windows")]
+    {
+        let Some((name, index, bypass)) = OWNERS.read().last().map(|o| {
+            (
+                Arc::clone(&o.iface),
+                o.index,
+                o.bypass.as_ref().map(Arc::clone),
+            )
+        }) else {
+            return Ok(());
+        };
+        return match decide_windows_binding(index, peer, bypass.as_deref(), best_interface_for_peer)
+        {
+            WindowsBindDecision::Unbound => Ok(()),
+            WindowsBindDecision::BindIndex(target) => bind_socket(socket, domain, &name, target),
+        };
     }
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        if binds_peer(peer) {
+            bind_installed_interface(socket, domain)?;
+        }
+        Ok(())
+    }
 }
 
 /// Bind `socket` — created in `domain` — to the installed interface, if one
@@ -610,8 +835,150 @@ mod pure_tests {
             id: 0,
             iface: Arc::from(iface),
             index: 1,
+            bypass: None,
             committed,
         }
+    }
+
+    #[test]
+    fn windows_default_interface_suitability_filters_virtual_tunnel_loopback_and_down() {
+        assert!(is_suitable_default_interface(6, 1, true)); // Ethernet
+        assert!(is_suitable_default_interface(71, 1, true)); // Wi-Fi
+        assert!(!is_suitable_default_interface(24, 1, true)); // Loopback
+        assert!(!is_suitable_default_interface(53, 1, true)); // Wintun / Tailscale
+        assert!(!is_suitable_default_interface(131, 1, true)); // Tunnel
+        assert!(!is_suitable_default_interface(6, 2, true)); // Down
+        assert!(!is_suitable_default_interface(6, 1, false)); // Disconnected
+    }
+
+    #[test]
+    fn windows_smart_binding_handles_excluded_and_fail_closed_cases() {
+        let physical = 4;
+        let tun = 11;
+        let tailscale = 17;
+        let ctx = OutboundBypassContext {
+            tun_if_index: Some(tun),
+            tun_v4: Some("172.19.0.1/30".parse().unwrap()),
+            tun_v6: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
+            fake_ip_v4: Some("198.18.0.0/16".parse().unwrap()),
+            fake_ip_v6: Some("fdfe:2::/64".parse().unwrap()),
+            excluded_cidrs: vec![
+                "100.64.0.0/10".parse().unwrap(),
+                "fd7a:115c:a1e0::/48".parse().unwrap(),
+            ],
+        };
+
+        // Loopback stays unbound regardless of bypass context.
+        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(
+                decide_windows_binding(physical, ip.parse().unwrap(), Some(&ctx), |_| {
+                    panic!("loopback must not query best interface")
+                }),
+                WindowsBindDecision::Unbound,
+                "{ip}"
+            );
+        }
+
+        // Tailscale IPv4, MagicDNS, mapped IPv4, and IPv6 use best_if.
+        for ip in [
+            "100.64.0.1",
+            "100.100.100.100",
+            "::ffff:100.64.0.1",
+            "fd7a:115c:a1e0::53",
+        ] {
+            assert_eq!(
+                decide_windows_binding(physical, ip.parse().unwrap(), Some(&ctx), |_| Ok(
+                    tailscale
+                )),
+                WindowsBindDecision::BindIndex(tailscale),
+                "{ip}"
+            );
+        }
+
+        // Public address whose best route is the TUN fails closed to physical NIC.
+        assert_eq!(
+            decide_windows_binding(physical, "1.1.1.1".parse().unwrap(), Some(&ctx), |_| Ok(
+                tun
+            )),
+            WindowsBindDecision::BindIndex(physical)
+        );
+        // Zero interface index and lookup errors fail closed to physical NIC.
+        assert_eq!(
+            decide_windows_binding(physical, "100.64.0.1".parse().unwrap(), Some(&ctx), |_| Ok(
+                0
+            )),
+            WindowsBindDecision::BindIndex(physical)
+        );
+        assert_eq!(
+            decide_windows_binding(
+                physical,
+                "100.64.0.1".parse().unwrap(),
+                Some(&ctx),
+                |_| Err(io::Error::from_raw_os_error(1168))
+            ),
+            WindowsBindDecision::BindIndex(physical)
+        );
+
+        // TUN subnets, fake-IP pools (including mapped IPv4), and unspecified peers
+        // never bypass to best_if.
+        for ip in [
+            "172.19.0.1",
+            "172.19.0.2",
+            "fdfe:dcba:9876::2",
+            "198.18.0.5",
+            "::ffff:198.18.0.5",
+            "fdfe:2::42",
+            "0.0.0.0",
+            "::",
+        ] {
+            assert_eq!(
+                decide_windows_binding(physical, ip.parse().unwrap(), Some(&ctx), |_| {
+                    panic!("{ip} must never bypass binding")
+                }),
+                WindowsBindDecision::BindIndex(physical),
+                "{ip}"
+            );
+        }
+
+        // Pre-install (tun_if_index = None): excluded CIDRs stay unbound; others bind physical.
+        let preinstall = OutboundBypassContext {
+            tun_if_index: None,
+            ..ctx
+        };
+        for ip in ["100.64.0.1", "::ffff:100.100.100.100", "fd7a:115c:a1e0::53"] {
+            assert_eq!(
+                decide_windows_binding(physical, ip.parse().unwrap(), Some(&preinstall), |_| {
+                    panic!("pre-install must not query best interface")
+                }),
+                WindowsBindDecision::Unbound,
+                "{ip}"
+            );
+        }
+        assert_eq!(
+            decide_windows_binding(
+                physical,
+                "1.1.1.1".parse().unwrap(),
+                Some(&preinstall),
+                |_| panic!("pre-install must not query best interface")
+            ),
+            WindowsBindDecision::BindIndex(physical)
+        );
+        assert_eq!(
+            decide_windows_binding(
+                physical,
+                "198.18.0.5".parse().unwrap(),
+                Some(&preinstall),
+                |_| panic!("pre-install must not query best interface")
+            ),
+            WindowsBindDecision::BindIndex(physical)
+        );
+        // Without bypass context, non-loopback always binds physical.
+        assert_eq!(
+            decide_windows_binding(physical, "100.64.0.1".parse().unwrap(), None, |_| {
+                panic!("missing context must not query best interface")
+            }),
+            WindowsBindDecision::BindIndex(physical)
+        );
     }
 
     #[test]

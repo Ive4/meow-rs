@@ -23,6 +23,9 @@ use tracing::warn;
 pub(super) struct GuardAddrs {
     /// The resolver address to install.
     pub(super) dns: IpAddr,
+    /// Optional IPv6 resolver address to install alongside `dns` on
+    /// dual-stack Windows TUN adapters.
+    pub(super) v6_dns: Option<IpAddr>,
     /// The fake-IP pool's two reserved hosts. An unclean shutdown leaves
     /// one of them as the active DNS — the gateway before the device took
     /// it by default — and neither may ever be backed up as the user's.
@@ -40,8 +43,16 @@ impl GuardAddrs {
         let dns = if device == gateway { spare } else { gateway };
         Self {
             dns: dns.into(),
+            v6_dns: None,
             own: [gateway.into(), spare.into()],
         }
+    }
+
+    /// Attach an optional IPv6 resolver address (used on dual-stack Windows
+    /// TUN adapters; ignored on macOS/Linux).
+    pub(super) fn with_v6(mut self, v6_dns: Option<IpAddr>) -> Self {
+        self.v6_dns = v6_dns;
+        self
     }
 }
 
@@ -69,8 +80,8 @@ impl DnsGuard {
     pub(super) fn setup(addrs: GuardAddrs, _interface: u32) -> Option<Self> {
         #[cfg(target_os = "windows")]
         {
-            let _ = (addrs.dns, addrs.own);
-            match windows::DnsGuard::setup(_interface, addrs.dns) {
+            let _ = addrs.own;
+            match windows::DnsGuard::setup(_interface, addrs.dns, addrs.v6_dns) {
                 Ok(guard) => Some(Self { _guard: guard }),
                 Err(error) => {
                     warn!("TUN adapter DNS setup failed: {error}");
@@ -121,7 +132,7 @@ impl DnsGuard {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
-            let _ = (addrs.dns, addrs.own);
+            let _ = (addrs.dns, addrs.v6_dns, addrs.own);
             debug!("tun dns-guard: no DNS backend for this platform; skipping");
             None
         }
@@ -158,7 +169,7 @@ impl Drop for DnsGuard {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[path = "windows_dns.rs"]
 mod windows;
 
@@ -859,5 +870,18 @@ mod guard_addrs_tests {
                 [IpAddr::from(gateway), IpAddr::from(ip("28.0.0.2"))]
             );
         }
+    }
+
+    #[test]
+    fn with_v6_sets_optional_ipv6_dns_without_changing_v4_or_own() {
+        let gateway = ip("198.18.0.1");
+        let base = GuardAddrs::new(gateway, gateway);
+        assert_eq!(base.v6_dns, None);
+        let v6: IpAddr = "fdfe:dcba:9876::2".parse().unwrap();
+        let dual = base.with_v6(Some(v6));
+        assert_eq!(dual.dns, base.dns);
+        assert_eq!(dual.own, base.own);
+        assert_eq!(dual.v6_dns, Some(v6));
+        assert_eq!(dual.with_v6(None).v6_dns, None);
     }
 }

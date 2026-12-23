@@ -91,6 +91,13 @@ impl OutboundBinding {
     pub fn commit(&self) {
         self.0.commit();
     }
+
+    /// Attach runtime TUN bypass geometry to this binding so Windows
+    /// per-socket binding can honor excluded and non-TUN interfaces without
+    /// looping back into the TUN device.
+    pub fn set_bypass_context(&self, ctx: meow_common::outbound_iface::OutboundBypassContext) {
+        self.0.set_bypass_context(ctx);
+    }
 }
 
 fn default_interface_error(error: io::Error) -> io::Error {

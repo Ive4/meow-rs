@@ -18,6 +18,7 @@ pub const KERNEL_CAPABILITIES: &[&str] = &[
     "group-member-health",
     "traffic-ledger-v2",
     "local-app-loopback-ingress",
+    "tun-global-route-exclude",
 ];
 
 /// Largest `u64` seconds value a config field may carry into

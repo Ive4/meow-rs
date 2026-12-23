@@ -153,6 +153,9 @@ struct DefaultCandidate {
     /// macOS `RTF_IFSCOPE`: a default that only applies to sockets already
     /// scoped to its interface — every non-primary interface has one.
     scoped: bool,
+    /// Platform suitability filter (Windows rejects down, disconnected,
+    /// loopback, proprietary virtual/Wintun, tunnel, and on-link gateway routes).
+    eligible: bool,
     /// Effective metric, lower wins. Windows: route metric + interface
     /// metric. macOS has no metric; the table order decides.
     metric: u32,
@@ -165,27 +168,38 @@ fn default_candidate(route: &Route) -> DefaultCandidate {
         prefix: route.prefix(),
         if_name: route.if_name().cloned(),
         scoped: route.if_scope(),
+        eligible: true,
         metric: 0,
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_on_link_gateway(gateway: Option<std::net::IpAddr>) -> bool {
+    matches!(gateway, Some(gw) if gw.is_unspecified())
+}
+
 #[cfg(target_os = "windows")]
 fn default_candidate(route: &Route) -> DefaultCandidate {
-    let interface_metric = route
+    let status = route
         .if_index()
-        .and_then(meow_common::outbound_iface::interface_metric_v4)
-        .unwrap_or(0);
+        .and_then(meow_common::outbound_iface::interface_v4_status);
+    let on_link = is_on_link_gateway(route.gateway());
+    let (interface_metric, eligible) = match status {
+        Some(s) => (s.metric, s.eligible && !on_link),
+        None => (0, false),
+    };
     DefaultCandidate {
         destination: route.destination(),
         prefix: route.prefix(),
         if_name: route.if_name().cloned(),
         scoped: false,
+        eligible,
         metric: route.metric().unwrap_or(0).saturating_add(interface_metric),
     }
 }
 
 /// Pure selection behind [`default_interface`] on macOS and Windows: the
-/// interface of the unscoped IPv4 `0.0.0.0/0` route with the lowest
+/// interface of the eligible unscoped IPv4 `0.0.0.0/0` route with the lowest
 /// metric, the first listed winning a tie. Requiring prefix `/0` skips the
 /// TUN's own `0.0.0.0/1` split route, which shares the destination.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -193,7 +207,8 @@ fn pick_default_interface(routes: impl IntoIterator<Item = DefaultCandidate>) ->
     routes
         .into_iter()
         .filter(|r| {
-            r.prefix == 0
+            r.eligible
+                && r.prefix == 0
                 && r.destination == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
                 && !r.scoped
         })
@@ -325,14 +340,56 @@ mod tests {
     }
 
     fn candidate(net: &str, if_name: &str, scoped: bool, metric: u32) -> DefaultCandidate {
+        candidate_with_eligibility(net, if_name, scoped, true, metric)
+    }
+
+    fn candidate_with_eligibility(
+        net: &str,
+        if_name: &str,
+        scoped: bool,
+        eligible: bool,
+        metric: u32,
+    ) -> DefaultCandidate {
         let net: ipnet::IpNet = net.parse().unwrap();
         DefaultCandidate {
             destination: net.addr(),
             prefix: net.prefix_len(),
             if_name: Some(if_name.to_string()),
             scoped,
+            eligible,
             metric,
         }
+    }
+
+    #[test]
+    fn windows_skips_virtual_tunnel_disconnected_and_on_link_defaults() {
+        let wintun_ok = meow_common::outbound_iface::is_suitable_default_interface(53, 1, true);
+        let tunnel_ok = meow_common::outbound_iface::is_suitable_default_interface(131, 1, true);
+        let loopback_ok = meow_common::outbound_iface::is_suitable_default_interface(24, 1, true);
+        let disconnected_ok =
+            meow_common::outbound_iface::is_suitable_default_interface(6, 1, false);
+        let down_ok = meow_common::outbound_iface::is_suitable_default_interface(6, 2, true);
+        let ethernet_ok = meow_common::outbound_iface::is_suitable_default_interface(6, 1, true);
+        let on_link_ok = !super::is_on_link_gateway(Some("0.0.0.0".parse().unwrap()));
+        let real_gw_ok = !super::is_on_link_gateway(Some("192.168.1.1".parse().unwrap()));
+        assert!(real_gw_ok && !super::is_on_link_gateway(None));
+
+        let table = [
+            candidate_with_eligibility("0.0.0.0/0", "Tailscale", false, wintun_ok, 5),
+            candidate_with_eligibility("0.0.0.0/0", "WireGuard Tunnel", false, tunnel_ok, 5),
+            candidate_with_eligibility("0.0.0.0/0", "Loopback", false, loopback_ok, 1),
+            candidate_with_eligibility("0.0.0.0/0", "Ethernet 2", false, disconnected_ok, 10),
+            candidate_with_eligibility("0.0.0.0/0", "Ethernet 3", false, down_ok, 10),
+            candidate_with_eligibility("0.0.0.0/0", "On-Link", false, on_link_ok, 10),
+            candidate_with_eligibility(
+                "0.0.0.0/0",
+                "Ethernet",
+                false,
+                ethernet_ok && real_gw_ok,
+                25,
+            ),
+        ];
+        assert_eq!(pick_default_interface(table).as_deref(), Some("Ethernet"));
     }
 
     /// A macOS table with two uplinks: the primary's default is unscoped,

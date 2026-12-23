@@ -497,7 +497,43 @@ impl TunListener {
                 self.cfg.outbound_interface.as_deref(),
             )?);
         }
+        if let Some(binding) = &self.outbound_binding {
+            let geometry = self
+                .setup_geometry
+                .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
+            binding.set_bypass_context(self.bypass_context(
+                None,
+                self.cfg.inet4_address,
+                self.cfg.inet6_address,
+                &geometry,
+            ));
+        }
         Ok(())
+    }
+
+    fn bypass_context(
+        &self,
+        tun_if_index: Option<u32>,
+        tun_v4: Ipv4Net,
+        tun_v6: Option<Ipv6Net>,
+        geometry: &FakeIpGeometry,
+    ) -> meow_common::outbound_iface::OutboundBypassContext {
+        let mut excluded_cidrs = self.cfg.route_exclude_address.clone();
+        if let Some(ExplicitRoutes::Lists(lists)) = &self.route_plan {
+            for net in &lists.exclude {
+                if !excluded_cidrs.contains(net) {
+                    excluded_cidrs.push(*net);
+                }
+            }
+        }
+        meow_common::outbound_iface::OutboundBypassContext {
+            tun_if_index,
+            tun_v4: Some(tun_v4),
+            tun_v6,
+            fake_ip_v4: geometry.v4_net,
+            fake_ip_v6: geometry.v6_net,
+            excluded_cidrs,
+        }
     }
 
     fn needs_outbound_binding(&self) -> bool {
@@ -622,6 +658,7 @@ impl TunListener {
 
         let cfg = &self.cfg;
         if !cfg.route_exclude_address.is_empty()
+            && self.route_plan.is_none()
             && (!cfg.auto_route
                 || (cfg.route_scope == TunRouteScope::Global && !cfg!(target_os = "linux")))
         {
@@ -846,10 +883,17 @@ impl TunListener {
         // Fail closed — a global default route without working loop
         // avoidance would blackhole the host's connectivity.
         let iface_guard = if self.needs_outbound_binding() {
-            Some(match preinstalled {
+            let binding = match preinstalled {
                 Some(binding) => binding,
                 None => OutboundBinding::install(cfg.outbound_interface.as_deref())?,
-            })
+            };
+            binding.set_bypass_context(self.bypass_context(
+                None,
+                cfg.inet4_address,
+                cfg.inet6_address,
+                &geometry,
+            ));
+            Some(binding)
         } else {
             drop(preinstalled);
             None
@@ -950,14 +994,25 @@ impl TunListener {
             );
         }
         #[cfg(target_os = "windows")]
+        let windows_dns_addrs =
+            (cfg.auto_route && cfg.dns_hijack && self.tcp_dns_hijack).then(|| {
+                let v6_dns = tun_net
+                    .v6
+                    .and_then(|subnet| windows_dns_v6_addr(subnet, subnet.addr()));
+                dns::GuardAddrs::new(used_addr, used_addr).with_v6(v6_dns)
+            });
+        #[cfg(target_os = "windows")]
         let (route_nets, strict_routes) = {
             let mut nets = route_nets;
             let mut strict = strict_routes;
-            if cfg.auto_route && cfg.dns_hijack && self.tcp_dns_hijack {
-                let server = dns::GuardAddrs::new(used_addr, used_addr).dns;
-                if !nets.iter().any(|net| net.contains(&server)) {
-                    nets.push(ipnet::IpNet::new(server, 32).map_err(io::Error::other)?);
-                    strict = true;
+            if let Some(addrs) = windows_dns_addrs {
+                for (server, prefix_len) in std::iter::once((addrs.dns, 32))
+                    .chain(addrs.v6_dns.into_iter().map(|ip| (ip, 128)))
+                {
+                    if !nets.iter().any(|net| net.contains(&server)) {
+                        nets.push(ipnet::IpNet::new(server, prefix_len).map_err(io::Error::other)?);
+                        strict = true;
+                    }
                 }
             }
             (nets, strict)
@@ -1002,15 +1057,24 @@ impl TunListener {
                 }
             }
         };
+        // Routes are now installed: switch Windows smart binding from
+        // pre-install excluded-CIDR bypass to GetBestInterfaceEx(peer) with
+        // fail-closed fallback onto the physical default interface.
+        if let Some(binding) = &device.iface_guard {
+            binding.set_bypass_context(self.bypass_context(
+                Some(if_index),
+                tun_net.v4,
+                tun_net.v6,
+                &geometry,
+            ));
+        }
 
         // Keep the device alive until the DNS guard is restored, even
         // if cancelling startup leaves the blocking setup running.
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
             #[cfg(target_os = "windows")]
-            let addrs = self
-                .tcp_dns_hijack
-                .then(|| dns::GuardAddrs::new(used_addr, used_addr));
+            let addrs = windows_dns_addrs;
             #[cfg(not(target_os = "windows"))]
             let addrs = fake_ip_gateway.map(|gateway| dns::GuardAddrs::new(gateway, used_addr));
             let guard = match addrs {
@@ -2456,9 +2520,43 @@ mod tests {
 #[cfg(test)]
 mod sniff_tests;
 
+/// Pick a Windows TUN IPv6 DNS address inside `subnet` that differs from the
+/// device's own address so queries route into the TUN instead of terminating
+/// locally. Returns `None` for `/128` (no spare host in the subnet).
+#[cfg(any(target_os = "windows", test))]
+fn windows_dns_v6_addr(
+    subnet: Ipv6Net,
+    device_addr: std::net::Ipv6Addr,
+) -> Option<std::net::IpAddr> {
+    let prefix = subnet.prefix_len();
+    if prefix == 128 {
+        return None;
+    }
+    let host_mask = u128::MAX >> u32::from(prefix);
+    let base = u128::from(device_addr) & !host_mask;
+    let host = u128::from(device_addr) & host_mask;
+    let candidate_host = if prefix == 127 {
+        host ^ 1
+    } else {
+        let next = host.wrapping_add(1) & host_mask;
+        if next == 0 {
+            1
+        } else {
+            next
+        }
+    };
+    let candidate = std::net::Ipv6Addr::from(base | candidate_host);
+    (candidate != device_addr).then_some(std::net::IpAddr::V6(candidate))
+}
+
 #[cfg(test)]
 mod route_exclusion_tests {
-    use super::FakeIpGeometry;
+    use super::{
+        windows_dns_v6_addr, FakeIpGeometry, TunListener, TunListenerConfig, TunRouteScope,
+        TunStack,
+    };
+    use meow_common::tun_routes::TunRouteLists;
+    use std::time::Duration;
 
     #[test]
     fn protect_both_pools_before_opening_the_device() {
@@ -2481,5 +2579,82 @@ mod route_exclusion_tests {
         geometry
             .check_exclusions(&["198.19.0.0/16".parse().unwrap()])
             .unwrap();
+    }
+
+    #[test]
+    fn global_route_lists_subtract_exclusions_and_pass_validation() {
+        let exclude: Vec<ipnet::IpNet> = [
+            "100.64.0.0/10".parse().unwrap(),
+            "fd7a:115c:a1e0::/48".parse().unwrap(),
+        ]
+        .to_vec();
+        let listener = TunListener::new(
+            crate::test_rule_tunnel(),
+            TunListenerConfig {
+                device: None,
+                mtu: 1500,
+                inet4_address: "172.19.0.1/30".parse().unwrap(),
+                inet6_address: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
+                auto_route: true,
+                route_exclude_address: exclude.clone(),
+                route_scope: TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: TunStack::Lwip,
+            },
+            "test-global-exclude".into(),
+        )
+        .with_route_lists(TunRouteLists {
+            include: Vec::new(),
+            exclude,
+        });
+
+        assert!(listener.route_plan.is_some());
+        let routes = listener.route_nets(false);
+        assert!(!routes.is_empty());
+        listener.validate_route_plan(&routes).unwrap();
+
+        for excluded_ip in ["100.64.0.1", "100.100.100.100", "fd7a:115c:a1e0::53"] {
+            let ip: std::net::IpAddr = excluded_ip.parse().unwrap();
+            assert!(
+                !routes.iter().any(|net| net.contains(&ip)),
+                "{excluded_ip} must be excluded from {routes:?}"
+            );
+        }
+        for included_ip in ["1.1.1.1", "8.8.8.8", "2001:4860:4860::8888"] {
+            let ip: std::net::IpAddr = included_ip.parse().unwrap();
+            assert!(
+                routes.iter().any(|net| net.contains(&ip)),
+                "{included_ip} must remain routed in {routes:?}"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert!(
+            routes.iter().all(|net| !net.network().is_unspecified()),
+            "macOS global routes must keep V4_NO_ZERO_KEY/V6_NO_ZERO_KEY non-zero-key: {routes:?}"
+        );
+    }
+
+    #[test]
+    fn windows_dns_v6_addr_picks_a_distinct_host_in_subnet() {
+        let subnet = "fdfe:dcba:9876::1/126".parse().unwrap();
+        assert_eq!(
+            windows_dns_v6_addr(subnet, "fdfe:dcba:9876::1".parse().unwrap()),
+            Some("fdfe:dcba:9876::2".parse().unwrap())
+        );
+        assert_eq!(
+            windows_dns_v6_addr(subnet, "fdfe:dcba:9876::3".parse().unwrap()),
+            Some("fdfe:dcba:9876::1".parse().unwrap())
+        );
+        assert_eq!(
+            windows_dns_v6_addr("fd00::1/127".parse().unwrap(), "fd00::1".parse().unwrap()),
+            Some("fd00::".parse().unwrap())
+        );
+        assert_eq!(
+            windows_dns_v6_addr("fd00::1/128".parse().unwrap(), "fd00::1".parse().unwrap()),
+            None
+        );
     }
 }
