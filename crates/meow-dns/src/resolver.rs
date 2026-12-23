@@ -2359,6 +2359,7 @@ impl Resolver {
             required,
             self.ipv6,
             UpstreamRouting::UnproxiedOnly,
+            None,
         )
         .await;
         match collapse_outcome(set, err, required) {
@@ -3423,7 +3424,7 @@ impl Resolver {
             .flatten();
         let synthesize = hosts.is_none();
         let alias = match hosts {
-            Some(HostsLookup::Addresses(ips)) => {
+            Some(HostsLookup::Addresses(ips, _)) => {
                 if let Some(ips) = self.filter_enabled_ips(&ips) {
                     return Some(local_address_message(
                         name,

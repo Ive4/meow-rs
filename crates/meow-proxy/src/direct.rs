@@ -3009,6 +3009,7 @@ mod tests {
                 proven: false,
             }),
             write_serializer: tokio::sync::Mutex::new(()),
+            reply_as: None,
             local_guard: LocalTargetGuard::Active {
                 untrusted_source: true,
                 force_disallow_private: false,

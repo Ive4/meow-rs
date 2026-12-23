@@ -990,4 +990,30 @@ mod tests {
         );
         assert_eq!(fast.dials.load(Ordering::Relaxed), 1);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_group_touches_provider_usage_only_for_user_traffic() {
+        let node = ScriptedProxy::new("node-1", Duration::ZERO, false);
+        let usage = Arc::new(crate::group::ProviderUsage::default());
+        let group = AutoGroup::new("auto", vec![node], AutoGroupOptions::default())
+            .with_provider_usage(vec![Arc::clone(&usage)]);
+        let window = Duration::from_secs(60);
+        assert!(!usage.used_within(window));
+
+        let internal_meta = Metadata {
+            internal: true,
+            ..Metadata::default()
+        };
+        let _ = group.dial_tcp(&internal_meta).await.unwrap();
+        assert!(
+            !usage.used_within(window),
+            "internal probes must not mark a lazy provider active"
+        );
+
+        let _ = group.dial_tcp(&Metadata::default()).await.unwrap();
+        assert!(
+            usage.used_within(window),
+            "user traffic dial must mark a lazy provider active"
+        );
+    }
 }

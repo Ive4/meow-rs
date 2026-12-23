@@ -1776,6 +1776,7 @@ mod tests {
             url: "http://203.0.113.10:18999/".into(),
             chain_url: None,
             interval_secs: 60,
+            timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
             lazy: false,
         };
         let task = tokio::spawn(run_health_check_loop(
@@ -1978,6 +1979,7 @@ mod tests {
                         url: probe_url,
                         chain_url: None,
                         interval_secs: 10,
+                        timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
                         lazy: false,
                     };
                     let mut sup = HealthCheckSupervisor::default();

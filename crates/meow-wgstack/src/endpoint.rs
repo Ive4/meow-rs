@@ -3382,7 +3382,7 @@ mod tests {
     async fn bridged_unconnected_send_error_keeps_bridge_alive() {
         let ep_sock = std_sock();
         let sock = tokio::net::UdpSocket::from_std(ep_sock).expect("tokio socket");
-        let ep = BridgedEndpoint::unconnected(sock);
+        let ep = BridgedEndpoint::unconnected(sock).expect("bridged unconnected endpoint");
         let receiver = std_sock();
         let valid_peer = receiver.local_addr().expect("receiver addr");
 

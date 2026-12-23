@@ -812,7 +812,7 @@ impl TunnelInner {
                 metadata.host
             );
         } else if metadata.host.is_empty()
-            && can_snoop_reverse_cache(dns_enabled, &resolver, metadata.conn_type)
+            && can_snoop_reverse_cache(dns_enabled, resolver, metadata.conn_type)
         {
             if let Some(host) = resolver.reverse_lookup(ip).filter(|h| is_valid_host(h)) {
                 conn_note!(Dns, "{ip} was resolved earlier for {host}; using that name");

@@ -4756,7 +4756,7 @@ fn wrapped_proxy_reports_source_id_via_ledger_source() {
 
 #[test]
 fn automatic_groups_validate_chain_url_and_extract_specs() {
-    for group_type in ["url-test", "fallback", "load-balance"] {
+    for group_type in ["url-test", "fallback", "auto", "load-balance"] {
         let valid = crate::raw::RawProxyGroup {
             name: format!("g-{group_type}"),
             group_type: group_type.to_string(),
