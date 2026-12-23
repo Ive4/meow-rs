@@ -74,6 +74,7 @@ mod direct_udp;
 mod dns;
 #[cfg(test)]
 mod dns_tcp;
+mod eim_nat;
 mod outbound_binding;
 #[cfg(target_os = "linux")]
 mod policy_route;
@@ -240,6 +241,9 @@ pub struct TunListenerConfig {
     pub outbound_interface: Option<String>,
     /// Answer UDP :53 flows with the in-process DNS resolver.
     pub dns_hijack: bool,
+    /// Enable Endpoint-Independent Mapping (full-cone) NAT for plain
+    /// built-in `DIRECT` UDP flows.
+    pub endpoint_independent_nat: bool,
     /// Idle timeout for UDP flows (flow-table eviction).
     pub udp_timeout: Duration,
     /// Cap on concurrent TUN TCP handler tasks. Inherited from the
@@ -1232,7 +1236,7 @@ impl TunListener {
         // share this gauge: each applies only its own table's deltas, so
         // it always reads the sum of the two tables.
         let udp_flows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        tasks.spawn(udp::run_udp(
+        tasks.spawn(udp::run_udp_with_eim(
             self.tunnel.clone(),
             udp_io,
             cfg.dns_hijack,
@@ -1242,9 +1246,11 @@ impl TunListener {
             std::sync::Arc::clone(&udp_flows),
             self.sniffer.clone(),
             self.route_override.clone(),
+            cfg.endpoint_independent_nat,
+            Some(if_index),
         ));
         if let Some(socket) = lwip_udp {
-            tasks.spawn(udp::run_udp(
+            tasks.spawn(udp::run_udp_with_eim(
                 self.tunnel.clone(),
                 udp::UdpIo::Lwip(socket),
                 cfg.dns_hijack,
@@ -1254,6 +1260,8 @@ impl TunListener {
                 std::sync::Arc::clone(&udp_flows),
                 self.sniffer.clone(),
                 self.route_override.clone(),
+                cfg.endpoint_independent_nat,
+                Some(if_index),
             ));
         }
 
@@ -1972,6 +1980,7 @@ mod tests {
                     route_exclude_address: vec![],
                     outbound_interface: Some("no-such-iface-zz9".into()),
                     dns_hijack: false,
+                    endpoint_independent_nat: false,
                     udp_timeout: Duration::from_secs(60),
                     max_connections: 0,
                     stack: TunStack::Lwip,
@@ -2056,6 +2065,7 @@ mod tests {
                 route_scope: super::TunRouteScope::Global,
                 outbound_interface: None,
                 dns_hijack: false,
+                endpoint_independent_nat: false,
                 udp_timeout: Duration::from_secs(60),
                 max_connections: 0,
                 stack: super::TunStack::Lwip,
@@ -2600,6 +2610,7 @@ mod route_exclusion_tests {
                 route_scope: TunRouteScope::Global,
                 outbound_interface: None,
                 dns_hijack: false,
+                endpoint_independent_nat: false,
                 udp_timeout: Duration::from_secs(60),
                 max_connections: 0,
                 stack: TunStack::Lwip,

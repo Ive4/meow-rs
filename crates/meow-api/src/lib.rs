@@ -68,6 +68,7 @@ pub fn tun_config_to_listener_config(
         },
         outbound_interface: tun.outbound_interface.clone(),
         dns_hijack: tun.dns_hijack,
+        endpoint_independent_nat: tun.endpoint_independent_nat,
         udp_timeout: tun.udp_timeout,
         max_connections: tun.max_connections,
         stack: match tun.stack {
@@ -190,30 +191,48 @@ pub enum PreinstallScope {
 /// before/after comparison and the install must not interleave with a
 /// sibling mutation's).
 #[cfg(feature = "listener-tun")]
-pub fn preinstall_global_route_binding(
-    raw: &RawConfig,
-    scope: PreinstallScope,
-) -> PreinstalledBinding {
-    let iface = match scope {
+fn preinstall_selection(raw: &RawConfig, scope: PreinstallScope) -> Option<(Option<String>, bool)> {
+    match scope {
         PreinstallScope::Startup => meow_config::global_route_outbound_interface(raw.tun.as_ref())
-            .or_else(|| meow_config::named_tun_global_route_interface(raw)),
+            .map(|iface| (iface, false))
+            .or_else(|| {
+                meow_config::named_tun_global_route_interface(raw).map(|iface| (iface, true))
+            }),
         PreinstallScope::Mutation {
             named_tun_running: false,
-        } => meow_config::global_route_outbound_interface(raw.tun.as_ref()),
+        } => meow_config::global_route_outbound_interface(raw.tun.as_ref())
+            .map(|iface| (iface, false)),
         // A running named TUN owns its binding until restart.
         PreinstallScope::Mutation {
             named_tun_running: true,
         } => None,
-    };
-    let Some(iface) = iface else {
+    }
+}
+
+#[cfg(feature = "listener-tun")]
+pub fn preinstall_global_route_binding(
+    raw: &RawConfig,
+    scope: PreinstallScope,
+) -> PreinstalledBinding {
+    let Some((iface, named_tun)) = preinstall_selection(raw, scope) else {
         return PreinstalledBinding::default();
     };
     let previous = meow_common::outbound_interface();
     match meow_listener::OutboundBinding::install(iface.as_deref()) {
-        Ok(binding) => PreinstalledBinding {
-            interface_changed: previous.as_deref() != Some(binding.interface()),
-            binding: Some(binding),
-        },
+        Ok(binding) => {
+            let excluded_cidrs = meow_config::preinstall_route_exclude_address(raw, named_tun);
+            if !excluded_cidrs.is_empty() {
+                binding.set_bypass_context(meow_common::outbound_iface::OutboundBypassContext {
+                    tun_if_index: None,
+                    excluded_cidrs,
+                    ..Default::default()
+                });
+            }
+            PreinstalledBinding {
+                interface_changed: previous.as_deref() != Some(binding.interface()),
+                binding: Some(binding),
+            }
+        }
         Err(e) => {
             tracing::debug!(
                 "early outbound-interface binding failed ({e}); the TUN listener retries \
@@ -625,4 +644,50 @@ fn resolve_external_ui(
         root: dir.to_path_buf(),
         default_subdir,
     })
+}
+
+#[cfg(all(test, feature = "listener-tun"))]
+mod preinstall_tests {
+    use super::{preinstall_selection, PreinstallScope};
+    use meow_config::raw::RawConfig;
+
+    #[test]
+    fn preinstall_extracts_excluded_cidrs_for_top_level_and_named_tun() {
+        let top: RawConfig = serde_saphyr::from_str(
+            "tun:\n  enable: true\n  auto-route: global\n  route-exclude-address:\n    - 100.64.0.0/10\n    - invalid\n    - fd7a:115c:a1e0::/48\n",
+        )
+        .unwrap();
+        let (iface, named_tun) = preinstall_selection(&top, PreinstallScope::Startup).unwrap();
+        assert_eq!(iface, None);
+        assert!(!named_tun);
+        assert_eq!(
+            meow_config::preinstall_route_exclude_address(&top, named_tun)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+        );
+
+        let named: RawConfig = serde_saphyr::from_str(
+            "listeners:\n  - name: edge\n    type: tun\n    auto-route: global\n    outbound-interface: eth0\n    route-exclude-address: [100.64.0.0/10]\n",
+        )
+        .unwrap();
+        let (iface, named_tun) = preinstall_selection(&named, PreinstallScope::Startup).unwrap();
+        assert_eq!(iface.as_deref(), Some("eth0"));
+        assert!(named_tun);
+        assert_eq!(
+            meow_config::preinstall_route_exclude_address(&named, named_tun)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["100.64.0.0/10"]
+        );
+        assert!(preinstall_selection(
+            &named,
+            PreinstallScope::Mutation {
+                named_tun_running: true
+            }
+        )
+        .is_none());
+    }
 }

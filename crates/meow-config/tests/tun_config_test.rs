@@ -212,10 +212,33 @@ tun:
   strict-route: true
   auto-detect-interface: true
   inet6-address: fdfe:dcba:9876::1/126
-  endpoint-independent-nat: false
 "#;
     let cfg = load_config_from_str(yaml).await.expect("config must load");
     assert!(cfg.tun.enable, "unsupported fields are warn-only");
+    assert!(!cfg.tun.endpoint_independent_nat);
+}
+
+#[tokio::test]
+async fn t8c_endpoint_independent_nat_parses_and_validates() {
+    let default_cfg = load_config_from_str("tun:\n  enable: true\n")
+        .await
+        .expect("config must load");
+    assert!(!default_cfg.tun.endpoint_independent_nat);
+
+    let off_cfg = load_config_from_str("tun:\n  enable: true\n  endpoint-independent-nat: false\n")
+        .await
+        .expect("config must load");
+    assert!(!off_cfg.tun.endpoint_independent_nat);
+    assert_eq!(default_cfg.tun, off_cfg.tun);
+
+    let on_cfg = load_config_from_str("tun:\n  enable: true\n  endpoint-independent-nat: true\n")
+        .await
+        .expect("config must load");
+    assert!(on_cfg.tun.endpoint_independent_nat);
+    assert_ne!(default_cfg.tun, on_cfg.tun);
+
+    let err = expect_load_err("tun:\n  enable: true\n  endpoint-independent-nat: yes\n").await;
+    assert!(err.contains("endpoint-independent-nat"), "{err}");
 }
 
 // ─── T8b: inet6-address (#375) ────────────────────────────────────────────

@@ -50,6 +50,7 @@ impl GuardAddrs {
 
     /// Attach an optional IPv6 resolver address (used on dual-stack Windows
     /// TUN adapters; ignored on macOS/Linux).
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub(super) fn with_v6(mut self, v6_dns: Option<IpAddr>) -> Self {
         self.v6_dns = v6_dns;
         self

@@ -19,6 +19,7 @@ pub const KERNEL_CAPABILITIES: &[&str] = &[
     "traffic-ledger-v2",
     "local-app-loopback-ingress",
     "tun-global-route-exclude",
+    "tun-endpoint-independent-nat",
 ];
 
 /// Largest `u64` seconds value a config field may carry into

@@ -379,7 +379,8 @@ mod tests {
         assert_eq!(state.borrow().v4_metric, (35, true));
         assert_eq!(state.borrow().flushes, 1);
 
-        let failure_modes: [(&str, fn(&mut AdapterState)); 5] = [
+        type FailHook = fn(&mut AdapterState);
+        let failure_modes: [(&str, FailHook); 5] = [
             ("dns6 read", |s| s.fail_dns6 = true),
             ("metric6 read", |s| s.fail_metric6 = true),
             ("set_dns6", |s| s.fail_set_dns6 = true),

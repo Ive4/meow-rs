@@ -1265,6 +1265,10 @@ pub struct TunConfig {
     /// True when `dns-hijack` is absent or contains at least one usable
     /// (`:53`) entry; an empty list turns it off.
     pub dns_hijack: bool,
+    /// Enable Endpoint-Independent Mapping (full-cone) NAT for plain
+    /// built-in `DIRECT` UDP flows through the TUN inbound.
+    #[serde(default)]
+    pub endpoint_independent_nat: bool,
     pub udp_timeout: std::time::Duration,
     /// Cap on concurrent TUN TCP flows. Inherited from the top-level
     /// `max-connections` key (default 256; `0` = unlimited). The accept
@@ -1333,6 +1337,7 @@ impl Default for TunConfig {
             route_exclude_address: Vec::new(),
             outbound_interface: None,
             dns_hijack: true,
+            endpoint_independent_nat: false,
             udp_timeout: std::time::Duration::from_secs(60),
             max_connections: 256,
             stack: TunStack::Lwip,
@@ -1576,7 +1581,6 @@ pub fn parse_tun_config(
         ("strict-route", &r.strict_route),
         ("auto-detect-interface", &r.auto_detect_interface),
         ("auto-redirect", &r.auto_redirect),
-        ("endpoint-independent-nat", &r.endpoint_independent_nat),
         ("mtu-v6", &r.mtu_v6),
         ("include-uid", &r.include_uid),
         ("exclude-uid", &r.exclude_uid),
@@ -1672,6 +1676,11 @@ pub fn parse_tun_config(
     }
     let outbound_interface = outbound_interface.filter(|_| bind_outbound);
 
+    let endpoint_independent_nat = parse_tun_bool(
+        "tun.endpoint-independent-nat",
+        r.endpoint_independent_nat.as_ref(),
+    )?;
+
     Ok(TunConfig {
         enable: r.enable,
         device: r.device.clone().filter(|s| !s.is_empty()),
@@ -1684,10 +1693,19 @@ pub fn parse_tun_config(
         route_lists,
         outbound_interface,
         dns_hijack,
+        endpoint_independent_nat,
         udp_timeout,
         max_connections: global_max_connections.unwrap_or(defaults.max_connections),
         stack: parse_tun_stack(r.stack.as_ref()),
     })
+}
+
+fn parse_tun_bool(key: &str, raw: Option<&serde_json::Value>) -> Result<bool, anyhow::Error> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(anyhow::anyhow!("{key}: expected a boolean, got {other}")),
+    }
 }
 
 fn parse_tun_route_lists(
@@ -1826,7 +1844,6 @@ pub fn parse_named_tun_config(
         ("dns-mode", &raw_l.dns_mode),
         ("strict-route", &raw_l.strict_route),
         ("auto-redirect", &raw_l.auto_redirect),
-        ("endpoint-independent-nat", &raw_l.endpoint_independent_nat),
         ("mtu-v6", &raw_l.mtu_v6),
         ("include-uid", &raw_l.include_uid),
         ("exclude-uid", &raw_l.exclude_uid),
@@ -1929,6 +1946,11 @@ pub fn parse_named_tun_config(
     }
     let outbound_interface = outbound_interface.filter(|_| bind_outbound);
 
+    let endpoint_independent_nat = parse_tun_bool(
+        &format!("listeners[{name}].endpoint-independent-nat"),
+        raw_l.endpoint_independent_nat.as_ref(),
+    )?;
+
     Ok(TunConfig {
         enable: true,
         device: raw_l.device.clone().filter(|s| !s.is_empty()),
@@ -1941,6 +1963,7 @@ pub fn parse_named_tun_config(
         route_lists,
         outbound_interface,
         dns_hijack,
+        endpoint_independent_nat,
         udp_timeout,
         max_connections: raw_l.max_connections.unwrap_or(global_max_connections),
         stack: parse_named_tun_stack(name, raw_l.stack.as_ref())?,
@@ -2161,6 +2184,38 @@ pub fn global_route_outbound_interface(raw: Option<&raw::RawTun>) -> Option<Opti
         }
         _ => None,
     }
+}
+
+/// Side-effect-free extraction of normalized `route-exclude-address` CIDRs for
+/// pre-install outbound bypass (invalid entries are ignored here;
+/// [`parse_tun_config`] validates authoritatively later).
+pub fn preinstall_route_exclude_address(
+    raw: &raw::RawConfig,
+    named_tun: bool,
+) -> Vec<ipnet::IpNet> {
+    let value = if named_tun {
+        raw.listeners
+            .as_deref()
+            .and_then(|ls| {
+                ls.iter()
+                    .find(|l| l.listener_type.eq_ignore_ascii_case("tun"))
+            })
+            .and_then(|l| l.route_exclude_address.as_ref())
+    } else {
+        raw.tun
+            .as_ref()
+            .and_then(|t| t.route_exclude_address.as_ref())
+    };
+    let Some(entries) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let cidrs: Vec<ipnet::IpNet> = entries
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|s| s.parse::<ipnet::IpNet>().ok())
+        .map(|net| net.trunc())
+        .collect();
+    ipnet::IpNet::aggregate(&cidrs)
 }
 
 fn has_explicit_tun_routes(
@@ -11217,10 +11272,6 @@ fn build_named_listeners(
                 raw_l.auto_detect_interface.is_some(),
             ),
             ("auto-redirect", raw_l.auto_redirect.is_some()),
-            (
-                "endpoint-independent-nat",
-                raw_l.endpoint_independent_nat.is_some(),
-            ),
             ("mtu-v6", raw_l.mtu_v6.is_some()),
             ("route-address", raw_l.route_address.is_some()),
             (

@@ -336,6 +336,27 @@ async fn nt11_unsupported_upstream_fields_warn_not_error() {
     ))
     .await;
     assert!(cfg.enable);
+    assert!(!cfg.endpoint_independent_nat);
+}
+
+#[tokio::test]
+async fn nt11_endpoint_independent_nat_parses_and_validates() {
+    assert!(!build_tun(&tun_yaml("")).await.endpoint_independent_nat);
+    assert!(
+        !build_tun(&tun_yaml("    endpoint-independent-nat: false\n"))
+            .await
+            .endpoint_independent_nat
+    );
+    assert!(
+        build_tun(&tun_yaml("    endpoint-independent-nat: true\n"))
+            .await
+            .endpoint_independent_nat
+    );
+    let err = err_of(&tun_yaml("    endpoint-independent-nat: 'true'\n")).await;
+    assert!(
+        err.contains("listeners[tun0].endpoint-independent-nat"),
+        "{err}"
+    );
 }
 
 // ─── NT12: early-binding helper agrees with the spec ────────────────────

@@ -199,6 +199,7 @@ mod tests {
                 route_scope: TunRouteScope::Global,
                 outbound_interface: Some(LO.into()),
                 dns_hijack: false,
+                endpoint_independent_nat: false,
                 udp_timeout: std::time::Duration::from_secs(60),
                 max_connections: 0,
                 stack: TunStack::Lwip,

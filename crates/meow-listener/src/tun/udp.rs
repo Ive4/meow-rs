@@ -37,7 +37,7 @@ use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
 
 /// One datagram payload cap. UDP over IPv4 tops out below 64 KiB.
-const DATAGRAM_BUF: usize = 65535;
+pub(super) const DATAGRAM_BUF: usize = 65535;
 /// Per-flow upstream queue — buffers datagrams while the flow task is
 /// still routing/dialing; overflow is dropped (UDP semantics).
 const FLOW_QUEUE: usize = 64;
@@ -137,7 +137,7 @@ fn reap_flow(flows: &mut FlowTable, owners: &mut FlowOwners, id: tokio::task::Id
 static ACTIVITY_EPOCH: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 
-fn activity_ms() -> u64 {
+pub(super) fn activity_ms() -> u64 {
     ACTIVITY_EPOCH.elapsed().as_millis() as u64
 }
 
@@ -250,6 +250,7 @@ impl Drop for FlowTable {
     }
 }
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the listener's UDP knobs, passed once"
@@ -265,6 +266,39 @@ pub(super) async fn run_udp(
     sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     route_override: Option<meow_common::InboundRouteOverride>,
 ) {
+    run_udp_with_eim(
+        tunnel,
+        io,
+        dns_hijack,
+        udp_timeout,
+        in_name,
+        tun_net,
+        live_flows,
+        sniffer,
+        route_override,
+        false,
+        None,
+    )
+    .await;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the listener's UDP knobs plus EIM-NAT configuration, passed once"
+)]
+pub(super) async fn run_udp_with_eim(
+    tunnel: Tunnel,
+    io: UdpIo,
+    dns_hijack: bool,
+    udp_timeout: Duration,
+    in_name: String,
+    tun_net: TunNets,
+    live_flows: Arc<AtomicUsize>,
+    sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
+    route_override: Option<meow_common::InboundRouteOverride>,
+    endpoint_independent_nat: bool,
+    tun_if_index: Option<u32>,
+) {
     run_udp_with_lookup(
         tunnel,
         io,
@@ -275,6 +309,8 @@ pub(super) async fn run_udp(
         live_flows,
         sniffer,
         route_override,
+        endpoint_independent_nat,
+        tun_if_index,
         |src, dst| find_managed_process(Network::Udp, src, dst),
     )
     .await;
@@ -294,6 +330,8 @@ async fn run_udp_with_lookup<F>(
     live_flows: Arc<AtomicUsize>,
     sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     route_override: Option<meow_common::InboundRouteOverride>,
+    endpoint_independent_nat: bool,
+    tun_if_index: Option<u32>,
     lookup_owner: impl Fn(SocketAddr, SocketAddr) -> F,
 ) where
     F: std::future::Future<Output = Option<ManagedProcess>> + Send,
@@ -333,6 +371,19 @@ async fn run_udp_with_lookup<F>(
     let hijack_dropped = Arc::new(AtomicU64::new(0));
     let mut checks = FuturesUnordered::new();
     let mut pending: HashMap<FlowKey, VecDeque<PendingOwnership>> = HashMap::new();
+    let eim = endpoint_independent_nat.then(|| {
+        Arc::new(super::eim_nat::EimNatTable::new(
+            tunnel.inner().udp_flush_generation(),
+            udp_timeout,
+            tun_if_index,
+            tun_net,
+        ))
+    });
+    let mut eim_flush = tunnel.inner().udp_flush_watch();
+    let mut eim_sweep = tokio::time::interval(
+        udp_timeout.clamp(Duration::from_millis(100), Duration::from_secs(10)),
+    );
+    eim_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let ownership_enabled =
         || route_override.is_none() && tunnel.inner().local_application_lookup_enabled();
     let verify = |work: PendingOwnership| {
@@ -342,6 +393,19 @@ async fn run_udp_with_lookup<F>(
 
     loop {
         let (packet, checked) = tokio::select! {
+            () = eim_flush.flushed(), if eim.is_some() => {
+                if let Some(table) = &eim {
+                    table.invalidate_for_generation(tunnel.inner().udp_flush_generation());
+                }
+                eim_flush = tunnel.inner().udp_flush_watch();
+                continue;
+            }
+            _ = eim_sweep.tick(), if eim.as_ref().is_some_and(|t| !t.is_empty()) => {
+                if let Some(table) = &eim {
+                    table.sweep_idle();
+                }
+                continue;
+            }
             packet = incoming.next() => (packet, None),
             Some(completed) = checks.next(), if !checks.is_empty() => {
                 let (work, result): (PendingOwnership, Option<ManagedProcess>) = completed;
@@ -364,7 +428,7 @@ async fn run_udp_with_lookup<F>(
                 } else {
                     FlowOwner::Unmanaged
                 };
-                (Some(work.packet), Some((owner, flush)))
+                (Some(work.packet), Some((owner, flush, work.generation)))
             }
             done = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 let id = match done {
@@ -517,7 +581,9 @@ async fn run_udp_with_lookup<F>(
 
         let key = (src, dst);
         let (owner, admission) = match checked {
-            Some((owner, flush)) if !flush.is_flushed() => (owner, Some(flush)),
+            Some((owner, flush, generation)) if !flush.is_flushed() => {
+                (owner, Some((flush, generation)))
+            }
             Some(_) => continue,
             None if ownership_enabled() || (!pending.is_empty() && pending.contains_key(&key)) => {
                 let generation = tunnel.inner().udp_flush_generation();
@@ -608,7 +674,14 @@ async fn run_udp_with_lookup<F>(
         // capture would subscribe past it, and neither flush check in
         // `relay_flow` would see it — admitted pre-reset traffic would
         // dial anyway.
-        let flush = admission.unwrap_or_else(|| tunnel.inner().udp_flush_watch());
+        let (flush, flow_generation) = admission.unwrap_or_else(|| {
+            let generation = tunnel.inner().udp_flush_generation();
+            let watch = tunnel
+                .inner()
+                .udp_flush_watch_for(generation)
+                .unwrap_or_else(|| tunnel.inner().udp_flush_watch());
+            (watch, generation)
+        });
         tx.try_send(data).expect("fresh flow queue has capacity");
         let last_activity = Arc::new(AtomicU64::new(activity_ms()));
         let identity = Arc::clone(&last_activity);
@@ -616,6 +689,8 @@ async fn run_udp_with_lookup<F>(
             tunnel.clone(),
             FlowSpec {
                 flush,
+                flow_generation,
+                eim: eim.as_ref().map(Arc::clone),
                 rx,
                 reply_tx: reply_tx.clone(),
                 key,
@@ -645,6 +720,7 @@ async fn run_udp_with_lookup<F>(
     // Each flow owns its reply reader, which is cancelled with it; also stop
     // the reply pump instead of waiting for every cloned sender to disappear.
     drop(flows);
+    drop(eim);
     tasks.shutdown().await;
     // On external cancellation the table and set also clean up via Drop.
 }
@@ -652,6 +728,8 @@ async fn run_udp_with_lookup<F>(
 /// Per-flow state handed to the spawned flow task.
 struct FlowSpec {
     flush: UdpFlushWatch,
+    flow_generation: u64,
+    eim: Option<Arc<super::eim_nat::EimNatTable>>,
     rx: mpsc::Receiver<Vec<u8>>,
     reply_tx: mpsc::Sender<ReplyMsg>,
     /// `(client source, packet destination)` — same layout as `FlowKey`.
@@ -747,6 +825,8 @@ async fn relay_flow(
 ) -> Result<(), String> {
     let FlowSpec {
         mut flush,
+        flow_generation,
+        eim,
         mut rx,
         reply_tx,
         key: (src, dst),
@@ -879,6 +959,35 @@ async fn relay_flow(
         MatchedRule::new(&target.rule_name, &target.rule_payload, proxy.name()),
         UsingProxy::new(proxy.as_ref(), &metadata)
     );
+
+    if let Some(eim) = eim.as_ref().filter(|_| {
+        proxy.adapter_type() == meow_common::AdapterType::Direct
+            && proxy.name() == "DIRECT"
+            && meow_common::dialer_opts().interface_name.is_none()
+    }) {
+        if let Some(real_dst) = metadata
+            .dst_ip
+            .or_else(|| meow_common::metadata_ip_literal(&metadata.host))
+            .map(|ip| SocketAddr::new(ip.to_canonical(), metadata.dst_port))
+        {
+            drop(target);
+            drop(routing);
+            return relay_eim_flow(
+                eim,
+                flow_generation,
+                flush,
+                rx,
+                reply_tx,
+                src,
+                dst,
+                real_dst,
+                held,
+                udp_timeout,
+                last_activity,
+            )
+            .await;
+        }
+    }
 
     // Prioritize an already-pending flush even if the dial is ready too.
     // Invariant: dial_udp must not spawn detached tasks — cancellation via
@@ -1048,6 +1157,67 @@ async fn relay_flow(
 
     reply_task.shutdown().await;
     result
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared EIM-NAT send loop consuming the flow's state"
+)]
+async fn relay_eim_flow(
+    eim: &super::eim_nat::EimNatTable,
+    flow_generation: u64,
+    mut flush: UdpFlushWatch,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    reply_tx: mpsc::Sender<ReplyMsg>,
+    src: SocketAddr,
+    dst: SocketAddr,
+    real_dst: SocketAddr,
+    held: Vec<Vec<u8>>,
+    udp_timeout: Duration,
+    last_activity: Arc<AtomicU64>,
+) -> Result<(), String> {
+    if flush.is_flushed() {
+        return Ok(());
+    }
+    let idle = sleep_until(next_deadline(udp_timeout));
+    tokio::pin!(idle);
+    for data in held {
+        let send_res = tokio::select! {
+            () = &mut idle => return Ok(()),
+            () = flush.flushed() => return Ok(()),
+            r = eim.send(src, dst, real_dst, &data, flow_generation, &reply_tx) => r,
+        };
+        match send_res {
+            Ok(()) => {
+                last_activity.store(activity_ms(), Ordering::Relaxed);
+                idle.as_mut().reset(next_deadline(udp_timeout));
+            }
+            Err(e) => return Err(format!("EIM UDP send {real_dst}: {e}")),
+        }
+    }
+    loop {
+        tokio::select! {
+            () = &mut idle => return Ok(()),
+            () = flush.flushed() => return Ok(()),
+            queued = rx.recv() => match queued {
+                Some(data) => {
+                    let send_res = tokio::select! {
+                        () = &mut idle => return Ok(()),
+                        () = flush.flushed() => return Ok(()),
+                        r = eim.send(src, dst, real_dst, &data, flow_generation, &reply_tx) => r,
+                    };
+                    match send_res {
+                        Ok(()) => {
+                            last_activity.store(activity_ms(), Ordering::Relaxed);
+                            idle.as_mut().reset(next_deadline(udp_timeout));
+                        }
+                        Err(e) => return Err(format!("EIM UDP send {real_dst}: {e}")),
+                    }
+                }
+                None => return Ok(()),
+            },
+        }
+    }
 }
 
 /// `Instant + Duration` panics when the deadline leaves the
@@ -1494,6 +1664,8 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             None,
             None,
+            false,
+            None,
             move |local, remote| {
                 assert_eq!(
                     (local, remote),
@@ -1597,6 +1769,8 @@ mod tests {
             net(),
             Arc::new(AtomicUsize::new(0)),
             None,
+            None,
+            false,
             None,
             {
                 let started = Arc::clone(&started);
@@ -1845,6 +2019,8 @@ mod tests {
                 &tunnel,
                 super::FlowSpec {
                     flush: tunnel.inner().udp_flush_watch(),
+                    flow_generation: 0,
+                    eim: None,
                     rx,
                     reply_tx,
                     key: (
@@ -2093,6 +2269,8 @@ mod cleanup_tests {
         let (reply_tx, _reply_rx) = mpsc::channel(1);
         let spec = FlowSpec {
             flush: tunnel.inner().udp_flush_watch(),
+            flow_generation: 0,
+            eim: None,
             rx,
             reply_tx,
             key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into()),

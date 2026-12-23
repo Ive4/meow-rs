@@ -1917,6 +1917,8 @@ struct TunFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     dns_hijack: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint_independent_nat: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     udp_timeout: Option<u64>,
     /// `stack` is free-form like `RawTun`'s: `system`/`mixed` select the
     /// kernel TCP stack, anything else commits verbatim and warns at
@@ -1942,6 +1944,7 @@ impl TunFields {
             route_exclude_address: tun.route_exclude_address,
             outbound_interface: tun.outbound_interface,
             dns_hijack: tun.dns_hijack,
+            endpoint_independent_nat: tun.endpoint_independent_nat,
             udp_timeout: tun.udp_timeout,
             stack: tun.stack,
         }
@@ -1966,6 +1969,10 @@ impl TunFields {
         merge(&mut tun.route_exclude_address, self.route_exclude_address);
         merge(&mut tun.outbound_interface, self.outbound_interface);
         merge(&mut tun.dns_hijack, self.dns_hijack);
+        merge(
+            &mut tun.endpoint_independent_nat,
+            self.endpoint_independent_nat,
+        );
         merge(&mut tun.udp_timeout, self.udp_timeout);
         merge(&mut tun.stack, self.stack);
     }

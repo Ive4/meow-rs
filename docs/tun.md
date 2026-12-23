@@ -164,7 +164,7 @@ as well when the device is given an `inet6-address`:
 tun:
   enable: true
   # auto-route: true                       # the default; `global` is the same
-  # route-exclude-address: [192.0.2.0/24]  # Linux global scope
+  # route-exclude-address: [192.0.2.0/24]  # Linux policy rules; macOS/Windows subtract CIDRs from split defaults
   # outbound-interface: eth0               # optional; auto-detected from the default route
   # inet6-address: fdfe:dcba:9876::1/126   # optional; also capture IPv6
 ```
@@ -177,7 +177,7 @@ scope of each run is in the table):
 |----------|------------------|--------------------------|--------|
 | Linux | `SO_BINDTODEVICE` (by name) | `/proc/net/route` | **Verified** for IPv4 and IPv6 with real routes and policy rules in containers (Linux 6.8 aarch64, Linux 7.0 x86_64) — see *What was verified on Linux* below. Not yet run on a bare host. |
 | macOS | `IP_BOUND_IF` / `IPV6_BOUND_IF` (by index) | routing table, unscoped `0.0.0.0/0` | Experimental. IPv4 and IPv6 exercised in a macOS 26.6 VM (arm64, single interface, DIRECT outbound) — see *Verified on macOS* below; not yet on a multi-interface host or through a proxy outbound. |
-| Windows | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` (by index) | routing table, lowest route + interface metric | Experimental. IPv4 and IPv6 exercised on Windows 11 arm64 with a Wintun adapter and one physical NIC (DIRECT outbound): auto-detected and explicit alias, TCP + UDP, runtime reload, teardown. Choosing between several default routes by metric is unit-tested only. |
+| Windows | `IP_UNICAST_IF` / `IPV6_UNICAST_IF` (by index; `GetBestInterfaceEx` per-peer bypass for non-TUN routes) | routing table, lowest route + interface metric (filters non-Up, disconnected, loopback `24`, virtual/Wintun `53`, tunnel `131`, and on-link `0.0.0.0` defaults) | Experimental. Single-NIC IPv4 and IPv6 exercised earlier on Windows 11 arm64 and x64. Multi-interface/Tailscale filtering, `GetBestInterfaceEx` bypass, global `route-exclude-address`, metric-`1` DNS guard, and dual-stack `AF_INET6` DNS restore are implemented and unit-tested (via pure helpers on macOS); live Windows runtime verification is still pending. |
 
 IPv6 capture (`inet6-address`) is **experimental**. It has been exercised
 in the same three setups: the device gets the address, the IPv6 routes
@@ -264,7 +264,48 @@ How each loop-avoidance piece works:
    split routes are skipped, so detection is safe while a previous
    listener's routes are still up. On macOS the default of a non-primary
    interface (`netstat -rn` flag `I`) is skipped; on Windows the default
-   with the lowest route + interface metric wins. The binding is installed
+   with the lowest route + interface metric wins.
+
+   **macOS and Windows support `route-exclude-address` in global scope**
+   (capability `tun-global-route-exclude` in `KERNEL_CAPABILITIES`): the
+   excluded CIDRs are subtracted from the scope's split default routes
+   (keeping macOS's non-zero-key route set free of `0.0.0.0/8` and
+   `::/8`). Exclusions that overlap active TUN device subnets or fake-IP
+   pools are rejected.
+
+   On **Windows**, default-interface auto-detection filters out unusable
+   candidates before comparing route + interface metric: non-`IfOperStatusUp`
+   adapters, disconnected rows (`!Connected`), software loopback (`24`),
+   proprietary virtual / Wintun adapters such as Tailscale (`53`), tunnel
+   adapters (`131`), and on-link `0.0.0.0` default gateways (status lookup
+   errors fail closed). Once the binding is active, Windows chooses the
+   outbound socket interface per peer using `GetBestInterfaceEx`:
+
+   - loopback peers remain unbound;
+   - unspecified peers, active TUN subnets, and active fake-IP pools never
+     bypass (they fail closed to the physical default interface);
+   - once `tun_if_index` is registered, a non-zero `GetBestInterfaceEx`
+     result different from `tun_if_index` (e.g. a Tailscale or LAN route)
+     binds directly to that interface; returning `0`, `tun_if_index`, or
+     an error falls back fail-closed to the physical default interface;
+   - before `tun_if_index` is registered (pre-install), peers matching
+     `excluded_cidrs` stay unbound so OS routing handles them directly.
+
+   On **Windows**, the adapter DNS guard installs interface metric `1`
+   (avoiding metric-`0` auto-metric ambiguity while remaining higher
+   priority than Tailscale's `5` and typical physical NIC metrics `25`/`35`).
+   When `inet6-address` provides a distinct non-device IPv6 host inside the
+   TUN subnet, the guard also configures IPv6 DNS (`DNS_SETTING_IPV6 |
+   DNS_SETTING_NAMESERVER`) and `AF_INET6` metric `1` (adding the `/128`
+   route when not already covered by `route_nets`). Any partial setup
+   failure rolls back both families, and teardown compare-and-restores
+   each family's DNS and metric independently (preserving external edits
+   and flushing the resolver cache). All `#[cfg(target_os = "windows")]`
+   native paths above are implemented and pure-logic unit-tested on macOS
+   ARM64; live Windows runtime verification (including Tailscale
+   coexistence and dual-stack `AF_INET6` DNS restore) remains pending.
+
+   The binding is installed
    as soon as the config is parsed, ahead of the first startup dial
    (provider and geodata fetches, health checks), so no long-lived session
    opened during startup escapes it (#695); the TUN listener then owns it
@@ -557,17 +598,18 @@ Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: 
 | `inet6-address` | none | IPv6 CIDR assigned to the device, e.g. `fdfe:dcba:9876::1/126` — a string, or mihomo's list form (only the first entry is used). Only honoured in global scope, where it also captures IPv6 (experimental, see above); ignored with a warning otherwise. An invalid CIDR is a hard error. |
 | `auto-route` | `true` | What to route into the device at startup (removed on shutdown): `true` = everything the host sends, IPv6 too with `inet6-address` (global scope; Linux, macOS and Windows, fake-ip scope elsewhere); `global` = the same; `fake-ip` = the fake-ip range only; `false` = nothing. See *Route scopes*. |
 | `route-address` | scope defaults | CIDRs to capture when `auto-route` is enabled. |
-| `route-exclude-address` | `[]` | IPv4/IPv6 destination CIDRs to subtract from captured routes (and bypass via Linux policy routing in global mode). Nonempty lists require `auto-route` and cannot overlap device subnets or active fake-IP pools. |
+| `route-exclude-address` | `[]` | IPv4/IPv6 destination CIDRs to subtract from captured routes (on macOS and Windows global scope too, advertised via capability `tun-global-route-exclude`, and via Linux policy routing in global mode). Nonempty lists require `auto-route` and cannot overlap device subnets or active fake-IP pools. |
 | `outbound-interface` | auto-detect | Physical interface bound to outbound sockets for global or explicit routes. Use the interface name on Linux/macOS (`eth0`, `en0`) or the alias on Windows (`Ethernet`). |
 | `dns-hijack` | on | In-process answering of UDP and TCP :53 flows entering the device, and in fake-ip mode the OS resolver redirect. Absent = on; a list with any `:53` entry = on; `[]` = off. Non-`:53` entries warn and are ignored. |
 | `stack` | `lwip` | On Linux, `system` hands TCP to the kernel by rewriting packet addresses to a listener on the device address and back. This NAT requires `inet4-address` to have a /31 or wider subnet. DIRECT flows can splice in the kernel. The Rust packet pump parses and builds UDP packets. IP fragments and IPv6 extension headers go to lwIP for UDP reassembly, and fragmented TCP is dropped. The device opens without offload when TSO is unavailable. `mixed` maps to `system` with a warning. On Windows and macOS the stack uses lwIP. A request for `gvisor` or `mips` selects lwIP with a warning. |
 | `udp-timeout` | `60` | Seconds of idle before a UDP flow is evicted. |
+| `endpoint-independent-nat` | `false` | Optional boolean (capability `tun-endpoint-independent-nat` in `KERNEL_CAPABILITIES`, supported on top-level `tun:` and named `listeners:` `type: tun` entries; non-bool is a hard parse error; toggling restarts TUN cleanly). When `true`, enables Endpoint-Independent Mapping (full-cone NAT) for UDP flows matched to the plain built-in `DIRECT` adapter (no per-node `interface-name` override) with a concrete resolved `SocketAddr`: one host UDP socket is shared per `(client_src, dst_is_v6, dst_is_loopback, binding_target)` so Windows Tailscale-bound and physical-NIC sockets stay isolated while peers on the same target share a mapped local port. Unsolicited/hole-punched replies from any external peer are forwarded back after the TUN loop check; a per-mapping FIFO rewrite table (256 entries) restores fake-IP/hosts-overridden source addresses. Total mappings are capped at 512 (LRU eviction), idle sockets expire after `udp-timeout`, and all mappings/reader tasks are cleared on `UdpFlushWatch` flush or listener exit. Loopback unit-tested on macOS ARM64; live Windows NAT/Tailscale socket binding remains unverified. |
 | `max-connections` | `256` | Inherited from the top-level `max-connections` (`0` = unlimited); bounds **TCP** flows — on lwIP the slot is taken at accept, before the flow's 200 ms sniff window, so one that closes inside the window still occupies its slot briefly; under `stack: system` the slot is taken when the kernel accepts the connection, just before the window — a change while TUN runs restarts the listener. The UDP flow table has its own fixed bound (1024 live flows, least-recently-active eviction) that `max-connections` does not adjust. |
 
 mihomo fields meow does not implement (`strict-route`,
-`auto-detect-interface`, `mtu-v6`, `endpoint-independent-nat`,
-UID filters, …) are accepted with a startup warning and ignored — same
-forward-compat policy as the rest of the config surface.
+`auto-detect-interface`, `mtu-v6`, UID filters, …) are accepted with a
+startup warning and ignored — same forward-compat policy as the rest of
+the config surface.
 
 Runtime reloads: `PUT /configs` reconciles the listener against the
 committed `tun:` section — an `enable` transition starts/stops it, and
