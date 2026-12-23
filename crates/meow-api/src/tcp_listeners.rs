@@ -6,7 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use meow_common::{AuthConfig, LanAcl, TcpKeepaliveConfig};
+use meow_common::{AuthConfig, LanAclSlot, TcpKeepaliveConfig};
 use meow_config::{ListenerSpec, NamedListener};
 use meow_listener::{ListenerTasks, MixedListener, SnifferRuntime};
 use meow_tunnel::Tunnel;
@@ -56,7 +56,7 @@ pub struct TcpListeners {
     tunnel: Tunnel,
     sniffer: Arc<SnifferRuntime>,
     auth: Arc<AuthConfig>,
-    lan_acl: Arc<LanAcl>,
+    lan_acl_slot: LanAclSlot,
     keepalive: TcpKeepaliveConfig,
     tasks: ListenerTasks,
     running: Mutex<BTreeMap<String, RunningListener>>,
@@ -67,14 +67,14 @@ impl TcpListeners {
         tunnel: Tunnel,
         sniffer: Arc<SnifferRuntime>,
         auth: Arc<AuthConfig>,
-        lan_acl: Arc<LanAcl>,
+        lan_acl_slot: LanAclSlot,
         keepalive: TcpKeepaliveConfig,
     ) -> Self {
         Self {
             tunnel,
             sniffer,
             auth,
-            lan_acl,
+            lan_acl_slot,
             keepalive,
             tasks: ListenerTasks::default(),
             running: Mutex::default(),
@@ -100,7 +100,8 @@ impl TcpListeners {
         let listener = MixedListener::new(self.tunnel.clone(), bound.address, config.name.clone())
             .with_sniffer(Arc::clone(&self.sniffer))
             .with_auth(Arc::clone(&self.auth))
-            .with_lan_acl(Arc::clone(&self.lan_acl))
+            .with_lan_acl_slot(Arc::clone(&self.lan_acl_slot))
+            .with_client_acl(config.client_acl.clone())
             .with_max_connections(config.max_connections)
             .with_tcp_keepalive(self.keepalive)
             .with_route_override(config.route_override.clone())

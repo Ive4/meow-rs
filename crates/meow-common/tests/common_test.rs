@@ -603,7 +603,11 @@ fn test_error_from_io() {
 /// accepted inbound socket (`None` for TUN/internal flows, `#[serde(skip)]`)
 /// needed so loopback local-application attribution can verify `src_ip` and
 /// `in_ip` are both loopback without guessing listener bind addresses.
+///
+/// 240 → 248 B: upstream #1197/#1201 added `local_origin: bool` and
+/// `disallow_private: bool` on top of the fork's zero-slack 240 B layout
+/// (`in_ip` + `sniff_decision`), consuming one 8 B alignment word.
 #[test]
-fn metadata_stays_240_bytes() {
-    assert_eq!(std::mem::size_of::<meow_common::Metadata>(), 240);
+fn metadata_stays_248_bytes() {
+    assert_eq!(std::mem::size_of::<meow_common::Metadata>(), 248);
 }

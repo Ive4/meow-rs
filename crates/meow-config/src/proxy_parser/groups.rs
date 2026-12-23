@@ -373,6 +373,7 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "url-test" => {
+            validate_group_chain_url(config)?;
             let strategy = resolve_group_switch_strategy(config, default_strategy)?;
             let default_tolerance = match strategy {
                 meow_proxy::SwitchStrategy::Balanced => 120,
@@ -388,7 +389,7 @@ fn parse_proxy_group_inner(
                     config
                         .url
                         .clone()
-                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                        .unwrap_or_else(|| meow_common::DEFAULT_HEALTH_CHECK_URL.to_string()),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
@@ -398,6 +399,7 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "fallback" => {
+            validate_group_chain_url(config)?;
             let strategy = resolve_group_switch_strategy(config, default_strategy)?;
             let mut resilience = meow_proxy::DialResilienceOptions::for_strategy(strategy, false);
             apply_dial_resilience_overrides(&mut resilience, config, strategy, false);
@@ -406,7 +408,7 @@ fn parse_proxy_group_inner(
                     config
                         .url
                         .clone()
-                        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                        .unwrap_or_else(|| meow_common::DEFAULT_HEALTH_CHECK_URL.to_string()),
                     config.expected_status.clone().unwrap_or_default(),
                     selector_store.cloned(),
                 )
@@ -440,7 +442,7 @@ fn parse_proxy_group_inner(
                         config
                             .url
                             .clone()
-                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                            .unwrap_or_else(|| meow_common::DEFAULT_HEALTH_CHECK_URL.to_string()),
                         config.expected_status.clone().unwrap_or_default(),
                         selector_store.cloned(),
                     )
@@ -448,6 +450,7 @@ fn parse_proxy_group_inner(
             Ok(Arc::new(group))
         }
         "load-balance" => {
+            validate_group_chain_url(config)?;
             let strategy = parse_lb_strategy(config.strategy.as_deref())?;
             let mut group = LoadBalanceGroup::new_with_providers(
                 &config.name,
@@ -459,7 +462,7 @@ fn parse_proxy_group_inner(
                 config
                     .url
                     .clone()
-                    .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string()),
+                    .unwrap_or_else(|| meow_common::DEFAULT_HEALTH_CHECK_URL.to_string()),
             )
             .with_provider_watches(provider_watches)
             .with_display(group_display(config));
@@ -540,6 +543,17 @@ fn parse_proxy_group_inner(
     }
 }
 
+fn validate_group_chain_url(config: &crate::raw::RawProxyGroup) -> std::result::Result<(), String> {
+    if let Some(chain_url) = config.chain_url.as_deref() {
+        if !meow_proxy::health::is_valid_probe_url(chain_url) {
+            return Err(format!(
+                "group '{}': invalid chain-url '{chain_url}' (expected http:// or https:// URL)",
+                config.name
+            ));
+        }
+    }
+    Ok(())
+}
 /// Warn-once for each health-check field present on a group type that
 /// never runs probes (`select`, `relay`).
 ///
@@ -553,19 +567,20 @@ fn parse_proxy_group_inner(
 fn warn_inert_health_fields(group_type: &str, name: &str, config: &crate::raw::RawProxyGroup) {
     for (field, present) in [
         ("url", config.url.is_some()),
+        ("chain-url", config.chain_url.is_some()),
         ("interval", config.interval.is_some()),
         ("lazy", config.lazy.is_some()),
         ("tolerance", config.tolerance.is_some()),
         ("expected-status", config.expected_status.is_some()),
     ] {
         if present {
-            // `tolerance` is `url-test`-only even upstream — the sweep
-            // note would wrongly imply upstream honors it here.
-            let note = if field == "tolerance" {
-                " (upstream: `tolerance` is a `url-test`-only field)"
-            } else {
-                " (upstream: sweeps static members of all group types since \
-                 mihomo 90bf158; meow does not — Class B ADR-0002)"
+            let note = match field {
+                "tolerance" => " (upstream: `tolerance` is a `url-test`-only field)",
+                "chain-url" => " (only automatic groups acting as a dialer-proxy probe chains)",
+                _ => {
+                    " (upstream: sweeps static members of all group types since \
+                     mihomo 90bf158; meow does not — Class B ADR-0002)"
+                }
             };
             tracing::warn!(
                 group = name,
@@ -855,6 +870,7 @@ mod wildcard_and_auto_tests {
             group_type: group_type.to_string(),
             proxies: Some(proxies.into_iter().map(String::from).collect()),
             url: None,
+            chain_url: None,
             interval: None,
             timeout: None,
             tolerance: None,

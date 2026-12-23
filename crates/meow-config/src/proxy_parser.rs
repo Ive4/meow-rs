@@ -327,6 +327,10 @@ impl ProxyAdapter for WrappedProxy {
         self.adapter.dialer_hop_network(flow)
     }
 
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.adapter.terminal_is_local_resolution(metadata)
+    }
+
     /// Forward the session flush (issue #695) — every parsed leaf sits behind
     /// this wrapper, so the default no-op here would hide all their pools.
     fn reset_sessions(&self) {
@@ -465,6 +469,10 @@ impl ProxyAdapter for ChainedProxy {
 
     fn dialer_hop_network(&self, flow: meow_common::Network) -> meow_common::Network {
         self.inner.dialer_hop_network(flow)
+    }
+
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        self.inner.terminal_is_local_resolution(metadata)
     }
 
     /// Forward the session flush (issue #695) — a marker that hid it would
@@ -721,6 +729,7 @@ pub(crate) fn parse_static_proxy(
     resolver: Option<&meow_dns::ResolverSlot>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     match (config.get("type").and_then(|v| v.as_str()), resolver) {
         (Some("direct"), Some(slot)) => {
@@ -728,7 +737,7 @@ pub(crate) fn parse_static_proxy(
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("missing proxy name")?;
-            let adapter = parse_direct(name, config, ipv6, Some(slot))?;
+            let adapter = parse_direct(name, config, ipv6, Some(slot), direct_policy)?;
             Ok(Arc::new(
                 WrappedProxy::new(Box::new(adapter))
                     .with_declared_name(name)
@@ -744,6 +753,7 @@ pub(crate) fn parse_static_proxy(
                 ipv6,
                 global_client_fingerprint,
                 dns_cell,
+                direct_policy,
             )
         }
     }
@@ -834,7 +844,7 @@ impl StaticProxyError {
         &self.message
     }
 
-    fn into_message(self) -> String {
+    pub(crate) fn into_message(self) -> String {
         self.message
     }
 }
@@ -992,6 +1002,7 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
     dialer: &Arc<dyn TcpDialer>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
     provider: Option<&str>,
     effective_dialer: Option<&str>,
 ) -> std::result::Result<WrappedProxy, StaticProxyError> {
@@ -1014,7 +1025,14 @@ pub(crate) fn parse_proxy_provider_node_with_origin(
              `allow-external-plugin: true` to opt in"
         )));
     }
-    let adapter = parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
+    let adapter = parse_proxy_adapter(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        direct_policy,
+    )?;
     Ok(adapter.with_node_identity(
         config,
         ipv6,
@@ -1041,6 +1059,7 @@ pub fn parse_proxy_provider_node_with_fp(
         dialer,
         global_client_fingerprint,
         dns_cell,
+        None,
         None,
         None,
     )
@@ -1070,9 +1089,16 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
-    let mut adapter =
-        parse_proxy_adapter(config, dialer, ipv6, global_client_fingerprint, dns_cell)?;
+    let mut adapter = parse_proxy_adapter(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        direct_policy,
+    )?;
     if adapter.adapter_type() == AdapterType::Direct {
         // The adapter itself names the built-in DIRECT. A static leaf has
         // its own registry name for filtering and selecting group members.
@@ -1096,6 +1122,7 @@ fn parse_proxy_adapter(
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<WrappedProxy, StaticProxyError> {
     let name = config
         .get("name")
@@ -1372,7 +1399,7 @@ fn parse_proxy_adapter(
         }
         "direct" => {
             reject_unthreaded_dialer(name, "direct", dialer)?;
-            let adapter = parse_direct(name, config, ipv6, None)?;
+            let adapter = parse_direct(name, config, ipv6, None, direct_policy)?;
             Ok(WrappedProxy::new(Box::new(adapter)).with_node_dialer_opts(node_opts))
         }
         // `type: rematch` dispatched above `parse_node_dialer_opts` — a
@@ -1456,7 +1483,7 @@ fn parse_proxy_adapter(
         // "WireGuard" (docs/wireguard.md field table).
         #[cfg(feature = "wireguard")]
         "wireguard" | "WireGuard" => {
-            let adapter = parse_wireguard(name, config)?;
+            let adapter = parse_wireguard_with_destination(name, config, dns_cell)?;
             // A `dialer-proxy` chain carries the WG endpoint's UDP
             // transport through the front hop's UDP association (issue
             // #899). Any proxy dialer is accepted here — no
@@ -1578,8 +1605,15 @@ pub fn parse_proxy_with_dialer_and_fp(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
-    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
-        .map_err(StaticProxyError::into_message)
+    parse_proxy_with_dialer_and_fp_typed(
+        config,
+        dialer,
+        ipv6,
+        global_client_fingerprint,
+        dns_cell,
+        None,
+    )
+    .map_err(StaticProxyError::into_message)
 }
 
 // Depth-counted suppression of the external SIP003 subprocess spawn —
@@ -2204,6 +2238,7 @@ fn parse_direct(
     config: &HashMap<String, serde_json::Value>,
     ipv6: bool,
     direct_slot: Option<&meow_dns::ResolverSlot>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
 ) -> std::result::Result<DirectAdapter, String> {
     use meow_common::DnsMode;
     use meow_dns::Resolver;
@@ -2211,6 +2246,9 @@ fn parse_direct(
     use std::net::{IpAddr, SocketAddr};
 
     let mut adapter = DirectAdapter::new();
+    if let Some(policy) = direct_policy {
+        adapter = adapter.with_direct_policy(policy.clone());
+    }
 
     // Optional `connect-timeout:` (seconds) — per-proxy counterpart of the
     // global `tcp-connect-timeout:` that covers the built-in DIRECT. Hard
@@ -5035,13 +5073,12 @@ fn parse_vless_reality_opts(
     let mut short_id = [0u8; 8];
     short_id[..short_id_vec.len()].copy_from_slice(&short_id_vec);
 
-    // Omitted or null offers the hybrid share; non-boolean values fail closed
-    // with a config error rather than silently downgrading PQ support.
     let support_x25519_mlkem768 = match opts.get("support-x25519mlkem768") {
         None | Some(serde_json::Value::Null) => true,
-        Some(value) => value.as_bool().ok_or_else(|| {
-            "vless: reality-opts.support-x25519mlkem768 must be a boolean".to_string()
-        })?,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err("vless: reality-opts.support-x25519mlkem768 must be a boolean".into());
+        }
     };
 
     // Absent, null, or empty string keeps the HMAC-only check (matching
@@ -5447,4 +5484,4 @@ use hysteria2::parse_hysteria2;
 #[cfg(feature = "masque")]
 use masque::parse_masque_with_destination;
 #[cfg(feature = "wireguard")]
-use wireguard::parse_wireguard;
+use wireguard::parse_wireguard_with_destination;

@@ -8,6 +8,16 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **Per-node in-tunnel DNS for `type: wireguard` outbounds:** Configured `dns:` upstreams on a WireGuard node now resolve destination hostnames inside that node's userspace `smoltcp` stack over the encrypted tunnel (supporting UDP, TCP with automatic `TC=1` retry, DoT, DoH, and DoQ/DoH3 when `dns-quic` is enabled, plus two-tier in-tunnel bootstrap for hostname upstreams paired with an IP-literal sibling), overriding locally pre-resolved rule-scan IPs while preserving `redir-host` reverse-mapped targets, operating independently of `udp: false`, and clarifying the 2×2 `(remote-dns-resolve, dns)` contract in validation and documentation (#1195).
+
+### Fixed
+
+- **`dialer-proxy` chain probes colliding with landing-server self-dial isolation:** When an automatic transit group (`url-test`, `fallback`, `load-balance`) sets `url` to an endpoint on the chained landing server itself to measure real `transit -> landing` RTT, active `[member, owner]` chain probes (`probe_chain_targets`) now automatically fall back to `https://www.gstatic.com/generate_204` (resetting the probe's `expected-status` to 2xx) instead of asking the landing server to self-dial its own NIC address under `disallow-inbound-private: true`, and `proxy-groups:` now accepts an optional `chain-url` override (#1204).
+- **Inbound REALITY `require-x25519mlkem768` enforcement under `mimic.mode: dial-first` and post-quantum hardening:** Propagated `require-x25519mlkem768` through `AuthenticatedMirrorContext`, `mirror_profile`, `TargetFlightScanner`, and `prepare_mirrored_upload` so default `dial-first` mirroring cover-relays to `dest` (`unsupported_group`) instead of completing a classical `X25519` session when `dest` does not negotiate `X25519MLKEM768`; made non-boolean `reality-opts.support-x25519mlkem768` values a hard parse error; clarified inbound WireGuard `peers:` `preshared-key` naming in documentation; and added `Zeroizing` key erasure, single-allocation hybrid ClientHello serialization, `kex` debug logging, and pure-Rust `X25519MLKEM768` end-to-end tests for `restls` and `jls` (#1194).
+- **TUN TCP reuse of a recently closed port:** when the remote side closed first, the lwIP TUN stack held the 4-tuple in TIME_WAIT for 2·MSL (about two minutes) and answered a client's new SYN on the same source port with the old ACK, so the new connection timed out until the entry expired. A bare SYN whose sequence number is strictly above the old receive point now replaces the TIME_WAIT entry (RFC 6191 without timestamps); stale, equal, older or data-bearing segments keep the TIME_WAIT protection.
+
 ## [0.32.0] - 2026-12-17
 
 ### Added

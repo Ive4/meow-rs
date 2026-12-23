@@ -142,6 +142,7 @@ pub struct ProxyProvider {
     /// tunnel on every DNS install, so a node parsed on any later refresh
     /// resolves the current slot rather than a captured snapshot.
     dns_cell: meow_dns::DnsOutboundCell,
+    direct_policy: Option<meow_common::DirectPolicyCell>,
     /// Set when a fetch found `download_proxy` unresolvable — the startup
     /// build loads providers *before* the first route map is published, so
     /// the post-publish kick ([`spawn_deferred_initial_fetches`]) fetches
@@ -822,6 +823,17 @@ impl ProxyProvider {
             }
         }
 
+        let allow_external_plugin = if matches!(vehicle, Vehicle::Http { .. }) {
+            if raw.allow_external_plugin == Some(true) {
+                warn!(
+                    provider = %name,
+                    "proxy-provider '{name}': allow-external-plugin is ignored on remote 'http' providers; external SIP003 executables are permitted only on local 'file' or 'inline' providers"
+                );
+            }
+            false
+        } else {
+            raw.allow_external_plugin.unwrap_or(false)
+        };
         Ok(Self {
             name: name.to_string(),
             slot: Arc::new(RwLock::new(Vec::new())),
@@ -834,7 +846,7 @@ impl ProxyProvider {
             updated_at: AtomicU::new(0),
             header,
             ipv6,
-            allow_external_plugin: raw.allow_external_plugin.unwrap_or(false),
+            allow_external_plugin,
             strict: AtomicBool::new(strict),
             global_client_fingerprint: crate::proxy_parser::normalize_client_fingerprint(
                 global_client_fingerprint,
@@ -842,6 +854,7 @@ impl ProxyProvider {
             dialer_registry,
             download_proxy,
             dns_cell: dns_cell.unwrap_or_else(meow_dns::new_dns_outbound_cell),
+            direct_policy: None,
             deferred_initial: AtomicBool::new(false),
             background_pending: AtomicBool::new(false),
             fetched_remote: AtomicBool::new(false),
@@ -895,6 +908,11 @@ impl ProxyProvider {
             interval,
             ..raw.clone()
         }
+    }
+
+    pub fn with_direct_policy(mut self, policy: Option<meow_common::DirectPolicyCell>) -> Self {
+        self.direct_policy = policy;
+        self
     }
 
     /// Update the strict flag after a committed config rebuild — providers
@@ -1691,10 +1709,11 @@ impl ProxyProvider {
             }
         };
 
+        let is_remote_http = matches!(self.vehicle, Vehicle::Http { .. });
         let mut declared = Vec::new();
         let mut result = Vec::new();
         let mut has_valid_node = false;
-        for raw_map in &proxy_maps {
+        for (idx, raw_map) in proxy_maps.iter().enumerate() {
             // Get raw name/type before parsing so we can filter cheaply.
             let raw_name = raw_map.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let raw_type = raw_map
@@ -1717,6 +1736,20 @@ impl ProxyProvider {
                 continue;
             }
 
+            if is_remote_http && proxy_parser::node_selects_external_plugin(raw_map) {
+                let label = if raw_name.is_empty() { "?" } else { raw_name };
+                let plugin = raw_map.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
+                warn!(
+                    provider = %self.name,
+                    "proxy-provider '{}' [{}]: dropping ss node '{}' with external SIP003 plugin '{}' — remote HTTP providers cannot run local executables",
+                    self.name,
+                    idx,
+                    label,
+                    plugin
+                );
+                continue;
+            }
+
             // mihomo applies `override:` after the name filters and before
             // parsing (`provider.go`: filter, then `OverrideSchema.Apply`,
             // then `ParseProxy`), so a provider that prefixes names is still
@@ -1733,6 +1766,26 @@ impl ProxyProvider {
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(raw_name);
+
+            if is_remote_http
+                && overridden.is_some()
+                && proxy_parser::node_selects_external_plugin(node_map)
+            {
+                let label = if node_name.is_empty() { "?" } else { node_name };
+                let plugin = node_map
+                    .get("plugin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                warn!(
+                    provider = %self.name,
+                    "proxy-provider '{}' [{}]: dropping ss node '{}' with external SIP003 plugin '{}' — remote HTTP providers cannot run local executables",
+                    self.name,
+                    idx,
+                    label,
+                    plugin
+                );
+                continue;
+            }
 
             match self.parse_node(node_map, node_name, &mut declared) {
                 Ok(proxy) => {
@@ -1852,6 +1905,7 @@ impl ProxyProvider {
                 dialer,
                 self.global_client_fingerprint.as_deref(),
                 Some(&self.dns_cell),
+                self.direct_policy.as_ref(),
                 Some(&self.name),
                 effective_dialer,
             )
@@ -2241,6 +2295,37 @@ pub async fn load_proxy_providers_within(
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
+    load_proxy_providers_within_with_policy(
+        raw_map,
+        cache_dir,
+        ipv6,
+        strict,
+        dialer_registry,
+        global_client_fingerprint,
+        deadline,
+        dns_cell,
+        None,
+        dropped,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the independent config inputs match load_proxy_providers_within"
+)]
+pub(crate) async fn load_proxy_providers_within_with_policy(
+    raw_map: &HashMap<String, RawProxyProvider>,
+    cache_dir: Option<&Path>,
+    ipv6: bool,
+    strict: bool,
+    dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    global_client_fingerprint: Option<&str>,
+    deadline: Option<Duration>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+    direct_policy: Option<&meow_common::DirectPolicyCell>,
+    dropped: &mut DroppedProviders,
+) -> Result<HashMap<String, Arc<ProxyProvider>>, anyhow::Error> {
     let mut result = HashMap::new();
     let mut fetches = Vec::new();
     for (name, raw) in raw_map {
@@ -2255,7 +2340,7 @@ pub async fn load_proxy_providers_within(
             global_client_fingerprint,
             dns_cell.cloned(),
         ) {
-            Ok(provider) => Arc::new(provider),
+            Ok(provider) => Arc::new(provider.with_direct_policy(direct_policy.cloned())),
             Err(e) if raw.provider_type == "inline" => {
                 return Err(InlineProxyProviderRejection::new(name, e).into());
             }
@@ -6753,5 +6838,116 @@ rules:
             typo_logs.contains("target-sub-rule 'TYPO_RULES' is not a declared sub-rules block"),
             "expected undeclared target-sub-rule warning for inline provider; got: {typo_logs}"
         );
+    }
+
+    #[tokio::test]
+    async fn http_proxy_provider_strips_external_sip003_plugin_even_when_opted_in_or_strict() {
+        let payload = r#"
+proxies:
+  - name: good-node
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+  - name: ext-bin-node
+    type: ss
+    server: 198.51.100.11
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+    plugin: /usr/bin/custom-sip003
+  - name: plain-ss
+    type: ss
+    server: 198.51.100.12
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+"#;
+        let origin = crate::test_support::Origin::spawn(Some(payload), true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            r#"
+strict: true
+proxy-providers:
+  remote-http:
+    type: http
+    url: '{}'
+    path: remote.yaml
+    allow-external-plugin: true
+  override-http:
+    type: http
+    url: '{}'
+    path: override.yaml
+    allow-external-plugin: true
+    override:
+      additional-prefix: "ov-"
+proxy-groups:
+  - name: Auto
+    type: select
+    use:
+      - remote-http
+      - override-http
+rules:
+  - MATCH,Auto
+"#,
+            origin.url, origin.url
+        );
+
+        let raw: crate::raw::RawConfig = serde_saphyr::from_str(&yaml).unwrap();
+        let warnings = crate::test_support::WarnCapture::start();
+        let cfg = crate::build_config(raw, Some(dir.path()))
+            .await
+            .expect("strict build must drop only external-plugin nodes on http providers");
+        let logs = warnings.take();
+
+        assert!(
+            logs.contains("allow-external-plugin is ignored on remote 'http' providers"),
+            "expected Class-B warning on http allow-external-plugin: {logs}"
+        );
+        assert!(
+            logs.contains("dropping ss node 'ext-bin-node' with external SIP003 plugin"),
+            "expected external plugin drop warning: {logs}"
+        );
+        let remote_names: Vec<String> = cfg.proxy_providers["remote-http"]
+            .proxies()
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect();
+        assert_eq!(remote_names, vec!["good-node", "plain-ss"]);
+
+        let override_names: Vec<String> = cfg.proxy_providers["override-http"]
+            .proxies()
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect();
+        assert_eq!(override_names, vec!["ov-good-node", "ov-plain-ss"]);
+
+        if crate::external_plugins_allowed() {
+            let inline_yaml = r#"
+strict: true
+proxy-providers:
+  local-inline:
+    type: inline
+    allow-external-plugin: true
+    payload:
+      - name: local-ext
+        type: ss
+        server: 198.51.100.13
+        port: 8388
+        cipher: aes-256-gcm
+        password: secret
+        plugin: nonexistent-local-sip003-plugin
+"#;
+            let inline_raw: crate::raw::RawConfig = serde_saphyr::from_str(inline_yaml).unwrap();
+            let err = match crate::build_config(inline_raw, Some(dir.path())).await {
+                Ok(_) => panic!("expected nonexistent local plugin spawn error"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("failed to start ss plugin 'nonexistent-local-sip003-plugin'"),
+                "local inline provider with allow-external-plugin: true must reach SIP003 spawn path, got: {err}"
+            );
+        }
     }
 }

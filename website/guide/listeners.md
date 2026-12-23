@@ -57,6 +57,9 @@ listeners:
 | `udp-timeout` | secs | | `60` | (tproxy) UDP flow idle timeout; `0` is an error |
 | `transparent` | bool | | `false` | (tproxy, Linux only) real TCP TPROXY — the accepted socket's local address is the original destination; requires `firewall: false` |
 | `max-connections` | usize | | global | Per-listener concurrency cap; `0` = unlimited |
+| `disallow-private` | bool | | `false` | Block host-own interface IPs (unless `allow-inbound-loopback: true`) and private / non-global `DIRECT` egress for all flows entering this listener (even when top-level `disallow-inbound-private` is `false`) |
+| `client-allowed-ips` | list | | all | Outer peer CIDRs admitted on this socket listener (`mixed`, `http`, `socks5`, `tproxy`, `redir`, `shadowsocks`, `anytls`, `vless`, `wireguard`; rejected on `tun`) |
+| `client-disallowed-ips` | list | | `[]` | Outer peer CIDRs denied on this socket listener (wins over `client-allowed-ips`) |
 
 `listen` defaults to `127.0.0.1` for `tproxy` and to the global `bind-address` otherwise; a `redir` listener or a `tproxy` listener with `transparent: true` also defaults to the global `bind-address` (a loopback default would be dead — deployer `prerouting` rules rewrite to the inbound interface's address).
 
@@ -163,10 +166,10 @@ own OS-assigned port.
   ordinary TLS traffic is transparently relayed to the fixed cover `dest`.
   `reality-config.require-x25519mlkem768: true` also cover-relays a hello that
   has no usable X25519MLKEM768 share, including an otherwise valid classical
-  REALITY client; under the default `mimic.mode: dial-first`, the cover `dest`
-  must itself negotiate `X25519MLKEM768` (a classical `X25519` `dest` also
-  triggers cover relay instead of downgrading). The default is off, so older
-  clients still complete.
+  REALITY client (under the default `mimic.mode: dial-first`, the cover `dest`
+  must itself negotiate `X25519MLKEM768`; if `dest` selects classical `X25519`,
+  mirroring rejects the ServerHello pre-commit and cover-relays to `dest`). The
+  default is off, so older clients still complete.
   REALITY v2 defaults to `mimic.mode: dial-first`: accepting a connection may
   start one bounded cover-target dial before the ClientHello is complete, and
   authenticated compatible connections reuse that connection to mirror the

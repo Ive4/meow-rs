@@ -924,6 +924,19 @@ fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
         .expect("reality-opts must parse")
         .expect("reality-opts present");
     assert!(reality.support_x25519_mlkem768, "null defaults to on");
+    for bad in [
+        "support-x25519mlkem768: \"yes\"",
+        "support-x25519mlkem768: \"true\"",
+        "support-x25519mlkem768: 1",
+        "support-x25519mlkem768: 0",
+        "support-x25519mlkem768: []",
+        "support-x25519mlkem768: {}",
+    ] {
+        let config = proxy_config(&format!("reality-opts:\n  {KEY}\n  {bad}\n"));
+        let err = parse_vless_reality_opts("v", &config)
+            .expect_err(&format!("non-boolean must fail: {bad}"));
+        assert!(err.contains("support-x25519mlkem768"), "{bad}: {err}");
+    }
 }
 
 #[cfg(any(feature = "vless", feature = "vmess"))]
@@ -1572,7 +1585,7 @@ fn parse_direct_rejects_empty_dns_list() {
 #[test]
 fn parse_direct_with_connect_timeout_wires_adapter() {
     let cfg = direct_config("name: d\ntype: direct\nconnect-timeout: 7\n");
-    let adapter = parse_direct("d", &cfg, true, None).unwrap();
+    let adapter = parse_direct("d", &cfg, true, None, None).unwrap();
     assert_eq!(
         adapter.connect_timeout(),
         Some(std::time::Duration::from_secs(7))
@@ -1608,7 +1621,7 @@ async fn static_direct_proxy_follows_direct_nameserver() {
     let slot = meow_dns::new_resolver_slot(Arc::new(main));
 
     let cfg = direct_config("name: 直连\ntype: direct\n");
-    let proxy = parse_static_proxy(&cfg, true, Some(&slot), None, None).unwrap();
+    let proxy = parse_static_proxy(&cfg, true, Some(&slot), None, None, None).unwrap();
     let meta = Metadata {
         network: meow_common::Network::Udp,
         host: "node.test".into(),
@@ -1635,7 +1648,7 @@ async fn static_direct_proxy_follows_direct_nameserver() {
 #[test]
 fn parse_direct_without_connect_timeout_is_unbounded() {
     let cfg = direct_config("name: d\ntype: direct\n");
-    let adapter = parse_direct("d", &cfg, true, None).unwrap();
+    let adapter = parse_direct("d", &cfg, true, None, None).unwrap();
     assert_eq!(adapter.connect_timeout(), None);
 }
 
@@ -2603,6 +2616,7 @@ fn relay_inert_health_fields_warn_not_errors() {
         name: "r".to_string(),
         group_type: "relay".to_string(),
         proxies: Some(vec!["DIRECT".to_string(), "REJECT".to_string()]),
+        chain_url: Some("http://probe.example/204".to_string()),
         lazy: Some(true),
         tolerance: Some(100),
         expected_status: Some("204".to_string()),
@@ -2611,7 +2625,7 @@ fn relay_inert_health_fields_warn_not_errors() {
     let (group, logs) =
         capture_warns(|| parse_proxy_group(&config, &direct_reject(), &[], &Default::default()));
     group.expect("relay with inert health fields must not hard-error");
-    for field in ["lazy", "tolerance", "expected-status"] {
+    for field in ["chain-url", "lazy", "tolerance", "expected-status"] {
         assert!(
             logs.contains(&format!("relay: '{field}' is not used")),
             "expected '{field}' warning, got: {logs}"
@@ -2628,6 +2642,7 @@ fn select_with_health_fields_warns_not_errors() {
         group_type: "select".to_string(),
         proxies: Some(vec!["DIRECT".to_string(), "REJECT".to_string()]),
         url: Some("https://example.com/test".to_string()),
+        chain_url: Some("http://probe.example/204".to_string()),
         interval: Some(300),
         lazy: Some(true),
         tolerance: Some(100),
@@ -2637,7 +2652,14 @@ fn select_with_health_fields_warns_not_errors() {
     let (group, logs) =
         capture_warns(|| parse_proxy_group(&config, &direct_reject(), &[], &Default::default()));
     group.expect("select with inert health fields must not hard-error");
-    for field in ["url", "interval", "lazy", "tolerance", "expected-status"] {
+    for field in [
+        "url",
+        "chain-url",
+        "interval",
+        "lazy",
+        "tolerance",
+        "expected-status",
+    ] {
         assert!(
             logs.contains(&format!("select: '{field}' is not used")),
             "expected '{field}' warning, got: {logs}"
@@ -4644,4 +4666,66 @@ fn wrapped_proxy_reports_source_id_via_ledger_source() {
     let raw = "name: static\ntype: http\nserver: 127.0.0.1\nport: 1080\nsource-id: secondary-sub\n";
     let parsed = parse_proxy(&proxy_config(raw)).expect("valid proxy");
     assert_eq!(parsed.ledger_source(), Some("secondary-sub"));
+}
+
+#[test]
+fn automatic_groups_validate_chain_url_and_extract_specs() {
+    for group_type in ["url-test", "fallback", "load-balance"] {
+        let valid = crate::raw::RawProxyGroup {
+            name: format!("g-{group_type}"),
+            group_type: group_type.to_string(),
+            proxies: Some(vec!["DIRECT".to_string()]),
+            url: Some("http://203.0.113.10:18999/".to_string()),
+            chain_url: Some("http://probe.example/generate_204".to_string()),
+            interval: Some(60),
+            ..Default::default()
+        };
+        parse_proxy_group(&valid, &direct_reject(), &[], &Default::default())
+            .expect("valid chain-url must parse");
+        let specs = crate::extract_health_check_specs(
+            std::slice::from_ref(&valid),
+            meow_common::health_check::DEFAULT_DELAY_TEST_TIMEOUT_MS,
+        );
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs[0].chain_url.as_deref(),
+            Some("http://probe.example/generate_204")
+        );
+
+        for bad in ["", "probe.example/204", "http://:8080/", "http://[bad]/"] {
+            let invalid = crate::raw::RawProxyGroup {
+                chain_url: Some(bad.to_string()),
+                ..valid.clone()
+            };
+            let Err(err) = parse_proxy_group(&invalid, &direct_reject(), &[], &Default::default())
+            else {
+                panic!("invalid chain-url '{bad}' on {group_type} must error");
+            };
+            assert!(err.contains("invalid chain-url"), "{err}");
+
+            let strict_raw = crate::raw::RawConfig {
+                strict: Some(true),
+                proxy_groups: Some(vec![invalid.clone()]),
+                rules: Some(vec!["MATCH,DIRECT".to_string()]),
+                ..Default::default()
+            };
+            assert!(
+                crate::rebuild_from_raw(&strict_raw).is_err(),
+                "strict rebuild_from_raw must reject invalid chain-url '{bad}' on {group_type}"
+            );
+
+            let lenient_raw = crate::raw::RawConfig {
+                proxy_groups: Some(vec![invalid.clone()]),
+                rules: Some(vec!["MATCH,DIRECT".to_string()]),
+                ..Default::default()
+            };
+            let lenient_built = crate::rebuild_from_raw(&lenient_raw)
+                .expect("lenient rebuild_from_raw skips invalid group");
+            assert!(
+                !lenient_built.proxies.contains_key(invalid.name.as_str()),
+                "lenient rebuild_from_raw must omit invalid group '{0}'",
+                invalid.name
+            );
+        }
+    }
 }

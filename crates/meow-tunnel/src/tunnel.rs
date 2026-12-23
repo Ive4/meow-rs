@@ -341,6 +341,7 @@ pub struct TunnelInner {
     /// existed, and providers reused across rebuilds, resolve the
     /// *current* generation through it.
     dns_outbound_cell: std::sync::OnceLock<meow_dns::DnsOutboundCell>,
+    direct_policy: meow_common::DirectPolicyCell,
     /// UDP flush signal (issue #695): bumped by
     /// [`Tunnel::close_all_udp_sessions`]; every listener-owned UDP flow
     /// holds a receiver ([`udp::UdpFlushWatch`]).
@@ -2359,7 +2360,18 @@ impl Tunnel {
     /// to `rebuild_from_raw_*` so the map's `DIRECT` adapter and
     /// `inner.direct` observe `set_resolver` swaps identically.
     pub fn new_with_slot(resolver: meow_dns::ResolverSlot) -> Self {
-        let direct = Arc::new(DirectAdapter::new().with_resolver_slot(Arc::clone(&resolver)));
+        Self::new_with_policy(resolver, meow_common::DirectPolicyCell::default())
+    }
+
+    pub fn new_with_policy(
+        resolver: meow_dns::ResolverSlot,
+        direct_policy: meow_common::DirectPolicyCell,
+    ) -> Self {
+        let direct = Arc::new(
+            DirectAdapter::new()
+                .with_resolver_slot(Arc::clone(&resolver))
+                .with_direct_policy(direct_policy.clone()),
+        );
         let stats = Arc::new(Statistics::new());
         // One live `find-process-mode` cell for the tunnel and its ledger.
         let process_policy = Arc::new(ProcessLookupPolicy::default());
@@ -2393,6 +2405,7 @@ impl Tunnel {
                 tun_handle: RwLock::new(None),
                 dialer_registry: std::sync::OnceLock::new(),
                 dns_outbound_cell: std::sync::OnceLock::new(),
+                direct_policy,
                 selection_backing: std::sync::OnceLock::new(),
                 udp_flush: tokio::sync::watch::Sender::new(0),
                 tcp_idle_timeout: AtomicU64::new(0),
@@ -2406,6 +2419,28 @@ impl Tunnel {
 
     pub fn set_http_actions(&self, actions: Arc<[HttpActionRule]>) {
         *self.inner.http_actions.write() = actions;
+    }
+
+    pub fn direct_policy_cell(&self) -> meow_common::DirectPolicyCell {
+        self.inner.direct_policy.clone()
+    }
+
+    pub fn allow_inbound_loopback(&self) -> bool {
+        self.inner.direct_policy.allow_inbound_loopback()
+    }
+
+    pub fn set_allow_inbound_loopback(&self, allow: bool) {
+        self.inner.direct_policy.set_allow_inbound_loopback(allow);
+    }
+
+    pub fn disallow_inbound_private(&self) -> bool {
+        self.inner.direct_policy.disallow_inbound_private()
+    }
+
+    pub fn set_disallow_inbound_private(&self, disallow: bool) {
+        self.inner
+            .direct_policy
+            .set_disallow_inbound_private(disallow);
     }
 
     /// Record per-connection notes from now on: a timestamped account of
